@@ -147,11 +147,12 @@ def main() -> NoReturn:
 
 	import config
 	import logHandler
-	from linuxPlatform import idleInhibitor, sessionClient
+	from linuxPlatform import idleInhibitor, sessionClient, systemdNotify
 	from logHandler import log
 
 	# Before anything here can start a program, which must not register in this copy's name.
 	sessionClient.takeStartupId()
+	systemdNotify.takeEnvironment()
 
 	# Windows Store packages exist only on Windows.
 	config.isAppX = False
@@ -352,6 +353,7 @@ def main() -> NoReturn:
 			core.postNvdaStartup.register(controlSocket.start)
 		# Once NVDA can speak, so that a session manager waiting for it goes on as soon as it is up.
 		core.postNvdaStartup.register(sessionClient.start)
+		core.postNvdaStartup.register(systemdNotify.start)
 		if installAddons:
 
 			def _installStartupAddons() -> None:
@@ -378,6 +380,7 @@ def main() -> NoReturn:
 		# for this one to be entirely gone, as it waits on the mutex on Windows.
 		log.info("NVDA exit")
 	controlSocket.stop()
+	systemdNotify.stop()
 	sessionClient.stop()
 	idleInhibitor.stop()
 	# The copy a restart started sends SIGTERM as it takes over, and as the interpreter finalises it puts

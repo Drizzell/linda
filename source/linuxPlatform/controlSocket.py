@@ -390,7 +390,9 @@ class _Connection:
 			if connection is not self and connection.hasTakeKeyboardRequest()
 		]
 		log.info("Asked from outside NVDA, through the control socket, to take the keyboard back")
-		if displayServer.kind() == "x11" or not inputHook.canTakeKeyboardBack():
+		if (
+			displayServer.kind() == "x11" and not displayServer.isGamescope()
+		) or not inputHook.canTakeKeyboardBack():
 			log.warning(
 				"Taking the keyboard back was requested, but X11 sessions do not take the keyboard back through the control socket"
 			)

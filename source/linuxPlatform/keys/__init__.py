@@ -184,4 +184,10 @@ def createSource(route: str = "auto", notify: Callable[[str], None] | None = Non
 		return None
 	from . import route as keyRoute
 
-	return keyRoute.RoutedKeySource(route, helperSocketPath(), notify, helperVirtualKeyboard())
+	return keyRoute.RoutedKeySource(
+		route,
+		helperSocketPath(),
+		notify,
+		helperVirtualKeyboard(),
+		gamescope=displayServer.isGamescope(),
+	)

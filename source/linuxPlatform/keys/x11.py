@@ -728,6 +728,9 @@ class X11KeySource:
 		self._xtestDevices: set[int] = set()
 		#: (key code, isUp) of injected keys whose echo has not come yet, with when each was sent.
 		self._echoes: deque[tuple[float, int, bool]] = deque()
+		#: (sent, key code) of keys passed or injected by the kernel source when the helper's virtual
+		#: keyboard does not appear as a separate XInput device (as on gamescope's Xwayland).
+		self._virtualEchoes: deque[tuple[float, int]] = deque()
 		#: Raw events waiting for their slave event: (arrival, key code, isUp, source device).
 		self._raw: deque[tuple[float, int, bool, int]] = deque()
 		#: (key code, isUp) delivered from a raw event, whose late slave event must not come twice.
@@ -1364,6 +1367,12 @@ class X11KeySource:
 		with self._lock:
 			self._echoes.append((time.monotonic(), keycode, isUp))
 
+	def expectVirtualEcho(self, keycode: int) -> None:
+		"""Take the next press of keycode from a non-XTEST keyboard as already decided by the kernel
+		source, along with its repeats and release; from any thread, before the key goes out."""
+		with self._lock:
+			self._virtualEchoes.append((time.monotonic(), keycode))
+
 	@property
 	def keysDownElsewhere(self) -> frozenset[int]:
 		"""Key codes down on the X server's keyboards other than linda-keyd's virtual keyboard: those the
@@ -1393,8 +1402,24 @@ class X11KeySource:
 		X server's last word on its devices."""
 		return self._virtualState
 
+	def _isVirtualEcho(self, keycode: int, now: float) -> bool:
+		with self._lock:
+			while self._virtualEchoes and now - self._virtualEchoes[0][0] > ECHO_WAIT:
+				self._virtualEchoes.popleft()
+			for index, (_sent, echoKeycode) in enumerate(self._virtualEchoes):
+				if echoKeycode == keycode:
+					del self._virtualEchoes[index]
+					return True
+		return False
+
 	def _isDecided(
-		self, keycode: int, isUp: bool, repeat: bool, sourceid: int | None, when: float | None = None
+		self,
+		keycode: int,
+		isUp: bool,
+		repeat: bool,
+		sourceid: int | None,
+		when: float | None = None,
+		now: float | None = None,
 	) -> bool:
 		"""Whether a key is one linda-keyd's client has decided already: a press of the virtual keyboard
 		while that client is served, and the repeats and release of such a press whenever they come,
@@ -1413,6 +1438,13 @@ class X11KeySource:
 		# By when the press happened, not when this thread read it: a press passed just before the kernel
 		# source went, read late by a busy thread, was NVDA's from the kernel already.
 		if sourceid in self._virtualDevices and self._decided is not None and self._decided(when):
+			self._decidedDown.add(key)
+			return True
+		if (
+			sourceid is not None
+			and sourceid not in self._xtestDevices
+			and self._isVirtualEcho(keycode, time.monotonic() if now is None else now)
+		):
 			self._decidedDown.add(key)
 			return True
 		self._decidedDown.discard(key)
@@ -1708,7 +1740,6 @@ class X11KeySource:
 					downAs = self._downAs[keycode] = vk
 					if vk in LOCK_MASKS:
 						self._locksHeld[vk] = bool(lockedBefore & LOCK_MASKS[vk])
-				self._noteElsewhere(keycode, isUp, sourceid)
 				for code in (downAs, GENERIC_FOR.get(downAs)):
 					if code is None:
 						continue
@@ -1716,7 +1747,9 @@ class X11KeySource:
 						self._down.discard(code)
 					else:
 						self._down.add(code)
-		decided = self._isDecided(keycode, isUp, repeat, sourceid, when)
+		decided = self._isDecided(keycode, isUp, repeat, sourceid, when, arrival)
+		if not repeat and not decided:
+			self._noteElsewhere(keycode, isUp, sourceid)
 		underGrab = self._grabKey is not None
 		if (
 			ticket is None

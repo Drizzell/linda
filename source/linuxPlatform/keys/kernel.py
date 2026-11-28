@@ -412,6 +412,8 @@ class KernelKeySource:
 		onHeld: Callable[[], None] | None = None,
 		xSource: x11.X11KeySource | None = None,
 		environment: "KernelEnvironment | None" = None,
+		*,
+		gamescope: bool = False,
 	) -> None:
 		"""
 		:param onLost: Called once, on the source's own thread, when the helper lets go of the keyboard
@@ -423,6 +425,9 @@ class KernelKeySource:
 			it, none are captured.
 		:param environment: Where the layout and a document's keys come from with no X server, as in a
 			Wayland session; without it, they come from the X server and xSource.
+		:param gamescope: Whether running inside Steam's gamescope session, where keys typed and injected
+			by NVDA go out through linda-keyd's virtual keyboard (because gamescope ignores XTEST) and the
+			layout follows GAMESCOPE_KEYBOARD_LAYOUT.
 		:raise ValueError: When given both xSource and environment.
 		"""
 		if environment is not None and xSource is not None:
@@ -432,6 +437,9 @@ class KernelKeySource:
 		self._onLost = onLost
 		self._onHeld = onHeld
 		self._x = xSource
+		self._gamescope = gamescope
+		self._useHelperTyping = environment is not None or gamescope
+		self._virtualReady = False
 		self._canWait = bool(welcome.features & keydClient.FEATURE_WAIT)
 		self._answerWithin = {kind: welcome.verdictTimeout * share for kind, share in ANSWER_SHARES.items()}
 		self._wakeRead, self._wakeWrite = os.pipe()
@@ -461,6 +469,7 @@ class KernelKeySource:
 		self._xkbOpcode: int | None = None
 		self._xkbEvent: int | None = None
 		self._rulesAtom: int | None = None
+		self._gamescopeLayoutAtom: int | None = None
 		#: The windows the layout's thread watches the focus of: the X source's capture window, and the
 		#: top-level window it is inside when that is another; and (that window, whether it has the focus)
 		#: and (the top-level window, whether the focus came to it itself from outside) as the last of
@@ -752,6 +761,11 @@ class KernelKeySource:
 		"""Whether the helper holds a keyboard for this source."""
 		return self._holding
 
+	@property
+	def isVirtualReady(self) -> bool:
+		"""Whether the helper's virtual keyboard is ready to type, even if no physical keyboard is held."""
+		return self._virtualReady
+
 	def setConsumed(self, nvdaModifierKeys: int, numpadReview: bool) -> None:
 		self._consumed = (nvdaModifierKeys, numpadReview)
 
@@ -789,7 +803,7 @@ class KernelKeySource:
 			if press.passed and press.vk is not None and vkCode in (press.vk, x11.GENERIC_FOR.get(press.vk)):
 				state = 0x8000
 				break
-		if self._environment is not None and not state:
+		if self._useHelperTyping and not state:
 			# A key injected comes back as no key to have a press of; it is down to the applications all
 			# the same. One typed to be decided is among the presses.
 			for vk, mode, _tag in tuple(self._typedDown.values()):
@@ -829,13 +843,19 @@ class KernelKeySource:
 
 	@property
 	def canType(self) -> bool:
-		"""Whether keys sent go out on the helper's virtual keyboard: only with an environment, as in an X
-		session they go through XTEST, and once the helper granted FEATURE_TYPING."""
+		"""Whether keys sent go out on the helper's virtual keyboard: with an environment or under
+		gamescope (where XTEST is ignored), once the helper granted FEATURE_TYPING."""
 		return (
-			self._environment is not None
+			self._useHelperTyping
 			and bool(self._welcome.features & keydClient.FEATURE_TYPING)
 			and not self._lost
 		)
+
+	def _currentLockKeys(self) -> dict[int, int]:
+		if self._environment is not None:
+			return self._lockKeys
+		tables = self._tables
+		return tables.lockLights if tables is not None else {}
 
 	def inject(self, vkCode: int, scanCode: int, extended: bool, isUp: bool) -> None:
 		"""Send a key as passed already, with TYPE_INJECT: no KEY comes back for it, so NVDA does not have
@@ -910,7 +930,9 @@ class KernelKeySource:
 			return
 		tables = self._tables
 		mods = self._depressed(tables) if tables is not None else 0
-		light = self._lockKeys.get(keycode, 0) if not isUp else 0
+		light = self._currentLockKeys().get(keycode, 0) if not isUp else 0
+		if not isUp and self._gamescope and self._x is not None:
+			self._x.expectVirtualEcho(keycode)
 		tag = self._type(keycode, not isUp, keydClient.TYPE_INJECT, light, mods)
 		if tag is None:
 			return
@@ -926,19 +948,21 @@ class KernelKeySource:
 		"""Follow a key injected that went out as _passedOn follows a key passed: no KEY tells of it, and
 		one refused never reached the desktop, so only its TYPED does."""
 		keycode, isUp = sent.keycode, not sent.down
-		if sent.light:
-			self._tell(self._environment.notePassedLock, sent.light, now)
-		self._tell(self._environment.notePassed, keycode, isUp)
+		if self._environment is not None:
+			if sent.light:
+				self._tell(self._environment.notePassedLock, sent.light, now)
+			self._tell(self._environment.notePassed, keycode, isUp)
 		if isUp:
 			self._injectedOut.discard(keycode)
 		else:
 			self._injectedOut.add(keycode)
-		tables = self._tables
-		own = tables.keyMods.get(keycode, 0) if tables is not None else 0
-		if (isUp and own & FOCUS_MOVING_MODS) or (
-			not isUp and sent.mods & FOCUS_MOVING_MODS and not own & FOCUS_MOVING_MODS
-		):
-			self._tell(self._environment.noteFocusMayMove, now)
+		if self._environment is not None:
+			tables = self._tables
+			own = tables.keyMods.get(keycode, 0) if tables is not None else 0
+			if (isUp and own & FOCUS_MOVING_MODS) or (
+				not isUp and sent.mods & FOCUS_MOVING_MODS and not own & FOCUS_MOVING_MODS
+			):
+				self._tell(self._environment.noteFocusMayMove, now)
 
 	def _typeKey(self, keycode: int, vk: int, extended: bool, isUp: bool) -> None:
 		held = self._typedDown.get(keycode)
@@ -972,9 +996,10 @@ class KernelKeySource:
 
 	def _tapNumLock(self) -> None:
 		"""Press and release Num Lock, injected, so that NVDA does not announce the lock it never pressed."""
+		lockKeys = self._currentLockKeys()
 		keycode = NUM_LOCK_KEY + 8
-		if self._lockKeys.get(keycode) != LOCK_NUM:
-			keycode = next((code for code, light in self._lockKeys.items() if light == LOCK_NUM), None)
+		if lockKeys.get(keycode) != LOCK_NUM:
+			keycode = next((code for code, light in lockKeys.items() if light == LOCK_NUM), None)
 		if keycode is None or keycode in self._typedDown:
 			log.debugWarning("No Num Lock key to type a numpad key under the other state of the lock with")
 			return
@@ -1040,7 +1065,7 @@ class KernelKeySource:
 			press.passed = False
 		# Not given to NVDA now if the decider has yet to come to it, as the application never had it.
 		press.dropped = True
-		if self._presses.get(press.keycode) is press:
+		if self._environment is not None and self._presses.get(press.keycode) is press:
 			# Its release comes as the helper lets go, by then no passed key's, and so told of by nothing else.
 			self._tell(self._environment.notePassed, press.keycode, True)
 
@@ -1055,14 +1080,15 @@ class KernelKeySource:
 
 	def _forgetTyping(self) -> None:
 		"""The helper let go, which lets go of every key typed down and drops those not yet out."""
-		now = time.monotonic()
-		tables = self._tables
-		for keycode in sorted(self._injectedOut):
-			# No KEY tells of the release the helper puts out for a key injected, and an injected Shift or Alt
-			# would stay down in what the environment follows of the desktop's state.
-			self._tell(self._environment.notePassed, keycode, True)
-			if tables is not None and tables.keyMods.get(keycode, 0) & FOCUS_MOVING_MODS:
-				self._tell(self._environment.noteFocusMayMove, now)
+		if self._environment is not None:
+			now = time.monotonic()
+			tables = self._tables
+			for keycode in sorted(self._injectedOut):
+				# No KEY tells of the release the helper puts out for a key injected, and an injected Shift or Alt
+				# would stay down in what the environment follows of the desktop's state.
+				self._tell(self._environment.notePassed, keycode, True)
+				if tables is not None and tables.keyMods.get(keycode, 0) & FOCUS_MOVING_MODS:
+					self._tell(self._environment.noteFocusMayMove, now)
 		self._injectedOut.clear()
 		self._typing.clear()
 		self._typedDown = {}
@@ -1116,6 +1142,10 @@ class KernelKeySource:
 			root = d.screen().root
 			root.change_attributes(event_mask=X.PropertyChangeMask)
 			self._rulesAtom = d.intern_atom(x11.RULES_NAMES_PROPERTY)
+			if self._gamescope:
+				from . import gamescopeLayout
+
+				self._gamescopeLayoutAtom = d.intern_atom(gamescopeLayout.LAYOUT_PROPERTY)
 			state = _XkbGetState(display=d.display, opcode=opcode, deviceSpec=x11.XKB_CORE_KEYBOARD)
 			leds = d.get_keyboard_control().led_mask
 			# Until the helper says which lights are on: the X server's own locks, Scroll Lock's light
@@ -1135,6 +1165,24 @@ class KernelKeySource:
 			raise
 
 	def _readRulesNames(self) -> tuple[str, ...]:
+		if self._gamescopeLayoutAtom is not None:
+			prop = self._events.screen().root.get_full_property(self._gamescopeLayoutAtom, X.AnyPropertyType)
+			if prop is not None and prop.format == 8 and prop.value:
+				value = (
+					prop.value.decode("utf-8", "replace")
+					if isinstance(prop.value, bytes)
+					else str(prop.value)
+				)
+				from . import gamescopeLayout
+
+				if (names := gamescopeLayout.namesFor(value)) is not None and gamescopeLayout._compiles(
+					names
+				):
+					return names
+			if os.environ.get("XKB_DEFAULT_LAYOUT"):
+				from . import desktopLayout
+
+				return desktopLayout.environmentSnapshot(notice=False).names
 		prop = self._events.screen().root.get_full_property(self._rulesAtom, X.AnyPropertyType)
 		if prop is None or not prop.value:
 			return x11.DEFAULT_RULES_NAMES
@@ -1217,7 +1265,10 @@ class KernelKeySource:
 		elif event.type == X.MappingNotify:
 			self._events.refresh_keyboard_mapping(event)
 			self._loadKeymap()
-		elif event.type == X.PropertyNotify and event.atom == self._rulesAtom:
+		elif event.type == X.PropertyNotify and (
+			event.atom == self._rulesAtom
+			or (self._gamescopeLayoutAtom is not None and event.atom == self._gamescopeLayoutAtom)
+		):
 			self._loadKeymap()
 		elif (
 			event.type in (X.FocusIn, X.FocusOut)
@@ -1373,7 +1424,7 @@ class KernelKeySource:
 			for code, press in self._keptModifiers.items()
 			if code not in self._modifiersPutDown and self._presses.get(code) is press
 		]
-		if self._environment is not None:
+		if self._useHelperTyping:
 			if codes and waiting is not None:
 				self._latePass(codes, waiting)
 			return
@@ -1390,12 +1441,15 @@ class KernelKeySource:
 		for kept in sorted((self._keptModifiers[code] for code in codes), key=lambda press: press.seq):
 			if kept.keycode not in LATE_PASSABLE or kept.typed or kept.seq >= waiting.seq:
 				continue
+			if self._gamescope and self._x is not None:
+				self._x.expectVirtualEcho(kept.keycode)
 			if not self._send(keydClient.latePass(kept.seq, waiting.seq)):
 				return
 			# Named once only, and from now on down to the applications until its release, which the helper
 			# passes as though its press had been.
 			self._modifiersPutDown.add(kept.keycode)
-			self._tell(self._environment.notePassed, kept.keycode, False)
+			if self._environment is not None:
+				self._tell(self._environment.notePassed, kept.keycode, False)
 			# By number, as which keys they were is the user's typing.
 			log.debug(f"linda-keyd's key {kept.seq} goes out ahead of key {waiting.seq}")
 
@@ -1552,6 +1606,7 @@ class KernelKeySource:
 				log.info(f"linda-keyd: keyboard {message.device} {message.name!r} {status}")
 				if message.status == keydClient.DEVICE_HELD and not self._holding:
 					self._holding = True
+					self._virtualReady = True
 					log.info("Keys are taken from the kernel through linda-keyd")
 					if self._onHeld is not None:
 						try:
@@ -1563,13 +1618,15 @@ class KernelKeySource:
 			case keydClient.Goodbye():
 				self.lostReason = message.reason
 				self._loseHelper(f"it said goodbye: {message.describe()}")
-			case keydClient.Typed() if self._environment is not None:
+			case keydClient.Typed() if self._useHelperTyping:
 				self._onTyped(message, now)
-			case keydClient.Virtual(status=status) if self._environment is not None:
+			case keydClient.Virtual(status=status) if self._useHelperTyping:
+				self._virtualReady = True
 				log.debug(
 					f"linda-keyd's probe of its virtual keyboard's lights: {VIRTUAL_NAMES.get(status, status)}"
 				)
-				self._tell(self._environment.noteVirtual, status)
+				if self._environment is not None:
+					self._tell(self._environment.noteVirtual, status)
 			case _:
 				# A message of a later version or feature, which this client did not ask for.
 				pass
@@ -1596,6 +1653,7 @@ class KernelKeySource:
 		self._releaseAll()
 		self._lost = True
 		self._holding = False
+		self._virtualReady = False
 		if self._environment is not None:
 			self._detach()
 		try:
@@ -1749,6 +1807,8 @@ class KernelKeySource:
 		if not press.expired:
 			if press.passed and self._keptModifiers:
 				self._putDownKeptModifiers(press)
+			if press.passed and self._gamescope and self._x is not None and press.follows is None:
+				self._x.expectVirtualEcho(press.keycode)
 			if self._send(keydClient.verdict(press.seq, keep=not press.passed)):
 				press.answeredBefore = self._beatCounter + 1
 		if press.passed and press.follows is None:
@@ -1823,11 +1883,15 @@ class KernelKeySource:
 			return
 		press.expired = True
 		if press.decide(True):
+			if self._gamescope and self._x is not None and press.follows is None:
+				self._x.expectVirtualEcho(press.keycode)
 			if press in self._pending:
 				self._pending.remove(press)
 			self._settle(press)
 		elif not press.passed:
 			# Kept here, too late: the application has it all the same.
+			if self._gamescope and self._x is not None and press.follows is None:
+				self._x.expectVirtualEcho(press.keycode)
 			with press.lock:
 				press.passed = True
 			if not press.settled:
@@ -1979,7 +2043,7 @@ class KernelKeySource:
 		if self._x is not None:
 			for keycode in self._x.keysDownElsewhere:
 				mods |= tables.keyMods.get(keycode, 0)
-		if self._environment is not None:
+		if self._useHelperTyping:
 			# A modifier injected is down on the virtual keyboard, and no KEY told of it.
 			for keycode, (_vk, mode, _tag) in self._typedDown.items():
 				if mode == keydClient.TYPE_INJECT:
@@ -1999,7 +2063,7 @@ class KernelKeySource:
 			holders = self._holders.setdefault(keycode, {})
 			if holders and keycode in self._presses:
 				holders[key.device] = self._follow(keycode, now, key.seq, key.device, decided)
-			elif self._environment is not None and key.flags & keydClient.KEY_TYPED:
+			elif self._useHelperTyping and key.flags & keydClient.KEY_TYPED:
 				holders[key.device] = self._typedPresses[key.seq] = self._press(
 					keycode, now, key.seq, decided=decided, device=key.device, typed=True
 				)
@@ -2206,7 +2270,8 @@ class KernelKeySource:
 				if self._environment is not None and not press.passed:
 					# Late-passed, its release reaches the compositor, which may commit Alt+Tab's switch on it.
 					self._passedUp(press, now)
-				self._sendToX([press.keycode], True)
+				if not self._useHelperTyping:
+					self._sendToX([press.keycode], True)
 		self._remember(press, now)
 
 	def _remember(self, press: _Press, now: float) -> None:
@@ -2303,7 +2368,7 @@ class KernelKeySource:
 		self._released.clear()
 		self._nvdaHeld.clear()
 		self._repeating = self._nextRepeat = None
-		if self._environment is not None:
+		if self._useHelperTyping:
 			self._forgetTyping()
 
 	# The decider: each key in NVDA's terms, and NVDA's answer.

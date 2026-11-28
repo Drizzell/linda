@@ -73,16 +73,22 @@ class RoutedKeySource:
 		socketPath: str,
 		notify: Callable[[str], None] | None = None,
 		virtualKeyboard: str = VIRTUAL_KEYBOARD,
+		*,
+		gamescope: bool = False,
 	) -> None:
 		"""
 		:param route: One of ROUTES.
 		:param notify: Says a message to the user, from any thread.
 		:param virtualKeyboard: The name of the helper's virtual keyboard among the X display's devices.
+		:param gamescope: Whether running in Steam's gamescope session, where gamescope reads uinput
+			directly via libinput (so linda-keyd's virtual keyboard never appears in Xwayland's XInput
+			device list) and ignores XTEST input.
 		"""
 		self._route = route if route in ROUTES else "auto"
 		self._socketPath = socketPath
 		self._notify = notify
 		self._virtualKeyboard = virtualKeyboard
+		self._gamescope = gamescope
 		#: Held while the kernel source changes and while what NVDA asked is recorded and passed on.
 		self._lock = threading.RLock()
 		self._x: KeySource | None = None
@@ -272,6 +278,14 @@ class RoutedKeySource:
 	# none.
 
 	def _sender(self) -> KeySource | None:
+		if self._gamescope:
+			kernel = self._kernel
+			if (
+				kernel is not None
+				and getattr(kernel, "canType", False)
+				and (self._isKernel or getattr(kernel, "isVirtualReady", False))
+			):
+				return kernel
 		return self._x
 
 	def setCapsLock(self, on: bool) -> None:
@@ -290,15 +304,27 @@ class RoutedKeySource:
 			source.typeKey(vkCode, extended, isUp, scanCode)
 
 	def releaseTypedKeys(self) -> None:
+		if self._gamescope:
+			for source in self._both():
+				source.releaseTypedKeys()
+			return
 		if (source := self._sender()) is not None:
 			source.releaseTypedKeys()
 
 	def keyState(self, vkCode: int) -> int:
-		x, kernel = self._x, self._kernel if self._isKernel else None
+		x = self._x
+		kernel = self._kernel if self._isKernel else None
 		if kernel is None or not getattr(kernel, "isHolding", True):
 			# While the helper holds nothing, as while this session is not the one in front, the locks it
 			# last reported may be stale; the X display's are the keyboards'.
-			return x.keyState(vkCode) if x is not None else 0
+			state = x.keyState(vkCode) if x is not None else 0
+			if (
+				self._gamescope
+				and self._kernel is not None
+				and getattr(self._kernel, "isVirtualReady", False)
+			):
+				state |= self._kernel.keyState(vkCode) & 0x8000
+			return state
 		# The locks as the kernel source has them, which knows a lock the helper passed before the X
 		# display does; a key down on any keyboard as the X display has it.
 		return kernel.keyState(vkCode) | (x.keyState(vkCode) & 0x8000 if x is not None else 0)
@@ -389,7 +415,12 @@ class RoutedKeySource:
 
 		:raise keydClient.Refused: When the helper does not admit NVDA.
 		"""
-		return keydClient.connect(self._socketPath, wait)
+		features = keydClient.FEATURE_WAIT
+		if self._gamescope:
+			features |= (
+				keydClient.FEATURE_TYPING | keydClient.FEATURE_LATE_PASS | keydClient.FEATURE_VIRTUAL_SEEN
+			)
+		return keydClient.connect(self._socketPath, wait, features)
 
 	def _refused(self, error: keydClient.Refused) -> None:
 		"""The helper did not admit NVDA. The X display has the keys meanwhile and the log says why; only
@@ -414,7 +445,7 @@ class RoutedKeySource:
 		# The kernel source sends a document's keys where the X source's grabs would, by the X source's
 		# own account of them, and puts down in the X display through it what the helper never passed.
 		x = self._x
-		source = kernel.KernelKeySource(connection, welcome, None, None, x)
+		source = kernel.KernelKeySource(connection, welcome, None, None, x, gamescope=self._gamescope)
 		source.setCallbacks(partial(self._onKernelLost, source), partial(self._onKernelHeld, source))
 		return source
 
@@ -541,6 +572,8 @@ class RoutedKeySource:
 		return (info.st_dev, info.st_ino, info.st_mtime_ns)
 
 	def _virtualReady(self) -> bool:
+		if self._gamescope:
+			return True
 		x = self._x
 		return x is None or x.virtualKeyboardState[1]
 
@@ -645,7 +678,12 @@ class RoutedKeySource:
 		if not self._wantsKernel() or time.monotonic() < self._nextTry:
 			return
 		x = self._x
-		if not self._takingBack and x is not None and x.virtualKeyboardState == (True, False):
+		if (
+			not self._gamescope
+			and not self._takingBack
+			and x is not None
+			and x.virtualKeyboardState == (True, False)
+		):
 			# Known to go nowhere before asking: asked, the helper would take the keyboard for VIRTUAL_WAIT.
 			self._blocked = self._socketIdentity()
 			if (why := self._virtualProblem()) != self._logged:
