@@ -26,6 +26,11 @@ from .textSource import toolkitOf, unitFor
 
 #: Seconds after a key goes down within which an insert counts as what it typed.
 TYPING_WINDOW = 0.5
+#: Milliseconds to wait for AT-SPI object:text-changed:insert before falling back to keyboard echo
+#: on non-protected, non-terminal controls that never emit text-changed (issue #67).
+KEY_FALLBACK_MS = 80
+#: Maximum node keys remembered as having emitted text-changed:insert.
+_TEXT_CHANGE_NODES_LIMIT = 512
 #: Windows' virtual-key code of Backspace.
 VK_BACK = 0x08
 VK_DELETE = 0x2E
@@ -70,6 +75,10 @@ echoedKeyTime: float | None = None
 _lastTypingKey = None
 #: The last key whose character was echoed, which a later insert is not.
 _echoedKey = None
+#: Timestamps of keys already echoed via AT-SPI or fallback, to prevent double-echo across bursts.
+_echoedKeyTimes: deque[float] = deque(maxlen=64)
+#: Accessible node keys observed to emit object:text-changed:insert, so they need no keyboard fallback.
+_textChangeNodes: set[tuple[str, str]] = set()
 #: Whether an echo of typing is being spoken: a typed character, the word it ended or what a deletion
 #: removed.
 _echoing = False
@@ -88,7 +97,93 @@ def _noteTypingKey(pressed: bool) -> bool:
 		event = inputHook.deliveringKey()
 		if event is not None and event.typing and event.text >= " ":
 			_lastTypingKey = event
+			if event.reachedApplication and event.text not in NOT_ECHOED:
+				_queueFallback(event)
 	return True
+
+
+def _queueFallback(key) -> None:
+	import queueHandler
+
+	queueHandler.queueFunction(queueHandler.eventQueue, _scheduleFallback, key)
+
+
+def _scheduleFallback(key) -> None:
+	if key is _echoedKey or key.time in _echoedKeyTimes:
+		return
+	import core
+
+	try:
+		core.callLater(KEY_FALLBACK_MS, _fallbackEcho, key)
+	except Exception:  # noqa: BLE001
+		from logHandler import log
+
+		log.debug("Could not schedule typed-character fallback timer")
+
+
+def _shouldFallbackEcho(focus) -> bool:
+	"""Whether focus may use keyboard-level echo when no AT-SPI text-changed:insert arrived.
+
+	Never returns True for terminals (whose password prompts have no protected state) or any
+	protected/password field.
+	"""
+	import api
+	import config
+	from config.configFlags import TypingEcho
+	from controlTypes import State
+	from speech import speech as speechModule
+
+	if focus is None or getattr(focus, "role", None) == _terminalRole():
+		return False
+	if (
+		getattr(focus, "isProtected", False)
+		or api.isTypingProtected()
+		or State.PROTECTED in getattr(focus, "states", ())
+		or getattr(focus, "atspiRole", None) == "password text"
+	):
+		return False
+	node = getattr(focus, "node", None)
+	if node is not None:
+		if node.key in _textChangeNodes:
+			return False
+		from .client import NodeGone
+		from .handler import client
+
+		try:
+			if client().role(node) == "password text":
+				return False
+		except NodeGone:
+			return False
+	if _layoutUsesInputMethod():
+		return False
+	charsMode = config.conf["keyboard"]["speakTypedCharacters"]
+	wordsMode = config.conf["keyboard"]["speakTypedWords"]
+	if TypingEcho.ALWAYS.value in (charsMode, wordsMode):
+		return True
+	return TypingEcho.EDIT_CONTROLS.value in (charsMode, wordsMode) and speechModule.isFocusEditable()
+
+
+def _fallbackEcho(key) -> None:
+	global _echoedKey
+	if key is _echoedKey or key.time in _echoedKeyTimes:
+		return
+	if time.monotonic() - key.time > TYPING_WINDOW:
+		return
+	import api
+	import eventHandler
+
+	focus = api.getFocusObject()
+	queued = eventHandler.lastQueuedFocusObject
+	if focus is None or (queued is not None and queued is not focus):
+		return
+	if not _shouldFallbackEcho(focus):
+		return
+	_echoedKey = key
+	_echoedKeyTimes.append(key.time)
+	_echo(
+		_interruptsForCharacters(),
+		lambda: eventHandler.executeEvent("typedCharacter", focus, ch=key.text),
+	)
 
 
 inputCore.decide_handleRawKey.register(_noteTypingKey)
@@ -360,6 +455,11 @@ def handleTextChange(
 		return
 	if kind != "insert":
 		return
+	if len(_textChangeNodes) > _TEXT_CHANGE_NODES_LIMIT:
+		_textChangeNodes.clear()
+	_textChangeNodes.add(objNode.key)
+	if inside:
+		_textChangeNodes.add(node.key)
 	if _layoutCheck is not None and not inside:
 		# A rich editor's paragraph and the run of text in it may both report one insert, which would
 		# pair the second with the next key.
@@ -390,6 +490,8 @@ def handleTextChange(
 	if inside and not claimEcho(key.time):
 		return
 	_echoedKey = key
+	if key is not None:
+		_echoedKeyTimes.append(key.time)
 	_queueEcho(
 		_interruptsForCharacters(),
 		lambda: eventHandler.executeEvent("typedCharacter", focus, ch=character),

@@ -746,6 +746,17 @@ def _onEvent(eventType: str, source: Node | None, detail1: int, detail2: int, an
 	now = time.monotonic()
 	if eventType.startswith("object:state-changed:"):
 		state = eventType[len("object:state-changed:") :]
+		if state == "focused" and detail1:
+			# A field whose role changed while unfocused (e.g. an unhidden password entry) must be
+			# re-checked before withholding text-changed data (issue #67).
+			_roles.pop(source.key, None)
+		elif state in ("checked", "pressed"):
+			# Toggling a "Show password" control in this application may switch a sibling password
+			# field's role without emitting accessible-role.
+			for key in [
+				k for k, role in _roles.items() if k[0] == source.busName and role == "password text"
+			]:
+				_roles.pop(key, None)
 		if _probesShown and state in _SHOWN_STATES:
 			with _queueLock:
 				_shown.append((source, now))
