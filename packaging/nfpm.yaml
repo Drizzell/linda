@@ -56,6 +56,11 @@ contents:
     expand: true
     file_info:
       mode: 0644
+  - src: ${LINDA_KEYD_ROOT}/usr/share/selinux/packages/linda-keyd.cil
+    dst: /usr/share/selinux/packages/linda-keyd.cil
+    expand: true
+    file_info:
+      mode: 0644
 
 # What the helper needs at run time is the system's: systemd to run it, logind and polkit to admit a
 # client, and the system bus to reach them. The helper itself is linked statically and needs no

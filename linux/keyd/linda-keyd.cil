@@ -1,0 +1,4 @@
+; Allow systemd (init_t) to open /dev/uinput (event_device_t) on behalf of linda-keyd.service
+; (StandardInput=file:/dev/uinput, StandardOutput=file:/dev/uinput) and allow linda-keyd to
+; read, write, and ioctl the inherited descriptor under enforcing SELinux (e.g. Fedora).
+(allow init_t event_device_t (chr_file (getattr ioctl open read write)))

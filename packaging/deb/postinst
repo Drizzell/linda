@@ -16,6 +16,8 @@ if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigur
 	if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
 		# modules-load.d is read at boot; the unit wants /dev/uinput now.
 		modprobe uinput >/dev/null 2>&1 || true
+		# polkit reads action files as the package unpacks, before systemd-sysusers makes linda-keyd.
+		systemctl try-restart polkit.service >/dev/null 2>&1 || true
 		systemctl --system daemon-reload >/dev/null || true
 		if [ -n "$2" ]; then
 			action=restart

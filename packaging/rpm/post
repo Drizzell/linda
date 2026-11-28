@@ -4,6 +4,16 @@
 # reload the manager. Without Fedora's update helper, as on openSUSE, the preset is asked directly.
 systemd-sysusers linda-keyd.conf || :
 
+if command -v semodule >/dev/null 2>&1 && [ -d /sys/fs/selinux ]; then
+	# Allow systemd to open /dev/uinput for StandardInput=file:/dev/uinput under enforcing SELinux.
+	semodule -i /usr/share/selinux/packages/linda-keyd.cil >/dev/null 2>&1 || :
+fi
+
+if [ -d /run/systemd/system ]; then
+	# polkit reads action files as the package unpacks, before systemd-sysusers makes linda-keyd.
+	systemctl try-restart polkit.service >/dev/null 2>&1 || :
+fi
+
 if [ "$1" -eq 1 ]; then
 	if [ -x /usr/lib/systemd/systemd-update-helper ]; then
 		/usr/lib/systemd/systemd-update-helper install-system-units linda-keyd.service || :

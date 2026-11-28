@@ -415,6 +415,7 @@ def test_keydServiceInstallsTheHelpersUnitUserAndAction(tmp_path: Path):
 		f"{PREFIX}/lib/sysusers.d/linda-keyd.conf",
 		f"{PREFIX}/lib/modules-load.d/linda-keyd.conf",
 		f"{PREFIX}/share/polkit-1/actions/io.github.mudb0y.linda.keyd.policy",
+		f"{PREFIX}/share/selinux/packages/linda-keyd.cil",
 	}
 	found = {"/" + str(p.relative_to(destDir)) for p in destDir.rglob("*") if p.is_file()}
 	assert found == service | {f"{PREFIX}/{libDir}/linda/{name}" for name in builtFiles()}, found
@@ -440,6 +441,8 @@ def test_keydServiceInstallsTheHelpersUnitUserAndAction(tmp_path: Path):
 	policy = read(f"{PREFIX}/share/polkit-1/actions/io.github.mudb0y.linda.keyd.policy")
 	assert '<action id="io.github.mudb0y.linda.keyd.capture">' in policy
 	assert "<allow_active>yes</allow_active>" in policy and "<allow_any>no</allow_any>" in policy
+	cil = read(f"{PREFIX}/share/selinux/packages/linda-keyd.cil")
+	assert "(allow init_t event_device_t (chr_file (getattr ioctl open read write)))" in cil
 
 
 def test_desktopEntryAndMetadataSayWhatLindaIs(installed: Installed):

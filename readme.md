@@ -253,7 +253,7 @@ This installs it, makes the helper's system user, loads the kernel's virtual key
 sudo apt install ./linda-keyd_amd64.deb
 ```
 
-On Fedora, this downloads and installs the package, makes the helper's system user and loads the kernel's virtual keyboard module. The packages are not signed until there is a package repository for them, and Fedora 45 refuses a package without a signature unless `--no-gpgchecks` is given.
+On Fedora, this downloads and installs the package, makes the helper's system user, installs the SELinux policy module for `/dev/uinput`, reloads polkit, and loads the kernel's virtual keyboard module. The packages are not signed until there is a package repository for them, and Fedora 45 refuses a package without a signature unless `--no-gpgchecks` is given.
 
 ```
 sudo dnf install --no-gpgchecks https://github.com/Mudb0y/linda/releases/download/linda-keyd/linda-keyd.x86_64.rpm
@@ -320,14 +320,28 @@ meson compile -C build-keyd
 sudo meson install -C build-keyd --no-rebuild
 ```
 
-Make the helper's system user, load the kernel's virtual keyboard module, which happens by itself from the next boot on, and start the service now and at every boot.
+Make the helper's system user, reload polkit so it picks up the new user and action file, load the kernel's virtual keyboard module (which happens by itself from the next boot on), and start the service now and at every boot.
 
 ```
 sudo systemd-sysusers
 ```
 
 ```
+sudo systemctl try-restart polkit
+```
+
+```
 sudo modprobe uinput
+```
+
+On distributions with enforcing SELinux (such as Fedora), also load the SELinux module that allows systemd to open `/dev/uinput` for the service, and if you built inside your home directory ensure the installed files have their system labels before restarting polkit:
+
+```
+sudo semodule -i /usr/share/selinux/packages/linda-keyd.cil
+```
+
+```
+sudo restorecon -v /usr/share/polkit-1/actions/io.github.mudb0y.linda.keyd.policy /usr/lib/systemd/system/linda-keyd.service && sudo systemctl try-restart polkit
 ```
 
 ```

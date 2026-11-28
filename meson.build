@@ -107,6 +107,9 @@ if get_option('keyd_service')
   install_data('linux/keyd/io.github.mudb0y.linda.keyd.policy',
     install_dir: get_option('datadir') / 'polkit-1' / 'actions',
   )
+  install_data('linux/keyd/linda-keyd.cil',
+    install_dir: get_option('datadir') / 'selinux' / 'packages',
+  )
 endif
 
 if get_option('program')

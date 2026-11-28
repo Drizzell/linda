@@ -1,6 +1,12 @@
 #!/bin/sh
 # As %systemd_postun_with_restart: on an upgrade a running service is restarted, which systemd's
-# file trigger does at the end of the transaction for a unit marked here.
+# file trigger does at the end of the transaction for a unit marked here. On removal, remove the
+# SELinux module installed by %post.
+if [ "$1" -eq 0 ]; then
+	if command -v semodule >/dev/null 2>&1 && [ -d /sys/fs/selinux ]; then
+		semodule -r linda-keyd >/dev/null 2>&1 || :
+	fi
+fi
 if [ "$1" -ge 1 ]; then
 	if [ -x /usr/lib/systemd/systemd-update-helper ]; then
 		/usr/lib/systemd/systemd-update-helper mark-restart-system-units linda-keyd.service || :

@@ -108,7 +108,8 @@ jobs:
             /usr/lib/systemd/system/linda-keyd.service \
             /usr/lib/sysusers.d/linda-keyd.conf \
             /usr/lib/modules-load.d/linda-keyd.conf \
-            /usr/share/polkit-1/actions/io.github.mudb0y.linda.keyd.policy
+            /usr/share/polkit-1/actions/io.github.mudb0y.linda.keyd.policy \
+            /usr/share/selinux/packages/linda-keyd.cil
           do
             test -f "$file"
           done
@@ -129,6 +130,7 @@ jobs:
             /usr/lib/sysusers.d/linda-keyd.conf \
             /usr/lib/modules-load.d/linda-keyd.conf \
             /usr/share/polkit-1/actions/io.github.mudb0y.linda.keyd.policy \
+            /usr/share/selinux/packages/linda-keyd.cil \
             /etc/systemd/system/multi-user.target.wants/linda-keyd.service
           do
             if [ -e "$file" ] || [ -L "$file" ]; then
