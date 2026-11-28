@@ -374,10 +374,12 @@ class AtSpi(NVDAObject):
 		# WhatsApp Web's message box has, though its text is still in the paragraph inside it. One with
 		# no role at all, as YouTube's comment box is, is a section, and gets a paragraph of its own for
 		# each line once Return is pressed in it; as on Windows, every editable element that takes the
-		# focus is an editor, whatever its role. An editable document keeps the reading it had.
+		# focus is an editor, whatever its role. So is an editable document, as the body of a message
+		# Thunderbird composes is, which holds its paragraphs as an element does and has no browse mode
+		# to read them; NVDA reads one through a CompoundDocument on Windows.
 		return (
 			self.toolkit == GECKO
-			and (self.role == Role.EDITABLETEXT or ("editable" in states and self.role != Role.DOCUMENT))
+			and (self.role == Role.EDITABLETEXT or "editable" in states)
 			and "focusable" in states
 			and "Hypertext" in self.atspiInterfaces
 			and self.atspiAttributes.get("tag") not in ("textarea", "input")
