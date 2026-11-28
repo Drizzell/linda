@@ -1729,7 +1729,11 @@ def test_kernelBrowseAndFocusModeKeys(desktop: DesktopSession, keyboard: StandIn
 	"""test_browseKeys.test_browseAndFocusModeKeys, the keys typed on the stand-in."""
 	webSession.requireBrowseLibraries()
 	webSession.startFirefox(desktop, "keys.html")
-	env = {**browseKeys.probeHooks(tmp_path), "LINDA_TEST_KEYD_SOCKET": keyboard.path}
+	env = {
+		**browseKeys.probeHooks(tmp_path),
+		"LINDA_TEST_KEYD_SOCKET": keyboard.path,
+		"LINDA_TEST_KEYD_VIRTUAL": virtualKeyboardName(),
+	}
 	nvda = desktop.startNVDA(browseKeys.browseConfig(tmp_path), env=env)
 	nvda.waitForLog("Buffer rendered", browseKeys.BUFFER_BOUND)
 	browseKeys.waitForCapture(nvda, "browse", timeout=browseKeys.BUFFER_BOUND)
