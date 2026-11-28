@@ -327,6 +327,15 @@ def _focusDesktop() -> None:
 	import api
 	import eventHandler
 
+	from linuxPlatform.wine import arbitrator as wineArbitrator
+
+	if wineArbitrator.shouldSuppressFocusDesktop():
+		_setForeground(None)
+		wineArbitrator.refocusWineIfActive()
+		from linuxPlatform import inputHook
+
+		inputHook.notifyCaptureChanged()
+		return
 	focus = api.getFocusObject()
 	if focus is api.getDesktopObject():
 		return
@@ -479,6 +488,11 @@ def activeWindow() -> Node | None:
 			_setForeground(window)
 		return window
 	return _foreground
+
+
+def isForegroundActive() -> bool:
+	"""Whether the last-activated top-level window is currently active."""
+	return _foreground is not None and _foregroundActive
 
 
 def _isTopLevelUnderParent(c: Client, node: Node, parent: Node) -> bool:
@@ -972,12 +986,19 @@ def _isBlur(event) -> bool:
 
 
 def _trackWindow(event) -> None:
+	from linuxPlatform.wine import arbitrator as wineArbitrator
+
 	eventType, source = event[0], event[1]
+	if wineArbitrator.shouldSuppressAtspiNode(source):
+		return
 	log.debug(f"AT-SPI: {eventType} on {source}")
 	if eventType == "window:activate":
+		if not _isSwitcher(source):
+			wineArbitrator.onAtspiNativeWindowActivated(processIDOf(source))
 		_setForeground(source)
 		_rescans.clear()
 	elif source == _foreground:
+		wineArbitrator.onAtspiNativeWindowDeactivated(processIDOf(source))
 		_setForeground(source, active=False)
 
 
@@ -1125,7 +1146,11 @@ def _processFocus(event, mayRetry: bool = True) -> bool:
 	"""Queue gainFocus for a focus event if it still holds; True if it did, or was already the focus."""
 	import eventHandler
 
+	from linuxPlatform.wine import arbitrator as wineArbitrator
+
 	source = event[1]
+	if wineArbitrator.shouldSuppressAtspiNode(source):
+		return False
 	try:
 		if not _ownsActiveWindow(source):
 			log.debug(f"AT-SPI focus: {event[0]} on {source} dropped; its application is not active")
@@ -1184,6 +1209,8 @@ def _processFocus(event, mayRetry: bool = True) -> bool:
 		return False
 	_focusWhileHung.clear()
 	_activationWhileHung.clear()
+	if not _isSwitcher(source):
+		wineArbitrator.onAtspiNativeFocus(processIDOf(source))
 	_noteSelectionFocus(node, obj)
 	eventHandler.queueEvent("gainFocus", obj)
 	return True

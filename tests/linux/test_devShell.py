@@ -13,6 +13,7 @@ LINDA_ variables in and gives its command the PATH the shell itself made:
 import importlib.machinery
 import importlib.util
 import os
+import platform
 import re
 import shutil
 import struct
@@ -303,6 +304,33 @@ def _benchBin(value: str) -> None:
 	assert re.fullmatch(r"/nix/store/[0-9a-z]{32}-linda-bench-[^/]+/bin/linda-bench", value), value
 
 
+def _mingwMcfgthreadLib(value: str) -> None:
+	_holds(_directory(value), "libmcfgthread.a", "libmcfgthread.dll.a")
+
+
+def _mingwMcfgthreadInc(value: str) -> None:
+	_holds(_directory(value), "mcfgthread/gthr.h", "mcfgthread/version.h")
+
+
+def _wineDir(value: str) -> None:
+	directory = _directory(value)
+	_holds(
+		directory / "bin",
+		"nvdaControllerClient64.dll",
+		"nvdaControllerClient32.dll",
+		"linda_ncalrpc_host64.exe",
+		"linda_ncalrpc_host32.exe",
+		"linda_wine_bridge64.exe",
+		"linda_wine_helper32.exe",
+		"linda_hook64.dll",
+		"linda_hook32.dll",
+		"linda_browse64.dll",
+		"linda_browse32.dll",
+	)
+	_holds(directory / "bin64", "nvdaControllerClient.dll")
+	_holds(directory / "bin32", "nvdaControllerClient.dll")
+
+
 #: Every LINDA_ variable the shell exports, with what makes its value right.
 SHELL_VARIABLES: dict[str, Callable[[str], None]] = {
 	"LINDA_ICU_LIB_DIR": _icuLibDir,
@@ -341,7 +369,13 @@ SHELL_VARIABLES: dict[str, Callable[[str], None]] = {
 	"LINDA_RIG_PATH": _searchPath,
 	"LINDA_RIG_XDG_DATA_DIRS": _searchPath,
 	"LINDA_RIG_FONTCONFIG_FILE": _rigFontconfigFile,
+	"LINDA_MINGW64_MCFGTHREAD_LIB": _mingwMcfgthreadLib,
+	"LINDA_MINGW32_MCFGTHREAD_LIB": _mingwMcfgthreadLib,
+	"LINDA_MINGW64_MCFGTHREAD_INC": _mingwMcfgthreadInc,
+	"LINDA_MINGW32_MCFGTHREAD_INC": _mingwMcfgthreadInc,
 }
+if platform.machine() == "x86_64":
+	SHELL_VARIABLES["LINDA_WINE_DIR"] = _wineDir
 
 
 @pytest.mark.parametrize("name", SHELL_VARIABLES)
@@ -574,3 +608,20 @@ def test_openevvDriverDirectoryHoldsTheDriverAndTheEngine():
 	target = os.readlink(engine)
 	assert target.startswith(STORE) and target.endswith("/lib/libeci.so.1"), target
 	_elfFile(target)
+
+
+@pytest.mark.parametrize("searchPath", ["PATH", "LINDA_RIG_PATH"])
+def test_wineAndMinGwToolsAreOnPath(searchPath: str):
+	"""Cross-compilers for 64-bit and 32-bit Windows PE targets and (on x86_64) Wine are on PATH."""
+	path = os.environ[searchPath]
+	tools = [
+		"x86_64-w64-mingw32-gcc",
+		"i686-w64-mingw32-gcc",
+		"x86_64-w64-mingw32-objdump",
+		"i686-w64-mingw32-objdump",
+		"make",
+	]
+	if platform.machine() == "x86_64":
+		tools.extend(["wine", "wineboot", "wineserver"])
+	missing = [tool for tool in tools if not shutil.which(tool, path=path)]
+	assert not missing, f"missing on {searchPath}: {missing}"

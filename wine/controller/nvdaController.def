@@ -1,0 +1,9 @@
+EXPORTS
+	nvdaController_testIfRunning
+	nvdaController_speakText
+	nvdaController_cancelSpeech
+	nvdaController_brailleMessage
+	nvdaController_getProcessId
+	nvdaController_speakSsml
+	nvdaController_setOnSsmlMarkReachedCallback
+	nvdaController_isSpeaking

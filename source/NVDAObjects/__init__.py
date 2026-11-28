@@ -282,7 +282,10 @@ class NVDAObject(
 		@rtype: generator
 		"""
 		if sys.platform != "win32":
-			# Linux has no window handles; every OS-level object is an AT-SPI accessible.
+			# Linux has no window handles; objects are either bridged Wine windows or AT-SPI accessibles.
+			import NVDAObjects.Wine
+
+			yield NVDAObjects.Wine.WineObject
 			import NVDAObjects.AtSpi
 
 			yield NVDAObjects.AtSpi.AtSpi

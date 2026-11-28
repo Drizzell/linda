@@ -683,6 +683,16 @@ class BrowseModeTreeInterceptor(treeInterceptorHandler.TreeInterceptor):
 			gui.mainFrame.prePopup()
 			d = self.ElementsListDialog(self)
 			d.ShowModal()
+			if sys.platform != "win32":
+				pendingActivate = getattr(d, "_pendingActivate", None)
+				pendingMove = getattr(d, "_pendingMove", None)
+				d.Destroy()
+				gui.mainFrame.postPopup()
+				if pendingActivate is not None:
+					pendingActivate()
+				if pendingMove is not None:
+					core.callLater(100, pendingMove)
+				return
 			d.Destroy()
 			gui.mainFrame.postPopup()
 
@@ -1803,6 +1813,44 @@ class ElementsListDialog(
 		evt.Skip()
 
 	def onAction(self, activate):
+		if sys.platform != "win32":
+			prevFocus = gui.mainFrame.prevFocus
+			document = self.document
+			item = self.tree.GetSelection()
+			item = self.tree.GetItemData(item).item
+			# Save off the last selected element type on to the class so its used in initialization next time.
+			self.__class__.lastSelectedElementType = self.lastSelectedElementType
+			if activate:
+				if self.IsModal():
+					self._pendingActivate = item.activate
+					self.EndModal(wx.ID_OK)
+				else:
+					self.Close()
+					item.activate()
+			else:
+
+				def move():
+					speech.cancelSpeech()
+					# Avoid double announce if item.obj is about to gain focus.
+					if not (
+						document.passThrough
+						and getattr(item, "obj", False)
+						and item.obj != prevFocus
+						and controlTypes.State.FOCUSABLE in item.obj.states
+					):
+						# #8831: Report before moving because moving might change the focus, which
+						# might mutate the document, potentially invalidating info if it is
+						# offset-based.
+						item.report()
+					item.moveTo()
+
+				if self.IsModal():
+					self._pendingMove = move
+					self.EndModal(wx.ID_OK)
+				else:
+					self.Close()
+					core.callLater(100, move)
+			return
 		prevFocus = gui.mainFrame.prevFocus
 		self.Close()
 		# Save off the last selected element type on to the class so its used in initialization next time.

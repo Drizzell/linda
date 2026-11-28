@@ -86,6 +86,61 @@ else
   )
 endif
 
+wine_dir = pkglibdir / 'wine'
+wine_bin_files = [
+  'nvdaControllerClient64.dll',
+  'nvdaControllerClient32.dll',
+  'linda_ncalrpc_host64.exe',
+  'linda_ncalrpc_host32.exe',
+  'linda_wine_bridge64.exe',
+  'linda_wine_helper32.exe',
+  'linda_hook64.dll',
+  'linda_hook32.dll',
+  'linda_browse64.dll',
+  'linda_browse32.dll',
+]
+if get_option('wine_bridge')
+  prebuilt_wine = get_option('prebuilt_wine')
+  if prebuilt_wine != ''
+    foreach name : wine_bin_files
+      if not fs.is_file(prebuilt_wine / 'bin' / name)
+        error('-Dprebuilt_wine names @0@, which holds no bin/@1@'.format(prebuilt_wine, name))
+      endif
+      install_data(prebuilt_wine / 'bin' / name, install_dir: wine_dir / 'bin', install_mode: 'rwxr-xr-x')
+    endforeach
+    foreach archdir : ['bin64', 'bin32']
+      if not fs.is_file(prebuilt_wine / archdir / 'nvdaControllerClient.dll')
+        error('-Dprebuilt_wine names @0@, which holds no @1@/nvdaControllerClient.dll'.format(prebuilt_wine, archdir))
+      endif
+      install_data(
+        prebuilt_wine / archdir / 'nvdaControllerClient.dll',
+        install_dir: wine_dir / archdir,
+        install_mode: 'rwxr-xr-x',
+      )
+    endforeach
+  else
+    make = find_program('make')
+    find_program('x86_64-w64-mingw32-gcc')
+    find_program('i686-w64-mingw32-gcc')
+    find_program('widl')
+    wine_build = meson.current_build_dir() / 'wine'
+    custom_target('wine-bridge',
+      output: wine_bin_files,
+      command: [
+        'sh', '-c',
+        'make -C "$1" BUILD_DIR="$2" all && for f in ' + ' '.join(wine_bin_files) + '; do cp -f "$2/bin/$f" "$3/$f"; done',
+        'wine-bridge', src / 'wine', wine_build, '@OUTDIR@',
+      ],
+      console: true,
+      build_always_stale: true,
+      build_by_default: true,
+    )
+    meson.add_install_script(
+      make, '-C', src / 'wine', 'BUILD_DIR=' + wine_build, 'PREFIX=' + wine_dir, 'install',
+    )
+  endif
+endif
+
 if get_option('keyd_service')
   # Where systemd looks whatever the library directory, as its own packages install.
   systemd_lib = prefix / 'lib'
@@ -227,6 +282,7 @@ print("; ".join(missing))
       'ICU_LIB_DIR': icu_lib_dir,
       'ICU_VERSION_MAJOR': icu_major,
       'OPENEVV_DRIVER_DIR': openevv,
+      'WINE_DIR_ENTRY': get_option('wine_bridge') ? '\t"LINDA_WINE_DIR": "' + wine_dir + '",\n' : '',
     },
   )
 

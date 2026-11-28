@@ -148,6 +148,7 @@
               nvdaCldr
               espeak
               libraries
+              wineBridge
               ;
             inherit openevvDriver;
           };
@@ -183,6 +184,29 @@
             # which a Nix build cannot enter; cargo test in engine/ runs them there.
             doCheck = false;
           };
+
+          # Cross-compilers and static mcfgthread libraries for Wine-side 32-bit and 64-bit PE targets.
+          mingw64Cc = pkgs.pkgsCross.mingw-msvcrt-x86_64.stdenv.cc;
+          mingw32Cc = pkgs.pkgsCross.mingw-msvcrt-i686.stdenv.cc;
+          mingw64McfgLib = "${lib.getLib pkgs.pkgsCross.mingw-msvcrt-x86_64.windows.mcfgthreads}/lib";
+          mingw32McfgLib = "${lib.getLib pkgs.pkgsCross.mingw-msvcrt-i686.windows.mcfgthreads}/lib";
+          mingw64McfgInc = "${lib.getDev pkgs.pkgsCross.mingw-msvcrt-x86_64.windows.mcfgthreads}/include";
+          mingw32McfgInc = "${lib.getDev pkgs.pkgsCross.mingw-msvcrt-i686.windows.mcfgthreads}/include";
+          wineBridge =
+            if pkgs.stdenv.hostPlatform.isx86_64 then
+              pkgs.callPackage ./nix/wine.nix {
+                inherit
+                  mingw64Cc
+                  mingw32Cc
+                  mingw64McfgLib
+                  mingw32McfgLib
+                  mingw64McfgInc
+                  mingw32McfgInc
+                  ;
+                wine = pkgs.wineWow64Packages.stable;
+              }
+            else
+              null;
         in
         {
           apps =
@@ -217,6 +241,8 @@
             linda-keyd-deb = keydPackages.deb;
             linda-keyd-rpm = keydPackages.rpm;
             linda-keyd-arch = keydPackages.arch;
+          } // lib.optionalAttrs (wineBridge != null) {
+            linda-wine = wineBridge;
           };
 
           checks = import ./tests/linux/vm {
@@ -290,6 +316,11 @@
               git
               # libclang, for crates whose bindings bindgen generates.
               rustPlatform.bindgenHook
+              # Wine-side 32-bit and 64-bit PE cross-compilers and WoW64 Wine runtime.
+              mingw64Cc
+              mingw32Cc
+            ] ++ lib.optionals pkgs.stdenv.hostPlatform.isx86_64 [
+              pkgs.wineWow64Packages.stable
             ];
 
             # PipeWire's headers and pkg-config file, for crates that link
@@ -412,6 +443,13 @@
               includes = [ "${pkgs.fontconfig.out}/etc/fonts/conf.d" ];
             };
 
+            # Static mcfgthread library directories for MinGW -static builds, kept out of
+            # NIX_LDFLAGS so native Linux builds are unaffected and tests/linux/rig preserves them.
+            LINDA_MINGW64_MCFGTHREAD_LIB = mingw64McfgLib;
+            LINDA_MINGW32_MCFGTHREAD_LIB = mingw32McfgLib;
+            LINDA_MINGW64_MCFGTHREAD_INC = mingw64McfgInc;
+            LINDA_MINGW32_MCFGTHREAD_INC = mingw32McfgInc;
+
             # The host session exports one pointing at its own alsa-lib and
             # PipeWire's libjack. Inherited, it would put host audio libraries
             # ahead of the pinned ones in every process started from here,
@@ -434,6 +472,9 @@
               # library built in the checkout keeps it.
               export LINDA_VBUF_LIB=''${LINDA_VBUF_LIB:-${libraries}/lib/linda/libnvdaVbuf.so}
               export LINDA_VBUF_ENGINE=''${LINDA_VBUF_ENGINE:-${libraries}/lib/linda/libbre_vbuf.so}
+              ${lib.optionalString (wineBridge != null) ''
+                export LINDA_WINE_DIR=''${LINDA_WINE_DIR:-${wineBridge}}
+              ''}
               # The search path the build inputs' hooks made, for tests/linux/test_mesonInstall.py, which
               # configures the Meson build inside the rig, where only LINDA_ variables get in.
               export LINDA_PKG_CONFIG_PATH=$PKG_CONFIG_PATH

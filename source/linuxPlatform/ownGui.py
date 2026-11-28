@@ -585,7 +585,7 @@ def _presentTreeChange(treeRef: weakref.ref, isStateChange: bool) -> None:
 	import api
 
 	tree = treeRef()
-	if tree is None or _isGone(tree):
+	if tree is None or _isGone(tree) or focusedTree() is not tree:
 		return
 	present = getattr(api.getFocusObject(), "presentWxTreeChange", None)
 	if present is not None:
@@ -598,6 +598,18 @@ def focusIsCheckList() -> bool:
 		isinstance(window, (wx.CheckListBox, nvdaControls.AutoWidthColumnCheckListCtrl))
 		for window in _focusAndItsParent()
 	)
+
+
+def _applyInitialDialogFocus(topLevel: wx.Window, window: wx.Window) -> None:
+	if _isGone(window) or _isGone(topLevel):
+		return
+	if isinstance(topLevel, wx.Dialog):
+		current = _focusedWindow([topLevel])
+		defaultBtn = topLevel.GetDefaultItem() or topLevel.FindWindow(topLevel.GetAffirmativeId())
+		if current is not None and current is not window and current is not defaultBtn:
+			# Do not steal focus back if the user has already moved to another control.
+			return
+	_upstreamSetFocus(window)
 
 
 def _setFocusOnceActive(self) -> None:
@@ -624,7 +636,7 @@ def _setFocusOnceActive(self) -> None:
 				return
 			_awaitFirstFocus(topLevel)
 			# After wx has given the focus to whatever it last saw focused, as it does on activation.
-			wx.CallAfter(lambda: None if _isGone(window) or _isGone(topLevel) else _upstreamSetFocus(window))
+			wx.CallAfter(_applyInitialDialogFocus, topLevel, window)
 
 		topLevel.Bind(wx.EVT_ACTIVATE, focusOnceActive)
 	topLevel._lindaFocusTarget = target

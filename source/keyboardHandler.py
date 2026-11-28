@@ -333,6 +333,17 @@ def internal_keyDownEvent(vkCode: int, scanCode: int, extended: bool, injected: 
 		# #6017: handle typed characters in Win10 RS2 and above where we can't detect typed characters in-process
 		# This code must be in the 'finally' block as code above returns in several places yet we still want to execute this particular code.
 		focus = api.getFocusObject()
+		if sys.platform != "win32":
+			if (
+				not gestureExecuted
+				and not isNVDAModifierKey(vkCode, extended)
+				and vkCode not in KeyboardInputGesture.NORMAL_MODIFIER_KEYS
+				and any(cls.__module__.startswith("NVDAObjects.Wine") for cls in type(focus).__mro__)
+			):
+				ev = _linuxInputHook.deliveringKey()
+				if ev is not None and ev.typing and ev.text:
+					for ch in ev.text:
+						eventHandler.queueEvent("typedCharacter", focus, ch=ch)
 		if (
 			shouldUseToUnicodeEx(focus)
 			# And we only want to do this if the gesture did not result in an executed action

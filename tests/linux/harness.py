@@ -1124,6 +1124,7 @@ def startLauncher(
 	*arguments: str,
 	env: dict[str, str | None] | None = None,
 	recordLevel: int = LOG_ERROR,
+	isolate: bool = True,
 ) -> Launch:
 	"""Start source/linda.py with arguments, in directory, under the checks runChild makes.
 
@@ -1149,21 +1150,23 @@ def startLauncher(
 			**(env or {}),
 		},
 	)
-	overlay = Path(tempfile.mkdtemp(prefix="overlay-", dir=directory))
-	command = isolatedCommand(
-		overlay,
-		[
-			sys.executable,
-			"-I",
-			"-B",
-			str(Path(__file__).resolve()),
-			"launch",
-			str(directory / "events.jsonl"),
-			str(recordLevel),
-			str(LAUNCHER),
-			*arguments,
-		],
-	)
+	launchCmd = [
+		sys.executable,
+		"-I",
+		"-B",
+		str(Path(__file__).resolve()),
+		"launch",
+		str(directory / "events.jsonl"),
+		str(recordLevel),
+		str(LAUNCHER),
+		*arguments,
+	]
+	if isolate:
+		overlay: Path | None = Path(tempfile.mkdtemp(prefix="overlay-", dir=directory))
+		command = isolatedCommand(overlay, launchCmd)
+	else:
+		overlay = None
+		command = launchCmd
 	with open(directory / "stdout.txt", "w") as stdout, open(directory / "stderr.txt", "w") as stderr:
 		started = time.monotonic()
 		process = subprocess.Popen(command, env=environment, cwd=directory, stdout=stdout, stderr=stderr)

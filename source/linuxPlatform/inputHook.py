@@ -243,6 +243,8 @@ def _watch(source: KeySource) -> None:
 			# Asked again while capturing, as the source lets its grabs go when the focus leaves the window
 			# they are on, and takes them again only once asked.
 			if capture != captured or capture != "off":
+				if setExternal := getattr(source, "setExternalForeground", None):
+					setExternal(_externalForegroundProcess(focus) if capture != "off" else None)
 				source.setCapture(capture, _processOf(focus) if capture != "off" else None)
 				captured = capture
 		# Nothing else holds the keyboard for input help or lets it go during recovery: a look that
@@ -304,6 +306,28 @@ def holdsKeyboard() -> bool:
 
 def _onBrowseModeStateChange() -> None:
 	_changed.set()
+
+
+def notifyCaptureChanged() -> None:
+	"""Wake the keyboard watcher when focus or external foreground changes."""
+	_changed.set()
+
+
+def _externalForegroundProcess(focus) -> int | None:
+	"""Return the host process ID if focus is an active Wine foreground window (no AT-SPI window events)."""
+	try:
+		from NVDAObjects.Wine import WineObject
+	except Exception:  # noqa: BLE001
+		return None
+	if not isinstance(focus, WineObject):
+		return None
+	try:
+		from linuxPlatform.wine import arbitrator
+	except Exception:  # noqa: BLE001
+		return None
+	if not arbitrator.isWineForeground():
+		return None
+	return _processOf(focus)
 
 
 def _modeNow() -> CaptureMode | None:

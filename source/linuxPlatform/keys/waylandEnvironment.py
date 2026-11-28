@@ -209,6 +209,10 @@ class WaylandEnvironment:
 		kernel source exists."""
 		self.feed.setCapture(mode, processID)
 
+	def setExternalForeground(self, processID: int | None) -> None:
+		"""Tell the capture feed about a non-AT-SPI foreground window (such as Wine)."""
+		self.feed.setExternalForeground(processID)
+
 	# The kernel source's environment.
 
 	def attach(self, source) -> None:

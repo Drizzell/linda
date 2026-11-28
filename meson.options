@@ -20,3 +20,7 @@ option('openevv_driver', type: 'string', value: '',
   description: 'openevv\'s NVDA driver directory, as nix/openevv-driver.nix lays it out; empty leaves openevv out')
 option('doc_languages', type: 'string', value: 'all',
   description: 'The languages to build the user guide, commands quick reference and change log in, separated by commas, or all; the interface falls back to English, which is always worth keeping')
+option('wine_bridge', type: 'boolean', value: false,
+  description: 'Build and install the Wine bridge and NVDA Controller Client PE binaries')
+option('prebuilt_wine', type: 'string', value: '',
+  description: 'A directory holding bin/, bin64/, and bin32/ of Wine PE binaries from an earlier build, installed instead of building them')

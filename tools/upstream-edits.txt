@@ -139,10 +139,25 @@ source/NVDAObjects/AtSpi/textInfo.py
 source/NVDAObjects/AtSpi/words.py
   Linux runtime: added. Word movement in Firefox's fields, whose caret stops
   at the end of a word on Linux, which only Linux imports
+source/NVDAObjects/Wine/__init__.py
+  Linux runtime: added. NVDAObjects for Windows applications bridged from
+  Wine, which only Linux imports
+source/NVDAObjects/Wine/controls.py
+  Linux runtime: added. Win32 control overlays for bridged Wine objects,
+  which only Linux imports
+source/NVDAObjects/Wine/msaa.py
+  Linux runtime: added. MSAA and IAccessible2 role/state mappings and overlay
+  for bridged Wine objects, which only Linux imports
+source/NVDAObjects/Wine/textInfo.py
+  Linux runtime: added. TextInfo implementations for bridged Wine objects
+  (Edit, RichEdit, IA2, UIA), which only Linux imports
+source/NVDAObjects/Wine/uia.py
+  Linux runtime: added. UIA overlay for bridged Wine objects, which only Linux
+  imports
 source/NVDAObjects/__init__.py
-  Linux runtime: getPossibleAPIClasses yields only NVDAObjects.AtSpi.AtSpi
-  on Linux, where there are no window handles and every object of another
-  process is an AT-SPI accessible
+  Linux runtime: getPossibleAPIClasses yields NVDAObjects.Wine.WineObject
+  ahead of NVDAObjects.AtSpi.AtSpi on Linux so bridged Wine windows route
+  to WineObject while native Linux windows fall through to AtSpi
 source/NVDAObjects/window/winword.py
   import safety: RegisterWindowMessage at module level runs only on Windows;
   documentNavigation.paragraphHelper, which kept code uses, imports winword.
@@ -380,7 +395,9 @@ source/argsParsing.py
   English and never translated, says Linda where upstream's says NVDA; the
   parser also knows --register-desktop and --unregister-desktop, so that the
   help lists them, though linda.py acts on them before parsing; --install-addon
-  installs an add-on package
+  installs an add-on package; --setup-wine, --unsetup-wine, --wine-prefix,
+  --wine-loader, and --wine-exec are listed for the help while linda.py handles
+  them before parsing
 source/audio/soundSplit.py
   Linux runtime: sound split sets other applications' volumes through
   Windows' audio session manager, and linuxPlatform implements no
@@ -401,7 +418,10 @@ source/baseObject.py
 source/braille/brailleHandler.py
   Linux runtime: the display acknowledgement timer is a
   linuxPlatform.ioThread.WaitableTimer, since Linux has no waitable timer
-  handles; terminate closes it instead of cancelling and closing a handle
+  handles; terminate closes it instead of cancelling and closing a handle.
+  _clearAll, setTether, and _doNewObject clear _regionsPendingUpdate when
+  clearing mainBuffer so a queued caret move from the prior object cannot
+  raise LookupError in _handlePendingUpdate during the same core pump cycle
   every platform: a display driver whose __init__ raises is unregistered
   from pre_configSave, as whatever kept it alive, a cycle through its
   traceback among it, would have its settings saved from a section never
@@ -444,6 +464,11 @@ source/browseMode.py
   would raise; and says it too when the walk up from such an element ends
   at the root with every action failed, as under a compositor, where no
   element has a location to click at
+  Linux runtime: script_elementsList and ElementsListDialog.onAction
+  defer the browse-mode move callback until after ShowModal returns and
+  gui.mainFrame.postPopup completes on wxGTK, preventing modal teardown
+  and popup-close focus restoration from cancelling the target item's
+  announcement
 source/buildVersion.py
   Linux runtime: name is Linda, the name NVDA has on Linux, so that the
   main window, the notification area icon and versionInfo say it
@@ -502,6 +527,10 @@ source/core.py
   Before the exit sound, shutdown stops linuxPlatform.logSupport's requests
   for the error sound, which are made on a thread of their own and would
   otherwise play over the exit sound or outlive it.
+  Linux runtime: once CorePump is ready, main() starts
+  linuxPlatform.wine.server so Windows applications under Wine can bridge
+  accessibility and controller calls to Linda, and stops it during shutdown
+  before terminating IAccessible support.
   every platform: doStartupDialogs() shows nothing once shutdown has been
   triggered: wx.CallAfter runs it after the core
   pump's first cycles on GTK, so a quick exit ran it inside the wx.Yield of

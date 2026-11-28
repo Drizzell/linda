@@ -90,6 +90,27 @@ exit.
 Install the NVDA add-on package (.nvda-addon) at PATH into Linda.
 If Linda is already running, the installation request is sent to the running copy without replacing it.
 Positional arguments naming .nvda-addon files are accepted as well.
+.TP
+.BR \-\-setup\-wine " [\fIPATH\fR]"
+Configure a Wine or Steam Proton prefix for Linda accessibility and NVDA Controller Client support,
+and exit without starting the screen reader.
+Initializes the prefix if needed, stages Linda's bridge binaries and 32/64-bit
+nvdaControllerClient DLL shims, and registers auto-start services.
+The prefix may be given positionally, via \-\-wine\-prefix, or via STEAM_COMPAT_DATA_PATH/WINEPREFIX.
+.TP
+.BR \-\-unsetup\-wine " [\fIPATH\fR]"
+Remove Linda's auto-start services, staged bridge binaries, and Linda-owned controller shims from
+a Wine or Proton prefix, and exit without starting the screen reader.
+.TP
+.BR \-\-wine\-prefix " \fIPATH\fR"
+Target Wine prefix directory for \-\-setup\-wine, \-\-unsetup\-wine, or \-\-wine\-exec.
+.TP
+.BR \-\-wine\-loader " \fIPATH\fR"
+Wine or Proton executable to use with \-\-setup\-wine, \-\-unsetup\-wine, or \-\-wine\-exec.
+.TP
+.BR \-\-wine\-exec " \fICOMMAND\fR [\fIARG\fR ...]"
+Export Linda's Wine bridge environment (including PRESSURE_VESSEL_FILESYSTEMS_RO,
+WINE_HOST_XDG_RUNTIME_DIR, and WINEPATH) and execute COMMAND (such as Steam's %command%).
 .PP
 The options \-\-install, \-\-install\-silent, \-\-create\-portable, \-\-create\-portable\-silent,
 \-\-portable\-path, \-\-launcher, \-\-enable\-start\-on\-logon, \-\-copy\-portable\-config and
@@ -125,6 +146,12 @@ An installation knows where its libraries, eSpeak NG, ICU and openevv's driver a
 The variables LINDA_VBUF_LIB, LINDA_VBUF_ENGINE, LINDA_PWSINK_LIB, LINDA_ESPEAK_LIB,
 LINDA_ESPEAK_DATA_DIR, LINDA_ICU_LIB_DIR, LINDA_ICU_VERSION_MAJOR, LINDA_OPENEVV_DRIVER_DIR and
 LINDA_AUDIO_SINK, when set, name others instead; they are for development and testing.
+.PP
+For Windows applications under Wine or Proton, LINDA_WINE_DIR and LINDA_WINE_BIN_DIR locate
+Linda's cross-compiled PE binaries; LINDA_WINE_BRIDGE=off disables the Wine bridge server;
+LINDA_WINE_BRIDGE_INFO overrides the bridge discovery file path; LINDA_WINE_DISABLE_DISCOVERY=1
+disables automatic host-side prefix attachment; and WINE_HOST_XDG_RUNTIME_DIR forwards the host
+runtime directory into containerized runners such as Steam pressure-vessel.
 .SH SEE ALSO
 .BR linda-say (1)
 .PP

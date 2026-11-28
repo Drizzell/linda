@@ -1,0 +1,10 @@
+LIBRARY nvdaControllerClient32.dll
+EXPORTS
+	nvdaController_testIfRunning@0
+	nvdaController_speakText@4
+	nvdaController_cancelSpeech@0
+	nvdaController_brailleMessage@4
+	nvdaController_getProcessId@4
+	nvdaController_speakSsml@16
+	nvdaController_setOnSsmlMarkReachedCallback@4
+	nvdaController_isSpeaking@4
