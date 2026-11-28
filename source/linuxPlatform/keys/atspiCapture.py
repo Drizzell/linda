@@ -158,6 +158,7 @@ class AtspiCaptureFeed:
 		self._foreground: Key | None = None
 		#: The windows whose last word was that they are active, the latest last.
 		self._active: list[Key] = []
+		self._externalForeground: int | None = None
 		self._processes: dict[str, int] = {}
 		self._askingProcess: set[str] = set()
 		#: Whether each object is a top-level window, as far as known.
@@ -402,9 +403,35 @@ class AtspiCaptureFeed:
 			self._focusCapture(focused, now)
 		self._publish()
 
+	def _promoteExternalForeground(self) -> None:
+		pid = self._externalForeground
+		if pid is None:
+			return
+		extKey = (f"<external:{pid}>", "/window")
+		self._processes[extKey[0]] = pid
+		self._foreground = extKey
+
+	def setExternalForeground(self, processID: int | None) -> None:
+		"""Track a non-AT-SPI foreground window (such as Wine) when no native AT-SPI window is active."""
+		with self._lock:
+			if processID == self._externalForeground:
+				return
+			self._externalForeground = processID
+			now = self._now()
+			if processID is not None:
+				if self._foreground is None or self._foreground[0].startswith("<external:"):
+					self._promoteExternalForeground()
+					self._lastWindowEventAt = now
+					self._followFocus(now)
+			elif self._foreground is not None and self._foreground[0].startswith("<external:"):
+				self._foreground = None
+				self._lastWindowEventAt = now
+				self._followFocus(now)
+
 	def _activated(self, key: Key, now: float) -> None:
 		with self._lock:
 			self._lastWindowEventAt = now
+			self._externalForeground = None
 			if key in self._active:
 				self._active.remove(key)
 			elif len(self._active) >= MAX_ACTIVE:
@@ -419,6 +446,8 @@ class AtspiCaptureFeed:
 		with self._lock:
 			self._lastWindowEventAt = now
 			candidate = self._leave(lambda window: window == key)
+			if self._foreground is None and self._externalForeground is not None:
+				self._promoteExternalForeground()
 			self._followFocus(now)
 		self._confirm(candidate)
 
@@ -458,6 +487,8 @@ class AtspiCaptureFeed:
 				# Its windows went with it, and the keyboard cannot come back to one.
 				self._windowNumbers.pop(self._anchor, None)
 				self._dropAnchor()
+			if self._foreground is None and self._externalForeground is not None:
+				self._promoteExternalForeground()
 			self._followFocus(now)
 		self._confirm(candidate)
 
@@ -472,6 +503,8 @@ class AtspiCaptureFeed:
 			if self._anchor == key:
 				self._windowNumbers.pop(key, None)
 				self._dropAnchor()
+			if self._foreground is None and self._externalForeground is not None:
+				self._promoteExternalForeground()
 			self._followFocus(now)
 		self._confirm(candidate)
 
@@ -779,6 +812,7 @@ class AtspiCaptureFeed:
 			self._askingParent.clear()
 			self._lookTimer = None
 			self._foreground = None
+			self._externalForeground = None
 			self._active = []
 			self._processes.clear()
 			self._topLevels.clear()

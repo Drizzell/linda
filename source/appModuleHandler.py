@@ -163,13 +163,14 @@ def getAppNameFromProcessID(processID: int, includeExt: bool = False) -> str:
 		# LibreOffice is soffice.bin and its app module would be soffice_bin, not Windows' soffice.
 		if processID == globalVars.appPid:
 			return "nvda"
-		appName = _linuxProcesses.getAppName(processID)
+		appName = _linuxProcesses.getAppName(processID, includeExt=includeExt)
 		if not appName:
 			return appName
+		modKey = _linuxProcesses.getAppName(processID) if includeExt else appName
 		# An add-on's app module can fail to import here; fetchAppModule imports it again straight after
 		# and reports the failure there.
 		try:
-			return _importAppModuleForExecutable(appName).getAppNameFromHost(processID)
+			return _importAppModuleForExecutable(modKey).getAppNameFromHost(processID)
 		except (AttributeError, LookupError, ImportError):
 			pass
 		return appName

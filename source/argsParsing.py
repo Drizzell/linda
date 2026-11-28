@@ -280,8 +280,10 @@ def _createNVDAArgParser() -> NoConsoleOptionParser:
 	if sys.platform != "win32":
 		# linda.py acts on these before this parser sees the command line; they are here for the help.
 		from linuxPlatform import desktopRegistration
+		from linuxPlatform.wine import setup as wineSetup
 
 		desktopRegistration.addOptions(parser)
+		wineSetup.addOptions(parser)
 		parser.add_argument(
 			"--install-addon",
 			action="append",

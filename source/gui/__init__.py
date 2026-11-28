@@ -214,6 +214,9 @@ class MainFrame(wx.Frame):
 		self.prevFocusAncestors = None
 		if sys.platform != "win32":
 			# The window manager gives focus back to the window that had it before the popup.
+			from linuxPlatform.wine import arbitrator as wineArbitrator
+
+			wineArbitrator.onOwnGuiPopupClosed()
 			return
 		if not winUser.isWindowVisible(winUser.getForegroundWindow()):
 			# The current foreground window is invisible, so we want to return to the previous foreground window.

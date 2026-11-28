@@ -7,6 +7,7 @@ NVDA asks of one is either in /proc or answered by a pidfd.
 import os
 import re
 import select
+import sys
 import threading
 import weakref
 from dataclasses import dataclass
@@ -283,8 +284,31 @@ def _firstArgument(args: list[str]) -> str:
 	return args[0]
 
 
+def _wineProcessInfo(processID: int | None):
+	if processID is None:
+		return None
+	mod = sys.modules.get("linuxPlatform.wine.manager")
+	if mod is None:
+		return None
+	info = mod.getWineProcessInfo(processID)
+	if info is not None and not getattr(info, "alive", True):
+		return None
+	return info
+
+
+def _isWineProcessAlive(processID: int | None) -> bool:
+	if processID is None:
+		return True
+	mod = sys.modules.get("linuxPlatform.wine.manager")
+	if mod is None:
+		return False
+	return mod.isWineProcessAlive(processID)
+
+
 def getExecutablePath(processID: int) -> str:
 	"""The executable's path. Raises OSError when it cannot be read, as for another user's process."""
+	if processID is not None and processID < 0 and (wineInfo := _wineProcessInfo(processID)) is not None:
+		return wineInfo.exePath or wineInfo.exeName
 	return os.readlink(f"/proc/{processID}/exe").removesuffix(" (deleted)")
 
 
@@ -295,7 +319,7 @@ def findExecutablePath(processID: int) -> str | None:
 		return None
 
 
-def getAppName(processID: int | None) -> str:
+def getAppName(processID: int | None, includeExt: bool = False) -> str:
 	"""The application name NVDA keys app modules and profile triggers on.
 
 	It is the executable's name in lower case, as on Windows, without NixOS's wrapper decoration.
@@ -305,6 +329,12 @@ def getAppName(processID: int | None) -> str:
 		# Upstream's placeholder objects and those of the unit tests belong to no process. Windows
 		# finds no process with this ID either and answers with an empty name, and so does this.
 		return ""
+	if (wineInfo := _wineProcessInfo(processID)) is not None and wineInfo.exeName:
+		base = os.path.basename(wineInfo.exeName.replace("\\", "/"))
+		stem, ext = os.path.splitext(base)
+		if includeExt and ext.lower() == ".exe":
+			return base
+		return (stem if ext.lower() == ".exe" else base).lower()
 	args: list[str] | None = None
 	try:
 		executable = os.path.basename(getExecutablePath(processID))
@@ -332,6 +362,14 @@ def getAppName(processID: int | None) -> str:
 		# module takes it, and cleanup() drops that module once the process is seen to be gone.
 		return ""
 	name = _unwrap(executable).lower()
+	if name.startswith("wine") or name == "wineserver":
+		if args is None:
+			args = _readCommandLine(processID)
+		for arg in args:
+			base = os.path.basename(arg.replace("\\", "/"))
+			stem, ext = os.path.splitext(base)
+			if ext.lower() == ".exe" and stem:
+				return base if includeExt else stem.lower()
 	for interpreter in _interpreters:
 		if interpreter.executable.fullmatch(name):
 			if args is None:
@@ -480,6 +518,8 @@ _elfClass64 = 2
 
 def getArchitecture(processID: int) -> str:
 	"""The architecture the process runs as, or "unknown", which Windows also answers when it cannot tell."""
+	if (wineInfo := _wineProcessInfo(processID)) is not None and wineInfo.arch:
+		return wineInfo.arch
 	header = _readElfHeader(processID)
 	if header is None:
 		return "unknown"
@@ -488,6 +528,8 @@ def getArchitecture(processID: int) -> str:
 
 def is64Bit(processID: int) -> bool:
 	"""Whether the process is 64-bit; False when that cannot be read, as upstream answers on Windows."""
+	if (wineInfo := _wineProcessInfo(processID)) is not None and wineInfo.arch:
+		return wineInfo.arch == "AMD64"
 	header = _readElfHeader(processID)
 	return header is not None and header[0] == _elfClass64
 
@@ -505,7 +547,7 @@ def isOtherUser(processID: int | None) -> bool:
 	owner of the files in /proc/PID, which are root's for a process that makes itself undumpable, as
 	ssh-agent does.
 	"""
-	if processID is None:
+	if processID is None or processID < 0:
 		return False
 	try:
 		with open(f"/proc/{processID}/status", "rb") as f:
@@ -530,6 +572,8 @@ def getProductInfo(processID: int) -> tuple[str, str]:
 
 	:raises RuntimeError: When the process has gone, as Windows does when it has no handle for it.
 	"""
+	if (wineInfo := _wineProcessInfo(processID)) is not None and wineInfo.exeName:
+		return os.path.basename(wineInfo.exeName.replace("\\", "/")), ""
 	try:
 		path = getExecutablePath(processID)
 	except PermissionError:
@@ -576,9 +620,14 @@ class ProcessWatch:
 		self._lock = threading.Lock()
 		self._poll: select.poll | None = None
 		self._startTime: bytes | None = None
+		self._isWineSynthetic = False
 		if processID is None:
 			# No process can end under objects that belong to none, and reporting them dead would have
 			# cleanup() drop their app module, and the objects' reference to it, on every focus change.
+			return
+		if processID < 0:
+			self._isWineSynthetic = True
+			self._alive = _isWineProcessAlive(processID)
 			return
 		try:
 			pidfd = os.pidfd_open(processID)
@@ -599,6 +648,9 @@ class ProcessWatch:
 	def isAlive(self) -> bool:
 		if not self._alive:
 			return False
+		if self._isWineSynthetic:
+			self._alive = _isWineProcessAlive(self.processID)
+			return self._alive
 		with self._lock:
 			if self._poll is not None:
 				if self._poll.poll(0):

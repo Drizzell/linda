@@ -25,6 +25,10 @@ SESSION_REPORT_OPTION = "--session-report"
 #: As the only argument, asks the running copy to take the keyboard back, through
 #: linuxPlatform.controlSocket, instead of starting the screen reader.
 TAKE_KEYBOARD_OPTION = "--take-keyboard"
+#: Options handled before NVDA's argument parser for Wine/Proton prefix setup and command execution.
+WINE_SETUP_OPTION = "--setup-wine"
+WINE_UNSETUP_OPTION = "--unsetup-wine"
+WINE_EXEC_OPTION = "--wine-exec"
 
 
 def _tell(message: str) -> None:
@@ -67,6 +71,24 @@ def _handOverToOutsideOption(option: str) -> NoReturn:
 	from linuxPlatform import controlSocket
 
 	controlSocket.takeKeyboard()
+
+
+def _handOverToWineSetup(arguments: list[str]) -> NoReturn:
+	from linuxPlatform import bootstrap
+
+	bootstrap.install()
+	from linuxPlatform.wine import setup
+
+	setup.cliMain(arguments)
+
+
+def _handOverToWineExec(arguments: list[str]) -> NoReturn:
+	from linuxPlatform import bootstrap
+
+	bootstrap.install()
+	from linuxPlatform.wine import setup
+
+	setup.execMain(arguments)
 
 
 _startupAddonHandlers: list[object] = []
@@ -122,6 +144,17 @@ def main() -> NoReturn:
 			_tell(f"{givenOptions[0]} takes no other argument, so nothing was done")
 			sys.exit(2)
 		_handOverToOutsideOption(sys.argv[1])
+	cliArgs = sys.argv[1:]
+	if WINE_EXEC_OPTION in cliArgs:
+		execIdx = cliArgs.index(WINE_EXEC_OPTION)
+		if "-h" not in cliArgs[:execIdx] and "--help" not in cliArgs[:execIdx]:
+			_handOverToWineExec(cliArgs)
+	if (
+		(WINE_SETUP_OPTION in cliArgs or WINE_UNSETUP_OPTION in cliArgs)
+		and "-h" not in cliArgs
+		and "--help" not in cliArgs
+	):
+		_handOverToWineSetup(cliArgs)
 	from linuxPlatform import bootstrap
 
 	bootstrap.install()

@@ -246,7 +246,7 @@ if sys.platform != "win32":
 
 		def presentWxTreeChange(self, tree: wx.TreeCtrl, isStateChange: bool) -> None:
 			"""Called by linuxPlatform.ownGui when the tree has changed while it has no item selected."""
-			if ownGui.hasSelection(tree):
+			if ownGui.focusedTree() is tree and ownGui.hasSelection(tree):
 				eventHandler.queueEvent("gainFocus", self)
 
 	class NvdaGtkWxTreeItem(NVDAObject):
@@ -324,7 +324,7 @@ if sys.platform != "win32":
 
 		def presentWxTreeChange(self, tree: wx.TreeCtrl, isStateChange: bool) -> None:
 			"""Called by linuxPlatform.ownGui when tree has changed while this is NVDA's focus."""
-			if tree is not self._tree:
+			if tree is not self._tree or ownGui.focusedTree() is not tree:
 				return
 			selection = tree.GetSelection()
 			if isStateChange and selection == self._item:

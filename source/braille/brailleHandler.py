@@ -208,6 +208,8 @@ class BrailleHandler(baseObject.AutoPropertyObject):
 		"""Clear the braille buffers and update the braille display."""
 		self.autoScroll(enable=False)
 		self.mainBuffer.clear()
+		if sys.platform != "win32":
+			self._regionsPendingUpdate.clear()
 		if self.buffer is self.messageBuffer:
 			self._dismissMessage(False)
 		self.update()
@@ -319,6 +321,8 @@ class BrailleHandler(baseObject.AutoPropertyObject):
 			return
 		self._tether = tether
 		self.mainBuffer.clear()
+		if sys.platform != "win32":
+			self._regionsPendingUpdate.clear()
 
 	def _get_shouldAutoTether(self) -> bool:
 		return self.enabled and config.conf["braille"]["tetherTo"] == TetherTo.AUTO.value
@@ -816,6 +820,8 @@ class BrailleHandler(baseObject.AutoPropertyObject):
 	def _doNewObject(self, regions):
 		self.autoScroll(enable=False)
 		self.mainBuffer.clear()
+		if sys.platform != "win32":
+			self._regionsPendingUpdate.clear()
 		focusToHardLeftSet = False
 		for region in regions:
 			if (

@@ -1,0 +1,6 @@
+EXPORTS
+LindaBrowseDispatch
+LindaBrowseNotifyUiaEvent
+LindaBrowseReleaseDoc
+LindaBrowseReleaseAll
+LindaBrowseFree

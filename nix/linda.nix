@@ -40,6 +40,8 @@
   keydService ? false,
   # A build with librariesOnly, whose libraries the program installs instead of building its own.
   libraries ? null,
+  # Cross-compiled Wine PE bridge and NVDA Controller Client binaries from nix/wine.nix.
+  wineBridge ? null,
 }:
 
 let
@@ -72,12 +74,17 @@ let
   # What the Meson build must have written into linuxPlatform/installPaths.py: the dev shell's
   # values, and the libraries where this package installed them.
   libDir = "${placeholder "out"}/lib/linda";
-  installedPaths = runtimeEnv // {
-    LINDA_VBUF_LIB = "${libDir}/libnvdaVbuf.so";
-    LINDA_VBUF_ENGINE = "${libDir}/libbre_vbuf.so";
-    LINDA_PWSINK_LIB = "${libDir}/libpwsink.so";
-    LINDA_AUDIO_SINK = "pipewire";
-  };
+  installedPaths =
+    runtimeEnv
+    // {
+      LINDA_VBUF_LIB = "${libDir}/libnvdaVbuf.so";
+      LINDA_VBUF_ENGINE = "${libDir}/libbre_vbuf.so";
+      LINDA_PWSINK_LIB = "${libDir}/libpwsink.so";
+      LINDA_AUDIO_SINK = "pipewire";
+    }
+    // lib.optionalAttrs (!librariesOnly && wineBridge != null) {
+      LINDA_WINE_DIR = "${libDir}/wine";
+    };
 
   # NVDA's release, from the lines source/buildVersion.py sets it with.
   versionLines = lib.splitString "\n" (builtins.readFile ../source/buildVersion.py);
@@ -157,6 +164,10 @@ stdenv.mkDerivation {
       (lib.mesonOption "openevv_driver" "${openevvDriver}")
       # icu-uc's pkg-config file names the dev output, which holds no library.
       (lib.mesonOption "icu_lib_dir" "${lib.getLib icu}/lib")
+    ]
+    ++ lib.optionals (!librariesOnly && wineBridge != null) [
+      (lib.mesonBool "wine_bridge" true)
+      (lib.mesonOption "prebuilt_wine" "${wineBridge}")
     ];
 
   nativeBuildInputs =
@@ -249,6 +260,24 @@ stdenv.mkDerivation {
       echo "error: lib/linda holds no linda-keyd"
       exit 1
     fi
+    ${lib.optionalString (wineBridge != null) ''
+      for pe in nvdaControllerClient64.dll nvdaControllerClient32.dll \
+        linda_ncalrpc_host64.exe linda_ncalrpc_host32.exe \
+        linda_wine_bridge64.exe linda_wine_helper32.exe \
+        linda_hook64.dll linda_hook32.dll \
+        linda_browse64.dll linda_browse32.dll; do
+        if [ ! -f "$out/lib/linda/wine/bin/$pe" ]; then
+          echo "error: lib/linda/wine/bin holds no $pe"
+          exit 1
+        fi
+      done
+      for archdir in bin64 bin32; do
+        if [ ! -f "$out/lib/linda/wine/$archdir/nvdaControllerClient.dll" ]; then
+          echo "error: lib/linda/wine/$archdir holds no nvdaControllerClient.dll"
+          exit 1
+        fi
+      done
+    ''}
     # Where documentationUtils looks for the Help menu's pages when NVDA runs from source.
     for page in userGuide keyCommands changes; do
       if [ ! -f "${appDir}/../user_docs/en/$page.html" ]; then

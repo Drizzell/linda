@@ -492,6 +492,11 @@ class WaylandRoute(RoutedKeySource):
 				self._loggedCapture = mode
 				log.debug(f"Keys captured for {mode} mode")
 
+	def setExternalForeground(self, processID: int | None) -> None:
+		with self._lock:
+			if self._environment is not None:
+				self._environment.setExternalForeground(processID)
+
 	def _sender(self) -> KeySource | None:
 		kernel = self._kernel
 		if kernel is not None and self._isKernel and getattr(kernel, "canType", False):

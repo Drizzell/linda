@@ -1097,6 +1097,14 @@ def main():
 	global _pump
 	_pump = CorePump()
 	requestPump()
+	if sys.platform != "win32":
+		from linuxPlatform.wine import server as wineServer
+
+		log.debug("Starting Wine bridge server")
+		try:
+			wineServer.start()
+		except Exception:
+			log.error("Failed to start Wine bridge server", exc_info=True)  # noqa: G201
 
 	log.debug("Initializing watchdog")
 	watchdog.initialize()
@@ -1161,6 +1169,10 @@ def main():
 	import treeInterceptorHandler
 
 	_terminate(treeInterceptorHandler)
+	if sys.platform != "win32":
+		from linuxPlatform.wine import server as wineServer
+
+		_terminate(wineServer, name="Wine bridge server")
 	_terminate(IAccessibleHandler, name="IAccessible support")
 	_terminate(UIAHandler, name="UIA support")
 	_terminate(winConsoleHandler, name="Legacy winConsole support")
