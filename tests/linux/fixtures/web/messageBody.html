@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Message body fixture</title></head>
+<!-- A page that is editable as a whole, as the body of a message Thunderbird composes is: the
+document itself takes the focus and the caret, and holds a paragraph for each paragraph typed. -->
+<body><p>Hello Dan,</p><p><br></p><p>The meeting moved to Friday.</p><p>Thanks</p>
+<script>
+document.designMode = "on";
+// The caret in the first paragraph, as Thunderbird puts it there, before the page takes the focus;
+// made editable, the page has it before the paragraph, where the first arrow moves it into the
+// paragraph and is heard to do nothing.
+getSelection().collapse(document.querySelector("p").firstChild, 0);
+window.focus();
+</script>
+</body></html>
