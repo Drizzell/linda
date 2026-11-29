@@ -62,6 +62,8 @@ def use(listAttributes, appName):
 	handler.processIDOf = lambda node: 4242
 	processes.getAppName = lambda processID: appName
 	handler._eTables.clear()
+	handler._evolutionBuses.clear()
+	handler._eTablesNear.clear()
 	return fake
 
 
@@ -213,6 +215,123 @@ def test_preferencesSectionTabGoesToItsPage(tmp_path: Path):
 	assert v["kept"] == 2, v
 	assert v["left"] == 0, v
 	assert v["sectionKeeps"] is True, v
+
+
+ALT_TAB = """
+import NVDAHelper  # noqa: F401
+import nvwave  # noqa: F401
+import speech  # noqa: F401
+import inputCore  # noqa: F401
+from linuxPlatform import processes
+from linuxPlatform.atspi import handler
+from linuxPlatform.atspi.client import Node
+import NVDAObjects.AtSpi as atspiObjects
+
+
+def node(name):
+	return Node(":1.79", "/" + name, None)
+
+
+# Evolution's main window: the message list in a panel, and beside it, five levels up and three down,
+# the canvas that has the keyboard as the window comes back.
+TREE = {
+	"window": ["split"],
+	"split": ["listSide", "canvasSide"],
+	"listSide": ["panel"],
+	"panel": ["list"],
+	"canvasSide": ["a"],
+	"a": ["b"],
+	"b": ["c"],
+	"c": ["canvas"],
+}
+ROLES = {"window": "frame", "list": "tree table", "canvas": "layered pane", "panel": "panel"}
+PARENTS = {child: parent for parent, children in TREE.items() for child in children}
+state = {"windowActive": True, "searches": 0}
+
+
+class FakeClient:
+	def parent(self, n):
+		name = PARENTS.get(n.path[1:])
+		return node(name) if name else None
+
+	def role(self, n):
+		return ROLES.get(n.path[1:], "filler")
+
+	def states(self, n):
+		name = n.path[1:]
+		if name == "list":
+			return frozenset({"manages-descendants", "showing"})
+		if name == "window":
+			return frozenset({"active", "showing"} if state["windowActive"] else {"showing"})
+		if name == "canvas":
+			return frozenset({"focused", "focusable", "showing"} if state["windowActive"] else {"focusable"})
+		return frozenset({"showing"})
+
+	def attributes(self, n):
+		return {}
+
+	def interfaces(self, n):
+		return frozenset({"Accessible", "Table"} if n.path == "/list" else {"Accessible"})
+
+	def toolkit(self, n):
+		return "gtk"
+
+	def childCount(self, n):
+		return len(TREE.get(n.path[1:], []))
+
+	def children(self, n):
+		return [node(name) for name in TREE.get(n.path[1:], [])]
+
+	def firstMatchWithState(self, n, stateName):
+		state["searches"] += 1
+		return node("canvas") if state["windowActive"] else None
+
+	def selectedRows(self, table):
+		return [7]
+
+	def cellAt(self, table, row, column):
+		return node(f"cell{row}x{column}")
+
+
+fake = FakeClient()
+handler.client = lambda: fake
+atspiObjects._client = lambda: fake
+handler.processIDOf = lambda n: 4242
+processes.getAppName = lambda processID: "evolution"
+window = node("window")
+result = {}
+
+state["windowActive"] = False
+result["inactive"] = handler._focusIn(window)
+result["searchesWhileInactive"] = state["searches"]
+
+state["windowActive"] = True
+canvas = handler._focusIn(window)
+result["firstFocus"] = canvas.path if canvas else None
+handler._focusIn(window)
+result["searchesAfterTwo"] = state["searches"]
+
+activated = handler._focusCandidate(("window:activate", window, 0, 0, None))
+result["activatedFocus"] = activated.path if activated else None
+focused = handler._focusCandidate(("object:state-changed:focused", node("canvas"), 1, 0, None))
+result["canvasFocus"] = focused.path if focused else None
+"""
+
+
+def test_altTabIntoEvolutionGoesToTheSelectedMessage(tmp_path: Path):
+	done = harness.runChild(tmp_path, ALT_TAB, timeout=30)
+	done.assertClean()
+	v = done.value
+	# A window that is not active yet is not searched: nothing in it has the focus.
+	assert v["inactive"] is None, v
+	assert v["searchesWhileInactive"] == 0, v
+	# The first look searches; the next asks the object that held the focus.
+	assert v["firstFocus"] == "/canvas", v
+	assert v["searchesAfterTwo"] == 1, v
+	# The canvas the keyboard is on is taken, by the window's activation or by its own focus event, to
+	# the row of the selected message.
+	assert v["activatedFocus"] == "/cell7x0", v
+	assert v["canvasFocus"] == "/cell7x0", v
 
 
 def test_evolutionsListIsReadAsATreeView(tmp_path: Path):

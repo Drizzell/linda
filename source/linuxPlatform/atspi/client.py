@@ -551,6 +551,9 @@ class Client:
 	def cellTable(self, node: Node) -> Node | None:
 		return self.node(call(node, Atspi.TableCell.get_table))
 
+	def selectedRows(self, table: Node) -> list[int]:
+		return list(call(table, Atspi.Table.get_selected_rows) or [])
+
 	def cellAt(self, table: Node, row: int, column: int) -> Node | None:
 		return self.node(call(table, Atspi.Table.get_accessible_at, row, column))
 
