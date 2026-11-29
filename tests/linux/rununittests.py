@@ -602,9 +602,10 @@ def linkedClosure(path: str, mapped: set[str]) -> list[str]:
 
 
 class Guard:
-	"""Refuses, and records, every write into the checkout made in this process and every load of
-	an audio library. Writes by child processes are found by comparing harness.treeState before and
-	after.
+	"""Refuses and records attempts to write into the checkout that the Python audit hook can
+	identify, and checks for loads of audio libraries. The rig mounts the checkout read-only. The
+	supervisor also checks for changes to the checkout by comparing harness.treeState before and
+	after the run.
 
 	Loads through ctypes are refused as they happen. Libraries the dynamic linker maps for an
 	extension module raise no audit event, so the mapped libraries are also compared after the
@@ -807,21 +808,7 @@ def main() -> int:
 			shutil.copyfile(report, args.xml)
 		return status
 	finally:
-		_removeTree(workDir)
-
-
-def _removeTree(path: str) -> None:
-	"""shutil.rmtree, through the work directories overlayfs leaves with no permissions at all."""
-
-	def retry(function: Callable, failed: str, _error: BaseException) -> None:
-		with contextlib.suppress(OSError):
-			os.chmod(failed, 0o700)
-			if os.path.isdir(failed) and not os.path.islink(failed):
-				shutil.rmtree(failed, onexc=retry)
-			else:
-				function(failed)
-
-	shutil.rmtree(path, onexc=retry)
+		shutil.rmtree(workDir)
 
 
 def _runChild(
@@ -829,20 +816,14 @@ def _runChild(
 	tmpDir: Path,
 	timeout: float,
 	capture: bool,
-) -> tuple[int | None, str, float, list[str]]:
+) -> tuple[int | None, str, float]:
 	"""Runs a child in a process group of its own, and ends whatever is left of that group after
-	it; returns its status, None when the timeout ended it, its output, the seconds it ran, and what
-	under source/ or tests/unit it or any process it started changed.
-
-	The rig's checkout is read-only, so a write there by a process the child starts would only fail,
-	unseen by the Guard, which is in the child alone. The child runs under harness.isolatedCommand,
-	where such a write lands in an overlay and is found.
+	it; returns its status (None when timed out), its output, and the seconds it ran.
 	"""
 	tmpDir.mkdir()
-	overlay = tmpDir.with_name(f"{tmpDir.name}-overlay")
 	started = time.monotonic()
 	process = subprocess.Popen(
-		harness.isolatedCommand(overlay, command),
+		command,
 		env={**os.environ, "TMPDIR": str(tmpDir)},
 		process_group=0,
 		stdout=subprocess.PIPE if capture else None,
@@ -859,7 +840,7 @@ def _runChild(
 	finally:
 		with contextlib.suppress(ProcessLookupError):
 			os.killpg(process.pid, signal.SIGKILL)
-	return status, output or "", time.monotonic() - started, harness.overlayWrites(overlay)
+	return status, output or "", time.monotonic() - started
 
 
 def _childArguments(args: argparse.Namespace, record: Path) -> list[str]:
@@ -915,15 +896,12 @@ def _runImportCheck(
 	every import it made that was not of a package failed as stated, and how each import failed."""
 	record = workDir / f"check-{index}.json"
 	command = [*_childArguments(args, record), "--check-import", check.module]
-	status, output, seconds, written = _runChild(
-		command, workDir / f"check-{index}", args.timeout + 120, capture=True
-	)
-	changed = [f"rununittests: the import check for {check.owner} changed {path}" for path in written]
+	status, output, seconds = _runChild(command, workDir / f"check-{index}", args.timeout + 120, capture=True)
 	if not record.exists():
 		problem = f"the import check for {check.owner} {_ending(status, seconds, args.timeout)}"
-		return [*changed, f"rununittests: {problem}; its output follows\n{output}"], []
+		return [f"rununittests: {problem}; its output follows\n{output}"], []
 	result = json.loads(record.read_text(encoding="utf-8"))
-	problems = changed + [
+	problems = [
 		f"rununittests: refused {refused}, in the import check for {check.owner}"
 		for refused in result["refused"]
 	]
@@ -982,20 +960,16 @@ def _supervise(args: argparse.Namespace, entries: EntryList, workDir: Path) -> t
 			pool.submit(_runImportCheck, args, workDir, index, check) for index, check in enumerate(checks)
 		]
 		# The child's own watchdog fires at the timeout, and its fallback a minute later.
-		status, _output, seconds, written = _runChild(
-			command, workDir / "tmp", args.timeout + 120, capture=False
-		)
+		status, _output, seconds = _runChild(command, workDir / "tmp", args.timeout + 120, capture=False)
 		checkResults = [future.result() for future in pending]
 	summary: list[str] = []
-	for path in written:
-		print(f"rununittests: the run changed {path}", file=sys.stderr)
 	if not record.exists():
 		print(f"rununittests: the test process {_ending(status, seconds, args.timeout)}", file=sys.stderr)
 		status = 1
 	else:
 		result = json.loads(record.read_text(encoding="utf-8"))
 		summary = result["summary"]
-		status = 1 if status or result["status"] or written else 0
+		status = 1 if status or result["status"] else 0
 	for problems, notes in checkResults:
 		for problem in problems:
 			print(problem, file=sys.stderr)

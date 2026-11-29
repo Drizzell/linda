@@ -1196,7 +1196,7 @@ def test_protonContainerPrefixWithBundledControllerDll(
 		wine_bins.controller_dll_64,
 	)
 
-	launch = wine_desktop.start_nvda(SESSION_CONFIG, env=TIMED_SPEECH, isolate=False)
+	launch = wine_desktop.start_nvda(SESSION_CONFIG, env=TIMED_SPEECH)
 	_wait_for_linda_ready(wine_desktop, launch)
 
 	mux = _ProtonContainerMux(

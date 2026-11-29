@@ -212,19 +212,16 @@ class MateSession:
 		path.parent.mkdir(exist_ok=True)
 		runs = self.directory / "runs"
 		runs.mkdir(exist_ok=True)
-		launch = harness.isolatedCommand(
-			Path("$run/overlay"),
-			[
-				sys.executable,
-				"-I",
-				"-B",
-				str(Path(harness.__file__).resolve()),
-				"launch",
-				"$run/events.jsonl",
-				str(harness.LOG_ERROR),
-				str(harness.LAUNCHER),
-			],
-		)
+		launch = [
+			sys.executable,
+			"-I",
+			"-B",
+			str(Path(harness.__file__).resolve()),
+			"launch",
+			"$run/events.jsonl",
+			str(harness.LOG_ERROR),
+			str(harness.LAUNCHER),
+		]
 		# The run directory is the shell's to fill in, and mktemp names it with no character to quote.
 		command = " ".join(f'"{part}"' if part.startswith("$run/") else shlex.quote(part) for part in launch)
 		path.write_text(
@@ -495,7 +492,7 @@ class MateSession:
 		run = runs[index]
 		pid = int(pid)
 		started = self.startedTime(pid) or time.monotonic()
-		return harness.Launch(run, SessionProcess(self, pid), started, run / "overlay")
+		return harness.Launch(run, SessionProcess(self, pid), started)
 
 	def press(self, *chords: str, gap: float = 0.15) -> None:
 		for chord in chords:

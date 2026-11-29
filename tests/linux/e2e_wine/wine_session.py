@@ -656,7 +656,6 @@ class WineDesktop:
 		env: Mapping[str, str | None] | None = None,
 		app_modules_dir: Path | None = None,
 		extra_plugins: Sequence[Path] = (),
-		isolate: bool = True,
 	) -> harness.Launch:
 		hooks_dir = self.braille.hooks_dir
 		if extra_plugins or app_modules_dir is not None:
@@ -674,28 +673,7 @@ class WineDesktop:
 			merged["XKB_DEFAULT_LAYOUT"] = waylandKeyboard.LAYOUT
 		if env:
 			merged.update(env)
-		if isolate:
-			return self.session.startNVDA(config, *arguments, env=merged)
-		directory = self.session.directory / f"nvda{len(self.session._launches)}"
-		configDir = directory / "config"
-		if config.is_dir():
-			shutil.copytree(config, configDir)
-		else:
-			configDir.mkdir(parents=True)
-			shutil.copyfile(config, configDir / "nvda.ini")
-		launch = harness.startLauncher(
-			directory,
-			"-c",
-			str(configDir),
-			"-f",
-			str(directory / "nvda.log"),
-			"--debug-logging",
-			*arguments,
-			env=merged,
-			isolate=False,
-		)
-		self.session._launches.append(launch)
-		return launch
+		return self.session.startNVDA(config, *arguments, env=merged)
 
 	def press(self, *chords: str, gap: float = 0.15) -> None:
 		self.session.press(*chords, gap=gap)

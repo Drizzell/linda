@@ -29,11 +29,9 @@ def runProbe(tmpPath: Path, *args: str, ignoring: Collection[str] = ()) -> dict:
 	"""Run the probe and return its result, once the run has been held to harness.CLEAN_CHECKS,
 	apart from those named in ignoring, which the test expects to fail."""
 	resultPath = tmpPath / "result.json"
-	# The probe's own checks see what its process does; what any process it starts writes lands here.
-	overlay = tmpPath / "overlay"
 	before = harness.treeState()
 	done = subprocess.run(
-		harness.isolatedCommand(overlay, [sys.executable, "-I", "-B", str(PROBE), str(resultPath), *args]),
+		[sys.executable, "-I", "-B", str(PROBE), str(resultPath), *args],
 		capture_output=True,
 		text=True,
 		timeout=900,
@@ -52,7 +50,6 @@ def runProbe(tmpPath: Path, *args: str, ignoring: Collection[str] = ()) -> dict:
 	assert not result["writeViolations"], f"wrote into the repository: {result['writeViolations']}"
 	harness.ChildResult.fromEvents(
 		result["events"],
-		overlay,
 		returnCode=done.returncode,
 		stdout=done.stdout,
 		stderr=done.stderr,

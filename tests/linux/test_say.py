@@ -220,25 +220,21 @@ class Say:
 		self.directory = Path(tempfile.mkdtemp(prefix="say-", dir=home.directory))
 		runner = self.directory / "runner.py"
 		runner.write_text(RUNNER, encoding="utf-8")
-		self.overlay = self.directory / "overlay"
 		self.eventsPath = self.directory / "events.jsonl"
 		self.configBefore = snapshot(home.configDir)
 		self.launcherLogsBefore = {name: (home.stateDir / name).read_bytes() for name in LAUNCHER_LOGS}
 		self.treeBefore = harness.treeState()
-		command = harness.isolatedCommand(
-			self.overlay,
-			[
-				*prefix,
-				sys.executable,
-				"-I",
-				"-B",
-				str(runner),
-				str(HERE / "harness.py"),
-				str(self.eventsPath),
-				str(harness.LAUNCHER),
-				*launcherArguments,
-			],
-		)
+		command = [
+			*prefix,
+			sys.executable,
+			"-I",
+			"-B",
+			str(runner),
+			str(HERE / "harness.py"),
+			str(self.eventsPath),
+			str(harness.LAUNCHER),
+			*launcherArguments,
+		]
 		environment = {**os.environ, **home.environment(), **(env or {})}
 		self.started = time.monotonic()
 		self.process = subprocess.Popen(
@@ -284,7 +280,6 @@ class Say:
 	def result(self) -> harness.ChildResult:
 		return harness.ChildResult.fromEvents(
 			self.events,
-			self.overlay,
 			returnCode=self.process.returncode,
 			stdout=self.stdout,
 			stderr=self.stderr,

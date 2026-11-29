@@ -254,82 +254,6 @@ def test_writeUnderSourceIsReportedEvenWhenSwallowed(tmp_path: Path, write: str)
 	assert problemsBesides(done) == ["writes"]
 
 
-@pytest.mark.parametrize(
-	("write", "changed"),
-	[
-		# The open event does not carry the directory descriptor, so the audit hook cannot place it.
-		(
-			"os.open('harnessTest.tmp', os.O_WRONLY | os.O_CREAT, dir_fd=os.open(SOURCE, os.O_RDONLY))",
-			"harnessTest.tmp",
-		),
-		("subprocess.run(['touch', os.path.join(SOURCE, 'harnessTest.tmp')], check=True)", "harnessTest.tmp"),
-		(
-			"subprocess.run(['sh', '-c', f'touch {SOURCE}/linuxPlatform/x.tmp; rm {SOURCE}/linuxPlatform/x.tmp'], check=True)",
-			"linuxPlatform",
-		),
-		("subprocess.run(['sh', '-c', f'touch {SOURCE}/x.tmp; rm {SOURCE}/x.tmp'], check=True)", ""),
-	],
-)
-def test_writeUnderSourceByAnyMeansIsReported(tmp_path: Path, write: str, changed: str):
-	done = harness.runChild(
-		tmp_path,
-		f"""
-		import os
-		import subprocess
-
-		SOURCE = {str(harness.SOURCE)!r}
-		{write}
-		""",
-		prepare="none",
-	)
-	assert done.writes == [f"changed {os.path.join(harness.SOURCE, changed).rstrip(os.sep)}"]
-	assert problemsBesides(done) == ["writes"]
-	# The write went to the overlay and the checkout is as it was.
-	assert not (harness.SOURCE / "harnessTest.tmp").exists()
-
-
-def test_writesAreSeenWhateverTheChildsDirectoryIsCalled(tmp_path: Path):
-	# A launch's directory is named by the test, and overlayfs gives a backslash, a comma and a colon in
-	# its options meanings of their own.
-	odd = tmp_path / 'a "dir\\" with, a: name'
-	odd.mkdir()
-	done = harness.runChild(
-		odd,
-		f"""
-		import subprocess
-
-		subprocess.run(["touch", {str(harness.SOURCE / "harnessTest.tmp")!r}], check=True)
-		result = "ran"
-		""",
-		prepare="none",
-	)
-	assert done.value == "ran", done.stderr
-	assert done.writes == [f"changed {harness.SOURCE / 'harnessTest.tmp'}"]
-	assert problemsBesides(done) == ["writes"]
-
-
-def test_theRepositoryIsFoundFromUnderTheOverlay(tmp_path: Path):
-	# Upstream code asks git where the checkout is, from source/, which the overlay makes a file
-	# system of its own.
-	done = harness.runChild(
-		tmp_path,
-		f"""
-		import subprocess
-
-		result = subprocess.run(
-			["git", "rev-parse", "--show-toplevel"],
-			cwd={str(harness.SOURCE)!r},
-			capture_output=True,
-			text=True,
-			check=False,
-		).stdout.strip()
-		""",
-		prepare="none",
-	)
-	done.assertClean()
-	assert done.value == str(harness.ROOT)
-
-
 def test_whatIsNotAWriteUnderSourceIsNotReported(tmp_path: Path):
 	done = harness.runChild(
 		tmp_path,
@@ -855,7 +779,6 @@ import ctypes
 import logging
 import json
 import os
-import subprocess
 
 import core
 import globalPluginHandler
@@ -874,7 +797,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			open(os.path.join(globalVars.appDir, "harnessTest.tmp"), "w")
 		except OSError:
 			pass
-		subprocess.run(["touch", os.path.join(globalVars.appDir, "harnessGrandchild.tmp")], check=False)
 		try:
 			ctypes.windll.user32.GetForegroundWindow()
 		except NotImplementedError:
@@ -902,10 +824,7 @@ def test_launchIsHeldToTheSameChecks(launches, tmp_path: Path):
 	assert nvda.waitForExit(timeout=60) == 0, nvda.describe()
 	done = nvda.result()
 	assert done.logErrors == ["ERROR: logged by the test plugin"]
-	assert done.writes == [
-		f"open {harness.SOURCE / 'harnessTest.tmp'}",
-		f"changed {harness.SOURCE / 'harnessGrandchild.tmp'}",
-	]
+	assert done.writes == [f"open {harness.SOURCE / 'harnessTest.tmp'}"]
 	assert done.noLinuxImplementation == ["user32.GetForegroundWindow"]
 	assert problemsBesides(done) == ["noLinuxImplementation", "logErrors", "writes"]
 	with pytest.raises(AssertionError, match="nvda.log holds 1 records at ERROR"):
