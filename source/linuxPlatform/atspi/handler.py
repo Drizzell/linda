@@ -749,7 +749,8 @@ def _onEvent(eventType: str, source: Node | None, detail1: int, detail2: int, an
 		if state == "focused" and detail1:
 			# A field whose role changed while unfocused (e.g. an unhidden password entry) must be
 			# re-checked before withholding text-changed data (issue #67).
-			_roles.pop(source.key, None)
+			if _roles.get(source.key) == "password text":
+				_roles.pop(source.key, None)
 		elif state in ("checked", "pressed"):
 			# Toggling a "Show password" control in this application may switch a sibling password
 			# field's role without emitting accessible-role.
@@ -1975,6 +1976,11 @@ def pumpAll() -> None:
 			_activeDescendants[source.key] = anyData
 		elif eventType == "object:property-change:accessible-role":
 			liveObjects.pop(source.key, None)
+			import api
+
+			for candidate in (eventHandler.lastQueuedFocusObject, api.getFocusObject()):
+				if getattr(candidate, "node", None) == source:
+					candidate.__dict__.pop("isProtected", None)
 	kept = [event for event in _coalesced(events) if not _holdWhileFlooding(event, now)]
 	if _heldDescendantChanges:
 		core.requestPump()

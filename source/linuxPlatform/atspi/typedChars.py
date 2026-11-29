@@ -88,6 +88,12 @@ _echoSinceCancel = False
 _otherSinceCancel = True
 
 
+def _isTerminalFocus() -> bool:
+	import api
+
+	return getattr(api.getFocusObject(), "role", None) == _terminalRole()
+
+
 def _noteTypingKey(pressed: bool) -> bool:
 	"""Note a key going down that types text, on the key source's thread, where it is being delivered."""
 	global _lastTypingKey
@@ -97,7 +103,7 @@ def _noteTypingKey(pressed: bool) -> bool:
 		event = inputHook.deliveringKey()
 		if event is not None and event.typing and event.text >= " ":
 			_lastTypingKey = event
-			if event.reachedApplication and event.text not in NOT_ECHOED:
+			if event.reachedApplication and event.text not in NOT_ECHOED and not _isTerminalFocus():
 				_queueFallback(event)
 	return True
 
@@ -111,8 +117,15 @@ def _queueFallback(key) -> None:
 def _scheduleFallback(key) -> None:
 	if key is _echoedKey or key.time in _echoedKeyTimes:
 		return
+	import api
 	import core
 
+	focus = api.getFocusObject()
+	if focus is None or getattr(focus, "role", None) == _terminalRole():
+		return
+	node = getattr(focus, "node", None)
+	if node is not None and node.key in _textChangeNodes:
+		return
 	try:
 		core.callLater(KEY_FALLBACK_MS, _fallbackEcho, key)
 	except Exception:  # noqa: BLE001
@@ -373,7 +386,12 @@ def _applyToKept(node, kind: str, offset: int, length: int, text: str | None) ->
 
 def _isInsideFocus(node, focus) -> bool:
 	"""Whether node is inside focus, an editable object, within INSIDE_FOCUS_DEPTH parents."""
-	if "editable" not in getattr(focus, "atspiStates", ()):
+	from controlTypes import Role
+
+	if "editable" not in getattr(focus, "atspiStates", ()) and getattr(focus, "role", None) not in (
+		Role.EDITABLETEXT,
+		Role.PASSWORDEDIT,
+	):
 		return False
 	from .client import NodeGone
 	from .handler import client
@@ -388,6 +406,28 @@ def _isInsideFocus(node, focus) -> bool:
 	except NodeGone:
 		pass
 	return False
+
+
+def _readInsertedText(node, offset: int, length: int) -> str:
+	"""Read inserted text from node's AT-SPI Text interface when object:text-changed:insert
+	arrived with empty anyData (e.g. Mutter's ClutterText emitting offset=-1 when typing at the
+	end of GNOME Shell's Alt+F2 StEntry, causing atk-adaptor's get_text(-1, 0) to fail)."""
+	from .client import NodeGone
+	from .handler import client
+
+	c = client()
+	try:
+		if offset >= 0:
+			return c.text(node, offset, offset + length)
+		caret = c.caretOffset(node)
+		if caret >= length:
+			return c.text(node, caret - length, caret)
+		total = c.characterCount(node)
+		if total >= length:
+			return c.text(node, total - length, total)
+	except NodeGone:
+		pass
+	return ""
 
 
 def handleTextChange(
@@ -455,11 +495,14 @@ def handleTextChange(
 		return
 	if kind != "insert":
 		return
-	if len(_textChangeNodes) > _TEXT_CHANGE_NODES_LIMIT:
-		_textChangeNodes.clear()
-	_textChangeNodes.add(objNode.key)
-	if inside:
-		_textChangeNodes.add(node.key)
+	if (
+		text == ""
+		and length > 0
+		and not focus.isProtected
+		and getattr(focus, "atspiRole", None) != "password text"
+		and getattr(focus, "role", None) != _terminalRole()
+	):
+		text = _readInsertedText(objNode, offset, length)
 	if _layoutCheck is not None and not inside:
 		# A rich editor's paragraph and the run of text in it may both report one insert, which would
 		# pair the second with the next key.
@@ -489,6 +532,12 @@ def handleTextChange(
 	# An editor whose paragraph and the run of text in it both report one change echoes it once.
 	if inside and not claimEcho(key.time):
 		return
+	if not focus.isProtected and text is not None:
+		if len(_textChangeNodes) > _TEXT_CHANGE_NODES_LIMIT:
+			_textChangeNodes.clear()
+		_textChangeNodes.add(objNode.key)
+		if inside:
+			_textChangeNodes.add(node.key)
 	_echoedKey = key
 	if key is not None:
 		_echoedKeyTimes.append(key.time)

@@ -199,7 +199,142 @@ atspiHandler._roles[pwNode.key] = "password text"
 atspiHandler._onEvent("object:state-changed:focused", pwNode, 1, 0, None)
 afterFocus = pwNode.key in atspiHandler._roles
 
-result = {"afterToggle": afterToggle, "afterFocus": afterFocus}
+termNode = Node(":1.9", "/term", None)
+atspiHandler._roles[termNode.key] = "terminal"
+atspiHandler._onEvent("object:state-changed:focused", termNode, 1, 0, None)
+terminalKept = termNode.key in atspiHandler._roles
+
+result = {"afterToggle": afterToggle, "afterFocus": afterFocus, "terminalKept": terminalKept}
 """,
 	)
-	assert value == {"afterToggle": [False, True], "afterFocus": False}
+	assert value == {"afterToggle": [False, True], "afterFocus": False, "terminalKept": True}
+
+
+def test_clutterTextNegativeOffsetAndUnpoisonedFallback(tmp_path: Path):
+	"""Mutter's ClutterText (GNOME Shell Alt+F2 StEntry) emits object:text-changed:insert with
+	offset=-1 and empty anyData. handleTextChange reads the inserted character from AT-SPI Text,
+	never reads protected fields, and never poisons _textChangeNodes on empty/unusable inserts."""
+	value = _run(
+		tmp_path,
+		r"""
+import queueHandler
+
+queued = []
+queueHandler.queueFunction = lambda q, fn, *a, **kw: queued.append((fn, a, kw))
+events = []
+eventHandler.executeEvent = lambda name, obj, **kw: events.append((name, obj.label, kw.get("ch")))
+typedChars._interruptsForCharacters = lambda: False
+typedChars._layoutUsesInputMethod = lambda: False
+typedChars._textChangeNodes.clear()
+config.conf = {
+	"keyboard": {
+		"speakTypedCharacters": TypingEcho.EDIT_CONTROLS.value,
+		"speakTypedWords": TypingEcho.OFF.value,
+		"speechInterruptForCharacters": False,
+	},
+}
+
+buffers = {}
+roles = {}
+
+
+class FakeClient:
+	def role(self, node):
+		return roles[node]
+
+	def caretOffset(self, node):
+		# ClutterText leaves caret at -1 when typing at the end.
+		return -1
+
+	def characterCount(self, node):
+		return len(buffers[node])
+
+	def text(self, node, start=0, end=-1):
+		buf = buffers[node]
+		return buf[start:] if end == -1 else buf[start:end]
+
+
+atspiHandler.client = lambda: FakeClient()
+
+
+def flush():
+	while queued:
+		fn, a, kw = queued.pop(0)
+		fn(*a, **kw)
+
+
+def makeKey(ch):
+	return types.SimpleNamespace(text=ch, time=time.monotonic(), typing=True, reachedApplication=True)
+
+
+# 1. ClutterText Alt+F2 insert with offset=-1 and empty anyData="" reads from AT-SPI Text.
+entryNode = Node(":1.10", "/clutter", None)
+roles[entryNode] = "text"
+buffers[entryNode] = "ls"
+entry = types.SimpleNamespace(
+	label="altf2",
+	role=controlTypes.Role.EDITABLETEXT,
+	atspiRole="text",
+	atspiStates=frozenset({"editable", "focused"}),
+	states={controlTypes.State.EDITABLE},
+	isProtected=False,
+	node=entryNode,
+)
+eventHandler.lastQueuedFocusObject = entry
+api.getFocusObject = lambda: entry
+keyS = makeKey("s")
+typedChars._lastKeyDown = lambda: keyS
+typedChars.handleTextChange(entry, "insert", -1, 1, "")
+flush()
+afterClutterInsert = list(events)
+
+# 2. Empty insert whose Text read also fails must NOT poison _textChangeNodes, so fallback still runs.
+silentNode = Node(":1.10", "/silent", None)
+roles[silentNode] = "text"
+buffers[silentNode] = ""
+silent = types.SimpleNamespace(
+	label="silent",
+	role=controlTypes.Role.EDITABLETEXT,
+	atspiRole="text",
+	atspiStates=frozenset({"editable", "focused"}),
+	states={controlTypes.State.EDITABLE},
+	isProtected=False,
+	node=silentNode,
+)
+eventHandler.lastQueuedFocusObject = silent
+api.getFocusObject = lambda: silent
+api.isTypingProtected = lambda: False
+keyQ = makeKey("q")
+typedChars._lastKeyDown = lambda: keyQ
+typedChars.handleTextChange(silent, "insert", -1, 1, "")
+flush()
+poisoned = silentNode.key in typedChars._textChangeNodes
+typedChars._fallbackEcho(keyQ)
+afterFallback = list(events)
+
+# 3. _noteTypingKey does not queue fallback at all when focus is a terminal.
+termNode = Node(":1.11", "/term", None)
+term = types.SimpleNamespace(label="term", role=controlTypes.Role.TERMINAL, node=termNode)
+api.getFocusObject = lambda: term
+from linuxPlatform import inputHook
+keyT = makeKey("t")
+inputHook.deliveringKey = lambda: keyT
+queued.clear()
+typedChars._noteTypingKey(True)
+termQueued = len(queued)
+
+result = {
+	"afterClutterInsert": afterClutterInsert,
+	"poisoned": poisoned,
+	"afterFallback": afterFallback,
+	"termQueued": termQueued,
+}
+""",
+	)
+	assert value["afterClutterInsert"] == [["typedCharacter", "altf2", "s"]]
+	assert value["poisoned"] is False
+	assert value["afterFallback"] == [
+		["typedCharacter", "altf2", "s"],
+		["typedCharacter", "silent", "q"],
+	]
+	assert value["termQueued"] == 0
