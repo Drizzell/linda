@@ -773,9 +773,29 @@ def _disableRememberingFocus(self) -> bool:
 	return _upstreamDisable(self)
 
 
+def _reenableStaticBoxes(window: wx.Window) -> None:
+	"""Toggle enabled descendant wx.StaticBox containers off and on so wxGTK restores Tab traversal to
+	their children.
+
+	In wxGTK, disabling a container before its window is shown and later enabling it leaves any child
+	wx.StaticBox out of the keyboard focus chain even though its controls report themselves enabled and
+	sensitive (affecting every grouped setting on NVDA's Advanced settings panel, including Developer
+	Scratchpad). Toggling the StaticBox itself calls wxStaticBox::DoEnable and restores traversal without
+	changing any child control's own enabled state.
+	"""
+	for child in window.GetChildren():
+		if not child.IsThisEnabled():
+			continue
+		if isinstance(child, wx.StaticBox):
+			_upstreamEnable(child, False)
+			_upstreamEnable(child, True)
+		_reenableStaticBoxes(child)
+
+
 def _enableRestoringFocus(self, enable: bool = True) -> bool:
 	"""wx.Window.Enable, after which a top-level window gives the focus back to the control that had it
-	when the window was disabled.
+	when the window was disabled, and any re-enabled container restores Tab traversal into its static
+	boxes.
 
 	The profiles dialog disables itself while the dialog for a new profile is open. Windows gives the
 	control that had the focus its focus back as the window is enabled and activated again; GTK takes the
@@ -785,6 +805,8 @@ def _enableRestoringFocus(self, enable: bool = True) -> bool:
 	if not enable:
 		return _disableRememberingFocus(self)
 	result = _upstreamEnable(self, enable)
+	if result and self.IsEnabled():
+		_reenableStaticBoxes(self)
 	remembered = getattr(self, "_lindaFocusBeforeDisable", None)
 	if isinstance(self, wx.TopLevelWindow) and remembered is not None:
 		self._lindaFocusBeforeDisable = None
