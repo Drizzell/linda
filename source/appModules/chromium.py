@@ -395,7 +395,7 @@ if sys.platform == "linux":
 			return
 		if _pendingLook is not None:
 			_pendingLook.Stop()
-		_pendingLook = core.callLater(UNSHOWN_LINES_DELAY_MS, _tellOfUnshownLines, obj)
+		_pendingLook = core.callLater(UNSHOWN_LINES_DELAY_MS, _logUnshownLines, obj)
 
 	def _firstSeen(text: str) -> int | None:
 		"""The offset of text's first character with something to see, or None."""
@@ -466,13 +466,12 @@ if sys.platform == "linux":
 				return (node, offset)
 		return None
 
-	def _tellOfUnshownLines(obj) -> None:
-		"""Say, once while a program runs, that it does not tell where its lines wrap, as an Electron
+	def _logUnshownLines(obj) -> None:
+		"""Log, once while a program runs, that it does not tell where its lines wrap, as an Electron
 		program such as Discord does not before Electron 45 unless it was started with
 		--force-renderer-accessibility: Up and Down in its message box then read a paragraph whole, from
 		its start to the next line break typed. Such a program gives no place on the screen to any of its
-		text. Said as soon as the focus settles in its message box, as its window comes to the front too,
-		interrupting what is being said of it."""
+		text."""
 		global _pendingLook
 		_pendingLook = None
 		if api.getFocusObject() != obj or obj.processID in _linesLookedAt:
@@ -489,19 +488,12 @@ if sys.platform == "linux":
 			return
 		if extents.width > 0 or extents.height > 0:
 			return
-		import ui
-
 		# The name the program gives the bus, as Discord, else its executable's.
 		program = handler._applicationName(obj.node.busName) or obj.appModule.appName
-		log.info(f"Chromium: {program} gives its text no place on the screen")
-		ui.message(
-			# Translators: Said once when the focus first comes to the message box of a program built on
-			# Electron, such as Discord, which tells a screen reader where its lines wrap only when started
-			# with the option named.
-			_(
-				"{program} does not tell where its lines wrap, so Up and Down arrow read whole paragraphs. "
-				"Start it with the option --force-renderer-accessibility to read each line.",
-			).format(program=program),
+		log.warning(
+			f"Chromium: {program} does not tell where its lines wrap (gives its text no place on the "
+			"screen), so Up and Down arrow read whole paragraphs. "
+			"Start it with the option --force-renderer-accessibility to read each line.",
 		)
 
 	def _editorHolding(obj) -> RichTextEditor | None:

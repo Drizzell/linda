@@ -313,7 +313,7 @@ source/appModules/chromium.py
   Linux runtime: added. The app module for Chromium, which makes sure
   Chromium builds a page's accessible tree, names a page's landmarks for
   their kind, reads a rich text editor's paragraphs as one text by the
-  lines the screen shows them on, and says once when a program, such as
+  lines the screen shows them on, and logs once when a program, such as
   Discord on Electron 37, does not tell where its lines wrap unless started
   with --force-renderer-accessibility; on Windows, where Chromium is
   chrome.exe, it is the default
