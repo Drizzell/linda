@@ -48,6 +48,11 @@ dependencies = [
 	# secret scanning for logging
 	"detect-secrets==1.5.0",
 	"regex==2026.9.29",
+	# The native Liblouis and BrlAPI bindings are built separately.
+	"PyGObject==3.58.0",
+	"python-xlib==0.33",
+	"pywayland==0.4.19",
+	"xkbcommon==1.5.1",
 ]
 
 [project.urls]
@@ -335,6 +340,17 @@ unsupported-base = "ignore"  # 1 warning
 redundant-cast = "ignore"  # 1 warning
 mismatched-type-name = "ignore"  # 1 warning
 
+[tool.uv]
+default-groups = "all"
+python-preference = "system"
+python-downloads = "automatic"
+environments = ["sys_platform == 'linux'"]
+required-version = ">=0.9"
+
+[tool.uv.sources]
+# The same ConfigObj revision as the Nix build.
+configobj = { git = "https://github.com/DiffSK/configobj", rev = "9c8a0a80c767bf8a3d6493ed01df6c351bddca42" }
+
 [tool.setuptools]
 package-dir = {"" = "source"}
 
@@ -352,6 +368,10 @@ dev-docs = [
 	# For building developer documentation
 	"sphinx==9.2.0",
 	"sphinx-rtd-theme==3.1.0",
+]
+linux-tests = [
+	"pytest==9.1.1",
+	"PyQt6==6.11.0",
 ]
 unit-tests = [
 	# Creating XML unit test reports
