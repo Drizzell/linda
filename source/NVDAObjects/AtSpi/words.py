@@ -51,16 +51,11 @@ class EndOfWordMovement:
 		moved, info = self._hasCaretMoved(bookmark)
 		if not moved and self.shouldFireCaretMovementFailedEvents:
 			eventHandler.executeEvent("caretMovementFailed", self, gesture=gesture)
-		# On Linux the arrow key reaches the application in parallel with NVDA. In editors whose caret
-		# move is detected by bookmark alone (such as MonacoEditor), the caret may already have moved
-		# before `before` was read; compare against the last caret position seen by a caret script.
+		# On Linux the arrow key reaches the application in parallel with NVDA, so the caret may
+		# already have moved before `before` was read (in MonacoEditor, GTK, Chromium, or Gecko);
+		# compare against the last caret position seen by a caret script when _hasCaretMoved sees no move.
 		alreadyMoved = False
-		if (
-			not moved
-			and info is not None
-			and not self.caretMovementDetectionUsesEvents
-			and getattr(self, "_lastWordMovementBookmark", None) is not None
-		):
+		if not moved and info is not None and getattr(self, "_lastWordMovementBookmark", None) is not None:
 			try:
 				alreadyMoved = info.bookmark != self._lastWordMovementBookmark
 			except (RuntimeError, NotImplementedError):

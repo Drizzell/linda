@@ -387,7 +387,8 @@ class ScreenTracker:
 				and now - key.time <= KEY_SECONDS
 				and key.time != self._repeatedPromptKeyTime
 				and caret is not None
-				and caret[0] < len(old)
+				and 0 < caret[0] < len(old)
+				and old[caret[0] - 1].text == old[caret[0]].text
 				and self._isPromptTextAtCaret(caret[0], old[caret[0]])
 			):
 				self._repeatedPromptKeyTime = key.time
@@ -396,6 +397,10 @@ class ScreenTracker:
 				row.changedAt = now
 				row.pendingSince = now
 			return
+		if key is not None and key.kind == "enter":
+			# This Enter already changed the screen; a follow-up VTE wakeup with identical text
+			# must not treat the new prompt as a scrolled repeat and speak it twice.
+			self._repeatedPromptKeyTime = key.time
 		# Exclude trailing blank rows from diffing so appending an identical prompt line (e.g. bare
 		# Enter at ">>> ") keeps existing prompts matched above and marks the new prompt at the caret.
 		oldEnd = len(oldTexts)
