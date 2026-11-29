@@ -535,6 +535,16 @@ class Client:
 		return (call(node, Atspi.Table.get_n_rows), call(node, Atspi.Table.get_n_columns))
 
 	def cellPosition(self, node: Node) -> tuple[int, int]:
+		if "TableCell" not in self.interfaces(node):
+			# ATK's own tables, Evolution's e-table among them, give their cells no TableCell; the table
+			# finds a cell's row and column from its index, as ATK's table interface does.
+			table = self.parent(node)
+			if table is not None and "Table" in self.interfaces(table):
+				index = self.indexInParent(node)
+				return (
+					call(table, Atspi.Table.get_row_at_index, index),
+					call(table, Atspi.Table.get_column_at_index, index),
+				)
 		_ok, row, column = call(node, Atspi.TableCell.get_position)
 		return (row, column)
 

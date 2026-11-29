@@ -981,6 +981,34 @@ def _trackWindow(event) -> None:
 		_setForeground(source, active=False)
 
 
+#: Whether a node is a list of Evolution's own e-table widget, by node key.
+_eTables: dict[tuple[str, str], bool] = {}
+
+
+def isETable(node: Node) -> bool:
+	"""Whether node is a list of Evolution's own e-table widget, its message list among them, rather
+	than a GTK 3 tree view: a table that manages its rows but names no toolkit. It never carries the
+	focused state, which the canvas around it keeps, its cells have no TableCell interface, and none of
+	its rows is ever selected."""
+	known = _eTables.get(node.key)
+	if known is not None:
+		return known
+	from linuxPlatform import processes
+
+	c = client()
+	result = (
+		c.role(node) in ("table", "tree table")
+		and processes.getAppName(processIDOf(node)) == "evolution"
+		and "manages-descendants" in c.states(node)
+		and "toolkit" not in c.attributes(node)
+		and "Table" in c.interfaces(node)
+	)
+	if len(_eTables) > MAX_QUEUED:
+		_eTables.clear()
+	_eTables[node.key] = result
+	return result
+
+
 def _focusCandidate(event) -> Node | None:
 	"""The node a focus event would give the focus to, if it still holds."""
 	eventType, source, _detail1, _detail2, anyData = event
@@ -990,7 +1018,14 @@ def _focusCandidate(event) -> Node | None:
 	if eventType == LEGACY_FOCUS_EVENT and c.toolkit(source).lower() == GECKO_TOOLKIT:
 		return _geckoMenuStart(source)
 	if eventType == "object:active-descendant-changed":
-		if not isinstance(anyData, Node) or "focused" not in c.states(source):
+		if not isinstance(anyData, Node):
+			return None
+		if isETable(source):
+			# Evolution's list says its cursor moved without ever having the focus, and makes its cells
+			# anew for each question, so neither state rules out an event left by keys typed earlier;
+			# its application holds the active window, checked before this.
+			return anyData
+		if "focused" not in c.states(source):
 			return None
 		if c.toolkit(source) == "gtk" and "focused" not in c.states(anyData):
 			# A GTK 3 tree view's cell keeps the focused state while it is current; one without it was

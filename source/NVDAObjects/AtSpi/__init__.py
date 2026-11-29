@@ -225,7 +225,8 @@ def _gtkRowTableColumns(node: Node, tableRole: str, states: frozenset[str]) -> i
 	try:
 		# Native GTK 3 GtkTreeView inherits from GtkWidgetAccessible and sets toolkit=gtk as an
 		# object attribute; custom ATK tables such as LibreOffice's AtkObjectWrapper do not.
-		if c.attributes(node).get("toolkit") != GTK3:
+		if c.attributes(node).get("toolkit") != GTK3 and not handler.isETable(node):
+			# Evolution's lists, its own e-table widget, are read as a GTK 3 tree view is.
 			return None
 		if _ancestorDocumentRole(node) is not None:
 			return None
@@ -1423,6 +1424,11 @@ class TableRowItem(AtSpi):
 
 	def _get_states(self) -> set[State]:
 		states = super().states
+		rowTable = self._rowTable
+		if rowTable is not None and handler.isETable(rowTable[0]):
+			# Evolution's list never marks a row selected, the one its cursor is on included, so a
+			# selectable row would always be said to be not selected.
+			return states
 		# GTK 3 says nothing of a row being selectable; it is, and NVDA leaves the selection of a
 		# selectable item unsaid.
 		states.add(State.SELECTABLE)
