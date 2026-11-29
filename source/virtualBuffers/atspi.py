@@ -163,6 +163,46 @@ def _state(state: State) -> str:
 	return f"state_{state.value}"
 
 
+def _localRole(obj) -> Role | None:
+	"""obj's role from local state only, without calling into the application."""
+	d = obj.__dict__
+	if "_cachedRole" in d:
+		return d["_cachedRole"]
+	cache = d.get("_propertyCache")
+	if isinstance(cache, dict) and "role" in cache:
+		return cache["role"]
+	if not hasattr(obj, "atspiRole"):
+		return getattr(obj, "role", None)
+	return None
+
+
+def _localParent(obj, busName: str, focusAncestors: list | None = None, focusObj=None):
+	"""obj's parent from local caches (container, cached parent, or focus ancestry) on busName."""
+	d = obj.__dict__
+	parent = d.get("container")
+	if parent is None:
+		cache = d.get("_propertyCache")
+		if isinstance(cache, dict):
+			parent = cache.get("parent")
+	if parent is None and focusAncestors is not None:
+		node = getattr(obj, "node", None)
+		if focusObj is not None and (
+			obj is focusObj or (node is not None and getattr(focusObj, "node", None) == node)
+		):
+			parent = focusAncestors[-1] if focusAncestors else None
+		elif node is not None:
+			for i in range(len(focusAncestors) - 1, -1, -1):
+				if getattr(focusAncestors[i], "node", None) == node:
+					parent = focusAncestors[i - 1] if i > 0 else None
+					break
+	if parent is None:
+		return None
+	parentNode = getattr(parent, "node", None)
+	if not isinstance(parentNode, Node) or parentNode.busName != busName:
+		return None
+	return parent
+
+
 class AtSpiBufferTextInfo(VirtualBufferTextInfo):
 	def _normalizeControlField(self, attrs: textInfos.ControlField):
 		role = Role(int(attrs.get("role", Role.UNKNOWN.value)))
@@ -475,6 +515,30 @@ class AtSpiBufferTextInfo(VirtualBufferTextInfo):
 			result.append(textInfos.FieldCommand("formatChange", pendingFormatField))
 		return result
 
+	def _getOffsetsFromNVDAObject(self, obj):
+		while True:
+			try:
+				return self._getOffsetsFromNVDAObjectInBuffer(obj)
+			except LookupError:
+				pass
+			# Interactive list/combo box/tree view descendants aren't rendered into the buffer, even though
+			# they are still considered part of it. Chromium exposes ARIA role="group" inside a tree as a
+			# panel with xml-roles="group", so walk past it alongside Role.GROUPING.
+			obj = obj.parent
+			if not obj:
+				break
+			if obj.role not in (
+				Role.LIST,
+				Role.COMBOBOX,
+				Role.GROUPING,
+				Role.TREEVIEW,
+				Role.TREEVIEWITEM,
+			) and not (
+				obj.role == Role.PANEL and obj.atspiAttributes.get("xml-roles", "").split(" ")[0] == "group"
+			):
+				break
+		raise LookupError
+
 
 class AtSpiBuffer(VirtualBuffer):
 	TextInfo = AtSpiBufferTextInfo
@@ -497,6 +561,15 @@ class AtSpiBuffer(VirtualBuffer):
 		self._loadHoldUntil = 0.0
 		#: Whether the document said last that it was busy, as it does when it is being left.
 		self._busy = False
+		#: Focused object that entered this buffer before its field arrived in VBufHandle.
+		self._unplacedFocus = None
+		#: True when the user explicitly forced browse mode (e.g. NVDA+Space inside role="application")
+		#: so the initial gainFocus after async load does not immediately bounce back to focus mode.
+		self._forcedBrowseMode = (
+			not rootNVDAObject.shouldCreateTreeInterceptor
+			or not config.conf["virtualBuffers"]["enableOnPageLoad"]
+			or getattr(rootNVDAObject.appModule, "disableBrowseModeByDefault", False)
+		)
 		super().__init__(rootNVDAObject, backendName="atspi")
 
 	def prepare(self):
@@ -607,49 +680,12 @@ class AtSpiBuffer(VirtualBuffer):
 
 	def _takeFocus(self) -> None:
 		"""Make this buffer the focus's tree interceptor when the focus is in it but came before it,
-		when membership could not yet be answered from the buffer alone, as when Firefox restores the
-		focus to a link on going back or a page focuses its search box as it loads."""
+		as when Firefox restores the focus to a link on going back or a page focuses its search box
+		as it loads."""
 		focus = api.getFocusObject()
 		if focus.treeInterceptor is None and focus in self:
 			focus.treeInterceptor = self
-		else:
-			self._startDialogBuffer()
-
-	def event_treeInterceptor_loseFocus(self):
-		self._startDialogBuffer()
-
-	def _startDialogBuffer(self) -> None:
-		"""Give the dialog the focus has moved into a buffer of its own, when the dialog is on this
-		buffer's page and has none yet.
-
-		This buffer leaves a dialog's content out, as an application, and the focus inside it then has
-		no tree interceptor: arrows and quick navigation say nothing, and NVDA+Space does not help. On
-		Windows behaviors.WebDialog gives such a dialog a buffer; the AT-SPI objects ask
-		treeInterceptorClassFor only for a document, so the buffer is started here, as
-		treeInterceptorHandler.update would start it, once the focus has left this buffer for it.
-		"""
-		focus = api.getFocusObject()
-		if focus.treeInterceptor is not None:
-			return
-		chain = [*api.getFocusAncestors(), focus]
-		try:
-			ownIndex = next(i for i, obj in enumerate(chain) if obj == self.rootNVDAObject)
-			dialog = next(
-				obj for obj in reversed(chain[ownIndex + 1 :]) if getattr(obj, "atspiRole", None) == "dialog"
-			)
-		except (StopIteration, NodeGone):
-			return
-		for running in treeInterceptorHandler.runningTable:
-			if isinstance(running, AtSpiBuffer) and running.rootNVDAObject == dialog:
-				return
-		buffer = AtSpiBuffer(dialog)
-		if not buffer.isAlive:
-			return
-		treeInterceptorHandler.runningTable.add(buffer)
-		log.debug(f"Adding a buffer for a dialog on the page: {buffer}")
-		# Once loaded, it takes the focus, which is in it by then (_takeFocus).
-		if buffer.shouldPrepare:
-			buffer.prepare()
+			treeInterceptorHandler.post_browseModeStateChange.notify(browseMode=not self.passThrough)
 
 	def onEngineEvents(self, events: tuple[str, ...], info: dict) -> None:
 		"""On the main thread, after the update that came with events, if any, was applied."""
@@ -689,16 +725,24 @@ class AtSpiBuffer(VirtualBuffer):
 
 	def _adoptFocus(self) -> None:
 		"""Take the focus as this document's when its focus event came before the update that brought
-		it into the buffer, as a field does that a page builds and focuses after it has loaded: without
-		this the field stays outside both browse and focus mode, and Escape does nothing."""
+		it into the buffer, or place the virtual caret on a focused object once its field arrives."""
 		focus = api.getFocusObject()
+		if focus.treeInterceptor is self:
+			if focus is self._unplacedFocus and self._inVBuf(focus):
+				self._unplacedFocus = None
+				try:
+					self.makeTextInfo(focus).updateCaret()
+				except LookupError:
+					pass
+			return
 		if focus.treeInterceptor is not None or focus not in self:
 			return
 		focus.treeInterceptor = self
+		treeInterceptorHandler.post_browseModeStateChange.notify(browseMode=not self.passThrough)
 		try:
 			self._set_selection(self.makeTextInfo(focus), reason=OutputReason.FOCUS)
 		except LookupError:
-			pass
+			self._unplacedFocus = focus
 		if not self.passThrough and self.shouldPassThrough(focus, reason=OutputReason.FOCUS):
 			self.passThrough = True
 			browseMode.reportPassThrough(self)
@@ -784,6 +828,82 @@ class AtSpiBuffer(VirtualBuffer):
 				pass
 		return self._tables[key]
 
+	def _vbufFieldNode(self, node: Node) -> ctypes.c_uint64 | None:
+		if not self.VBufHandle:
+			return None
+		docHandle, ID = identifiers.of(node)
+		found = ctypes.c_uint64()
+		vbufLib.lib().VBuf_getControlFieldNodeWithIdentifier(
+			self.VBufHandle,
+			docHandle,
+			ID,
+			ctypes.byref(found),
+		)
+		return found if found else None
+
+	def _inVBuf(self, obj) -> bool:
+		node = getattr(obj, "node", None)
+		return (
+			isinstance(node, Node) and node.busName == self.busName and self._vbufFieldNode(node) is not None
+		)
+
+	def _otherBufferRoots(self) -> set[Node]:
+		return {
+			ti.rootNVDAObject.node
+			for ti in list(treeInterceptorHandler.runningTable)
+			if ti is not self and isinstance(ti, AtSpiBuffer) and ti.isAlive
+		}
+
+	def _enclosedByAnyInVBuf(self, nodes: set[Node], start: int, end: int) -> bool:
+		lib = vbufLib.lib()
+		otherStart = ctypes.c_int()
+		otherEnd = ctypes.c_int()
+		for otherNode in nodes:
+			if otherNode.busName != self.busName:
+				continue
+			otherField = self._vbufFieldNode(otherNode)
+			if otherField is None:
+				continue
+			if (
+				lib.VBuf_getFieldNodeOffsets(
+					self.VBufHandle,
+					otherField,
+					ctypes.byref(otherStart),
+					ctypes.byref(otherEnd),
+				)
+				and otherStart.value <= start
+				and end <= otherEnd.value
+				and (start < end or otherStart.value < otherEnd.value)
+			):
+				return True
+		return False
+
+	def _containsByAncestors(self, obj, otherRoots: set[Node]) -> bool:
+		"""Whether obj descends from this buffer's root using local caches only, without crossing an
+		application/dialog boundary, a non-editable combo box child, or another live buffer's root."""
+		rootNode = self.rootNVDAObject.node
+		focusObj = api.getFocusObject()
+		focusAncestors = list(api.getFocusAncestors())
+		cur = obj
+		seen: set[int] = set()
+		while cur is not None and id(cur) not in seen and len(seen) < 256:
+			seen.add(id(cur))
+			curNode = getattr(cur, "node", None)
+			if not isinstance(curNode, Node) or curNode.busName != self.busName:
+				return False
+			if curNode == rootNode:
+				return True
+			if curNode in otherRoots:
+				return False
+			role = _localRole(cur)
+			if role in _APPLICATION_ROLES:
+				return False
+			parent = _localParent(cur, self.busName, focusAncestors, focusObj)
+			if parent is not None and role != Role.EDITABLETEXT and _localRole(parent) == Role.COMBOBOX:
+				return False
+			cur = parent
+		return False
+
 	def __contains__(self, obj):
 		# Local state only: a browser that hangs must not stall every event NVDA handles.
 		node = getattr(obj, "node", None)
@@ -791,24 +911,37 @@ class AtSpiBuffer(VirtualBuffer):
 			return False
 		if node == self.rootNVDAObject.node:
 			return True
-		if not self.VBufHandle:
+		role = _localRole(obj)
+		if role in _APPLICATION_ROLES:
 			return False
-		docHandle, ID = identifiers.of(node)
-		found = ctypes.c_uint64()
-		lib = vbufLib.lib()
-		lib.VBuf_getControlFieldNodeWithIdentifier(self.VBufHandle, docHandle, ID, ctypes.byref(found))
-		if not found:
+		parent = _localParent(obj, self.busName)
+		if parent is not None and role != Role.EDITABLETEXT and _localRole(parent) == Role.COMBOBOX:
 			return False
-		start = ctypes.c_int()
-		end = ctypes.c_int()
-		if not lib.VBuf_getFieldNodeOffsets(self.VBufHandle, found, ctypes.byref(start), ctypes.byref(end)):
+		otherRoots = self._otherBufferRoots()
+		if node in otherRoots:
 			return False
-		pos = self.makeTextInfo(textInfos.offsets.Offsets(start.value, start.value))
-		application = next(self._iterNodesByAttribs({"role": _role(*_APPLICATION_ROLES)}, "up", pos), None)
-		if application is None:
-			return True
-		# A dialog's own buffer has the dialog as its root, which is not an application inside it.
-		return application.vbufFieldIdentifier == identifiers.of(self.rootNVDAObject.node)
+		found = self._vbufFieldNode(node)
+		if found is not None:
+			start = ctypes.c_int()
+			end = ctypes.c_int()
+			if not vbufLib.lib().VBuf_getFieldNodeOffsets(
+				self.VBufHandle,
+				found,
+				ctypes.byref(start),
+				ctypes.byref(end),
+			):
+				return False
+			if otherRoots and self._enclosedByAnyInVBuf(otherRoots, start.value, end.value):
+				return False
+			pos = self.makeTextInfo(textInfos.offsets.Offsets(start.value, start.value))
+			application = next(
+				self._iterNodesByAttribs({"role": _role(*_APPLICATION_ROLES)}, "up", pos), None
+			)
+			if application is None:
+				return True
+			# A dialog's or application's own buffer has it as its root, which is not an application inside it.
+			return application.vbufFieldIdentifier == identifiers.of(self.rootNVDAObject.node)
+		return self._containsByAncestors(obj, otherRoots)
 
 	def _get_isAlive(self):
 		# Never a call into the browser (#7818). A hung browser keeps its buffer, as on Windows.
@@ -837,10 +970,18 @@ class AtSpiBuffer(VirtualBuffer):
 			return True
 		return super()._shouldIgnoreFocus(obj)
 
+	def _set_selection(self, info, reason=OutputReason.CARET):
+		if reason != OutputReason.FOCUS:
+			self._unplacedFocus = None
+		return super()._set_selection(info, reason=reason)
+
 	def event_gainFocus(self, obj, nextHandler):
+		self._unplacedFocus = None
 		# The handler read obj's states to judge the focus before the browser's state changes for the
 		# same click had arrived; browse mode caches them now as what the next change is spoken against.
 		obj.invalidateCache()
+		if self.isReady and obj != self.rootNVDAObject and not self._inVBuf(obj):
+			self._unplacedFocus = obj
 		return super().event_gainFocus(obj, nextHandler)
 
 	event_gainFocus.ignoreIsReady = True
@@ -860,7 +1001,18 @@ class AtSpiBuffer(VirtualBuffer):
 				info.collapse()
 				# What the page says as it takes the focus back is then read from the match.
 				self.selection = info
-		super().event_treeInterceptor_gainFocus()
+		forced = self._forcedBrowseMode and not self._hadFirstGainFocus and not self.passThrough
+		self._forcedBrowseMode = False
+		if forced:
+			savedDisable = self._disableAutoPassThrough
+			self._disableAutoPassThrough = True
+			try:
+				super().event_treeInterceptor_gainFocus()
+			finally:
+				self._disableAutoPassThrough = savedDisable
+		else:
+			super().event_treeInterceptor_gainFocus()
+		treeInterceptorHandler.post_browseModeStateChange.notify(browseMode=not self.passThrough)
 
 	def event_caret(self, obj, nextHandler):
 		if self.passThrough:
@@ -1007,21 +1159,36 @@ class AtSpiBuffer(VirtualBuffer):
 
 
 def treeInterceptorClassFor(obj) -> type | None:
-	"""The buffer class for a document object, or None: Gecko's web documents that are not editable,
-	as mozilla.py chooses on Windows, while both the storage and the renderer are there; and a dialog
-	on a page read in browse mode, which the page's buffer leaves out as an application, as
-	behaviors.WebDialog gives it a buffer of its own on Windows."""
+	"""The buffer class for a web document, web ARIA application, or web dialog, or None: non-editable
+	web documents, non-editable ARIA role="application" regions (which stay out of browse mode until
+	NVDA+Space forces a buffer, as ia2Web.Application on Windows), and non-editable web dialogs (which
+	auto-create a buffer when their parent has one, as behaviors.WebDialog on Windows)."""
 	if not (vbufLib.isAvailable() and vbufEngine.isAvailable()):
 		return None
 	try:
 		if (obj.node.busName, obj.node.path) in _unrenderable:
 			return None
-		if obj.atspiRole == "document web" and "editable" not in obj.atspiStates:
+		if "editable" in obj.atspiStates:
+			return None
+		raw = obj.atspiRole
+		attrs = obj.atspiAttributes
+		xmlRole = attrs.get("xml-roles", "").split(" ")[0]
+		if raw == "document web" and xmlRole != "article":
 			return AtSpiBuffer
-		if obj.atspiRole == "dialog":
-			parentBuffer = getattr(obj.parent, "treeInterceptor", None)
-			if isinstance(parentBuffer, AtSpiBuffer):
-				return AtSpiBuffer
+		if raw == "embedded" and xmlRole == "application":
+			return AtSpiBuffer
+		if (
+			raw == "application"
+			and not handler.isApplication(obj.node)
+			and ("tag" in attrs or xmlRole == "application")
+		):
+			return AtSpiBuffer
+		if (
+			raw == "dialog"
+			and obj.atspiParentRole != "application"
+			and ("tag" in attrs or "xml-roles" in attrs)
+		):
+			return AtSpiBuffer
 	except NodeGone:
 		pass
 	return None

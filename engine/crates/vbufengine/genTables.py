@@ -89,6 +89,7 @@ for name in (
 	"PROGRESSBAR",
 	"TABLEROW",
 	"RADIOBUTTON",
+	"APPLICATION",
 ):
 	lines.append(f"pub const ROLE_{name}: u32 = {Role[name].value};")
 for nick in (

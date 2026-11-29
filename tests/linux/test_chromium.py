@@ -434,8 +434,8 @@ class TestElectron:
 
 class TestElectronSignIn:
 	"""A sign-in screen that a single-page program builds and focuses a while after its page has
-	loaded, as Discord's is. The field's focus event comes before the buffer has the field, and the
-	buffer takes the focus as its own once it has."""
+	loaded, as Discord's is. The field's focus event comes before the buffer has the field; the
+	buffer recognizes it as its own immediately and places the caret once the update arrives."""
 
 	@pytest.fixture
 	def session(self, signIn: Session) -> Session:
@@ -449,7 +449,8 @@ class TestElectronSignIn:
 			session.desktop.press("Escape", "Escape", gap=SETTLE)
 
 	def test_theFocusedFieldIsInFocusMode(self, session: Session):
-		session.desktop.expect("Email edit…", "Focus mode", since=0, timeout=STARTUP_BOUND)
+		session.desktop.expect("Focus mode", since=0, timeout=STARTUP_BOUND)
+		session.desktop.expect("Email edit…", since=0, timeout=STARTUP_BOUND)
 		time.sleep(SETTLE)
 
 	def test_browseModeReadsTheScreen(self, session: Session):

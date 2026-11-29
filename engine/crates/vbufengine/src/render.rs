@@ -417,7 +417,15 @@ impl<'a> Renderer<'a> {
             .unwrap_or(ROLE_UNKNOWN);
         let mut name: String = o.name.clone();
         let mut text: &str = &full_text;
-        if raw_name == "static" && tag == Some("img") {
+        let xml_first = o
+            .attr("xml-roles")
+            .and_then(|s| s.split(' ').next())
+            .unwrap_or("");
+        if raw_name == "embedded" && xml_first == "application" {
+            // Both Gecko and Chromium expose ARIA role="application" as ATK_ROLE_EMBEDDED with
+            // xml-roles="application". Storing ROLE_APPLICATION lets VBuf boundary searches find it.
+            role = ROLE_APPLICATION;
+        } else if raw_name == "static" && tag == Some("img") {
             // An image whose picture did not load: Firefox gives its alt text as text.
             role = ROLE_GRAPHIC;
             if name.is_empty() {
@@ -443,8 +451,8 @@ impl<'a> Renderer<'a> {
         let is_root = path == self.root;
         let is_editable = has(raw, ATSPI_EDITABLE) && role != ROLE_DOCUMENT;
         let in_link = ctx.in_link || role == ROLE_LINK;
-        let embedded_app = raw_name == "embedded"
-            || (!is_root && (raw_name == "application" || raw_name == "dialog"));
+        let embedded_app = !is_root
+            && (raw_name == "embedded" || raw_name == "application" || raw_name == "dialog");
         let unavailable = states.contains(&STATE_UNAVAILABLE);
         let never_interactive =
             !is_editable && (is_root || role == ROLE_DOCUMENT || role == ROLE_INTERNALFRAME);
@@ -1119,6 +1127,84 @@ mod tests {
         assert!(!s.contains("T10:span title0;"), "span title must not replace child link: {s}");
         assert!(s.contains("T10:Plain text0;"), "span text must be rendered: {s}");
         assert!(s.contains("T11:empty title0;"), "empty span must fall back to name: {s}");
+    }
+
+    #[test]
+    fn aria_application_is_opaque_inside_document_and_renders_children_as_root() {
+        let role_id = |name: &str| {
+            ROLE_NAMES
+                .iter()
+                .position(|r| *r == name)
+                .unwrap_or_else(|| panic!("missing role {name}")) as u32
+        };
+        let mut objs = HashMap::new();
+        objs.insert(
+            "/a/1".into(),
+            obj(role_id("document web"), None, Some("\u{fffc}"), &["/a/2"]),
+        );
+        let mut app = obj(
+            role_id("embedded"),
+            Some("/a/1"),
+            Some("\u{fffc}\u{fffc}"),
+            &["/a/3", "/a/4"],
+        );
+        app.name = "Workbench".into();
+        app.attributes.push(("tag".into(), "div".into()));
+        app.attributes
+            .push(("xml-roles".into(), "application".into()));
+        app.attributes.push(("explicit-name".into(), "true".into()));
+        objs.insert("/a/2".into(), app);
+
+        let mut btn = obj(role_id("button"), Some("/a/2"), Some("App Button"), &[]);
+        btn.name = "App Button".into();
+        btn.attributes.push(("tag".into(), "button".into()));
+        objs.insert("/a/3".into(), btn);
+
+        let mut dlg = obj(role_id("dialog"), Some("/a/2"), Some("\u{fffc}"), &["/a/5"]);
+        dlg.name = "App Dialog".into();
+        dlg.attributes.push(("tag".into(), "div".into()));
+        dlg.attributes.push(("xml-roles".into(), "dialog".into()));
+        objs.insert("/a/4".into(), dlg);
+
+        let mut dlg_btn = obj(role_id("button"), Some("/a/4"), Some("OK"), &[]);
+        dlg_btn.name = "OK".into();
+        objs.insert("/a/5".into(), dlg_btn);
+
+        let none = HashSet::new();
+        let role_app_str = ROLE_APPLICATION.to_string();
+        let role_app_field = format!("4:role{}:{}", role_app_str.len(), role_app_str);
+
+        // Inside the outer document, role="application" has ROLE_APPLICATION and hides its children.
+        let mut doc_r = Renderer::new(&objs, 7, "/a/1", false, &none);
+        doc_r.render("/a/1", Ctx::default());
+        let doc_s = decoded(&doc_r.out);
+        assert!(doc_s.contains(&role_app_field), "{doc_s}");
+        assert!(doc_s.contains("T9:Workbench0;"), "{doc_s}");
+        assert!(
+            !doc_s.contains("C7,3,"),
+            "application children stay hidden in document: {doc_s}"
+        );
+        assert!(!doc_s.contains("App Button"), "{doc_s}");
+
+        // Rooted at role="application" itself, its children render while a nested dialog stays opaque.
+        let mut app_r = Renderer::new(&objs, 7, "/a/2", false, &none);
+        app_r.render("/a/2", Ctx::default());
+        let app_s = decoded(&app_r.out);
+        assert!(app_s.contains(&role_app_field), "{app_s}");
+        assert!(
+            app_s.contains("C7,3,"),
+            "root application must render children: {app_s}"
+        );
+        assert!(app_s.contains("T10:App Button0;"), "{app_s}");
+        assert!(
+            app_s.contains("C7,4,"),
+            "nested dialog placeholder must render: {app_s}"
+        );
+        assert!(app_s.contains("T10:App Dialog0;"), "{app_s}");
+        assert!(
+            !app_s.contains("C7,5,"),
+            "nested dialog children must stay hidden: {app_s}"
+        );
     }
 
     #[test]
