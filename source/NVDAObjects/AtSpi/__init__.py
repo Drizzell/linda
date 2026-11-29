@@ -483,6 +483,13 @@ class AtSpi(NVDAObject):
 	# What speech, braille and navigation read.
 
 	def _get_role(self) -> Role:
+		role = self._computeRole()
+		# Kept outside AutoPropertyObject's per-cycle cache so AtSpiBuffer.__contains__ can check
+		# application/dialog boundaries without ever calling into a hung browser.
+		self._cachedRole = role
+		return role
+
+	def _computeRole(self) -> Role:
 		raw = self.atspiRole
 		if raw == "text":
 			# GTK 3 uses one role for entries, text views and labels in some places. A text the keyboard
@@ -569,6 +576,9 @@ class AtSpi(NVDAObject):
 			if self.atspiAttributes.get("window-type") == "notification":
 				return Role.ALERT
 			return Role.DIALOG
+		if raw == "embedded" and self.atspiAttributes.get("xml-roles", "").split(" ")[0] == "application":
+			# Both Gecko and Chromium map ARIA role="application" to ATK_ROLE_EMBEDDED.
+			return Role.APPLICATION
 		if raw == "invalid":
 			return Role.UNKNOWN
 		if raw == "button" and "Hyperlink" in self.atspiInterfaces and self.toolkit in (GTK3, GTK4):
@@ -1155,11 +1165,37 @@ class AtSpi(NVDAObject):
 			return AtspiTextInfo
 		return super().TextInfo
 
+	def _isWebApplication(self) -> bool:
+		if self.role != Role.APPLICATION or isApplication(self.node):
+			return False
+		attrs = self.atspiAttributes
+		xmlRole = attrs.get("xml-roles", "").split(" ")[0]
+		if self.atspiRole == "embedded":
+			return xmlRole == "application"
+		return self.atspiRole == "application" and ("tag" in attrs or xmlRole == "application")
+
+	def _isWebDialog(self) -> bool:
+		if self.role != Role.DIALOG or self.atspiRole != "dialog" or self.atspiParentRole == "application":
+			return False
+		attrs = self.atspiAttributes
+		return "tag" in attrs or "xml-roles" in attrs
+
+	def _get_shouldCreateTreeInterceptor(self) -> bool:
+		if self._isWebApplication():
+			# As ia2Web.Application on Windows: stay out of browse mode until NVDA+Space forces it.
+			return False
+		if self._isWebDialog():
+			# As behaviors.WebDialog on Windows: auto-create browse mode only when the dialog's parent
+			# has a buffer (not when nested inside an ARIA application).
+			parent = self.container
+			return bool(parent and parent.treeInterceptor)
+		return super().shouldCreateTreeInterceptor
+
 	def _get_treeInterceptorClass(self):
-		if self.role == Role.DOCUMENT:
+		if self.role == Role.DOCUMENT or self._isWebApplication() or self._isWebDialog():
 			from virtualBuffers.atspi import treeInterceptorClassFor
 
-			if atspiClient.windowCoordinates():
+			if self.role == Role.DOCUMENT and atspiClient.windowCoordinates():
 				# While the buffer is rendered, Firefox works out the positions browse mode asks for.
 				_client().startPositions(self.node)
 			cls = treeInterceptorClassFor(self)

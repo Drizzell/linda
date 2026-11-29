@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Mode Switch Fixture</title></head>
+<body>
+<h1>Top Heading</h1>
+<p>Intro paragraph.</p>
+<button id="normal-btn" type="button">Normal Button</button>
+
+<div id="app1" role="application" aria-label="Workbench">
+	<h2>Workbench Heading</h2>
+	<p>Workbench text</p>
+	<button id="app-btn" type="button">App Button</button>
+	<input id="app-input" type="text" aria-label="Editor">
+	<iframe id="webview" title="Agent Panel" srcdoc="<!doctype html><html lang='en'><head><title>Agent</title></head><body><h1>Agent Heading</h1><p>Chat message</p><button id='wv-btn' type='button'>Send</button></body></html>"></iframe>
+</div>
+
+<div id="app2" role="application" aria-label="Secondary Workbench">
+	<div id="app2-dlg" role="dialog" aria-label="App Dialog">
+		<p>App dialog text</p>
+		<button id="app2-dlg-btn" type="button">App Dialog OK</button>
+	</div>
+</div>
+
+<div id="tree" role="tree" aria-label="Files">
+	<div id="t1" role="treeitem" tabindex="0" aria-selected="true">File 1</div>
+	<div id="t2" role="treeitem" tabindex="0">File 2
+		<div role="group">
+			<div id="t2a" role="treeitem" tabindex="0">Nested</div>
+		</div>
+	</div>
+</div>
+
+<div id="lb" role="listbox" aria-label="Channels">
+	<div id="o1" role="option" tabindex="0" aria-selected="true">General</div>
+	<div id="o2" role="option" tabindex="0">Random</div>
+</div>
+
+<div id="tab" role="tab" aria-label="Chat tab" tabindex="0">
+	<button id="tab-close" type="button">Close tab</button>
+</div>
+
+<h2 id="h2" aria-label="Section heading"><a id="h2-link" href="#top">Inner link</a></h2>
+
+<div id="page-dlg" role="dialog" aria-label="Page Dialog">
+	<p>Page dialog text</p>
+	<button id="page-dlg-btn" type="button">Page Dialog Close</button>
+</div>
+
+<script>
+const targets = [
+	() => document.getElementById("webview").contentDocument.getElementById("wv-btn").focus(),
+	() => document.getElementById("app-input").focus(),
+	() => document.getElementById("app-btn").focus(),
+	() => document.getElementById("app2-dlg-btn").focus(),
+	() => document.getElementById("t2").focus(),
+	() => document.getElementById("t2a").focus(),
+	() => document.getElementById("o2").focus(),
+	() => document.getElementById("tab-close").focus(),
+	() => document.getElementById("h2-link").focus(),
+	() => document.getElementById("page-dlg-btn").focus(),
+];
+const onKey = (e) => {
+	const match = /^F(\d+)$/.exec(e.key);
+	if (match && e.ctrlKey && e.shiftKey) {
+		const idx = parseInt(match[1], 10) - 1;
+		if (idx >= 0 && idx < targets.length) {
+			e.preventDefault();
+			targets[idx]();
+		}
+	}
+};
+window.addEventListener("keydown", onKey, true);
+document.getElementById("webview").addEventListener("load", () => {
+	document.getElementById("webview").contentWindow.addEventListener("keydown", onKey, true);
+});
+</script>
+</body>
+</html>

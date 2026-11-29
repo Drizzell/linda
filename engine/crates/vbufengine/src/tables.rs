@@ -335,6 +335,7 @@ pub const ROLE_LISTITEM: u32 = 15;
 pub const ROLE_PROGRESSBAR: u32 = 25;
 pub const ROLE_TABLEROW: u32 = 31;
 pub const ROLE_RADIOBUTTON: u32 = 6;
+pub const ROLE_APPLICATION: u32 = 54;
 pub const ATSPI_ENABLED: u32 = 8;
 pub const ATSPI_SENSITIVE: u32 = 24;
 pub const ATSPI_VISIBLE: u32 = 30;
