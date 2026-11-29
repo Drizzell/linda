@@ -301,14 +301,14 @@
               # on X and on Wayland.
               xclip
               wl-clipboard
-              # tests/linux/rig builds its sandbox with this, and gives it the
-              # internet on request through pasta, in a namespace it makes and
-              # enters with util-linux and whose routes it sets with ip.
+              # tests/linux/rig creates its sandbox with Bubblewrap.
               bubblewrap
               # Flatpak's proxy of the accessibility bus, which
               # tests/linux/test_sandboxedBrowser.py puts between a browser and
               # the bus as Flatpak does.
               xdg-dbus-proxy
+              # Networked runs use pasta, util-linux, and iproute2 to connect
+              # the sandbox's private network namespace.
               passt
               iproute2
               util-linux
@@ -394,10 +394,8 @@
             LINDA_JAVA = "${pkgs.jdk}/bin/java";
             LINDA_JAVA_ATK_WRAPPER = "${pkgs.callPackage ./nix/java-atk-wrapper.nix { }}";
 
-            # The X servers tests/linux/test_screenCurtain.py starts inside the rig,
-            # off PATH: Xorg with the dummy driver, which has a CRTC's gamma ramps
-            # as a graphics card's driver does, and Xephyr, which has none.
-            LINDA_XORG_BIN = "${pkgs.xorg-server}/bin";
+            # The screen-curtain fixture needs the dummy driver and the server's
+            # modules together.
             LINDA_XORG_MODULE_PATH = "${pkgs.xf86-video-dummy}/lib/xorg/modules,${pkgs.xorg-server}/lib/xorg/modules";
 
             # The schema of MATE's choice of screen reader, which linda
@@ -406,15 +404,10 @@
             # own wrapper; Linda's code under test is given it here.
             LINDA_MATE_DESKTOP_SCHEMAS = pkgs.glib.getSchemaPath pkgs.mate-desktop;
 
-            # The compositors of the rig's Wayland mode, LINDA_RIG_COMPOSITOR, off PATH so that
-            # the X mode's sandbox stays as it was: Mutter headless on a virtual monitor, with its
-            # own schemas, and Mesa's software renderer, which libglvnd finds on a NixOS host only
-            # under /run, empty in the rig; and sway, unwrapped because the wrapper only adds the
-            # session's own variables, whose programs the rig puts on PATH in that mode alone.
-            LINDA_MUTTER = "${pkgs.mutter}/bin/mutter";
+            # Mutter needs its schemas and the software renderer. On a NixOS
+            # host libglvnd finds Mesa under /run, which is private in the rig.
             LINDA_MUTTER_SCHEMAS = "${pkgs.mutter}/share/gsettings-schemas/${pkgs.mutter.name}";
             LINDA_MESA = "${pkgs.mesa}";
-            LINDA_SWAY_BIN = "${pkgs.sway-unwrapped}/bin";
             # The protocol the sway injector types through, from the wlroots sway is built on;
             # pywayland's own bindings do not have it.
             LINDA_VIRTUAL_KEYBOARD_PROTOCOL = "${pkgs.wlroots_0_20.src}/protocol/virtual-keyboard-unstable-v1.xml";
@@ -453,17 +446,30 @@
             # including those under the rig.
             shellHook = ''
               unset LD_LIBRARY_PATH
-              # What this shell itself provides, without what nix develop
-              # appended from the calling session. tests/linux/rig gives its
-              # sandbox only these, so that nothing under test depends on the
-              # host's desktop.
-              export LINDA_RIG_PATH=''${PATH%"''${nix_saved_PATH:+:$nix_saved_PATH}"}
-              export LINDA_RIG_XDG_DATA_DIRS=''${XDG_DATA_DIRS%"''${nix_saved_XDG_DATA_DIRS:+:$nix_saved_XDG_DATA_DIRS}"}
+              # Strip the caller's search paths that nix develop appended.
+              # The quotes inside each % expansion match the suffix literally.
+              rigPath=$PATH
+              if [ -n "''${nix_saved_PATH:-}" ]; then
+                rigPath=''${rigPath%":$nix_saved_PATH"}
+              fi
+              # Supply Sway without its desktop-session wrapper.
+              rigPath="$rigPath:${lib.makeBinPath [ pkgs.mutter pkgs.sway-unwrapped pkgs.xorg-server ]}"
+
+              rigDataDirs=$XDG_DATA_DIRS
+              if [ -n "''${nix_saved_XDG_DATA_DIRS:-}" ]; then
+                rigDataDirs=''${rigDataDirs%":$nix_saved_XDG_DATA_DIRS"}
+              fi
+
               # GTK's file and directory choosers abort without GSettings schemas
               # for themselves, which the outputs on XDG_DATA_DIRS lack, and warn
               # on standard error without hicolor, the icon theme every desktop
               # falls back on.
-              LINDA_RIG_XDG_DATA_DIRS=$GSETTINGS_SCHEMAS_PATH:${pkgs.hicolor-icon-theme}/share:$LINDA_RIG_XDG_DATA_DIRS
+              rigDataDirs="$GSETTINGS_SCHEMAS_PATH:${pkgs.hicolor-icon-theme}/share:$rigDataDirs"
+
+              export LINDA_RIG_PATH="''${LINDA_RIG_PATH-$rigPath}"
+              export LINDA_RIG_XDG_DATA_DIRS="''${LINDA_RIG_XDG_DATA_DIRS-$rigDataDirs}"
+              export LINDA_RIG_RO_BIND_DIRS="/nix/store''${LINDA_RIG_RO_BIND_DIRS:+:$LINDA_RIG_RO_BIND_DIRS}"
+              unset rigPath rigDataDirs
               # Browse mode's libraries, as the package's wrappers name them. Set here rather than as
               # attributes, which nix develop would put over the caller's own: a run that names a
               # library built in the checkout keeps it.
@@ -472,9 +478,6 @@
               ${lib.optionalString (wineBridge != null) ''
                 export LINDA_WINE_DIR=''${LINDA_WINE_DIR:-${wineBridge}}
               ''}
-              # The search path the build inputs' hooks made, for tests/linux/test_mesonInstall.py, which
-              # configures the Meson build inside the rig, where only LINDA_ variables get in.
-              export LINDA_PKG_CONFIG_PATH=$PKG_CONFIG_PATH
             '';
           });
         };

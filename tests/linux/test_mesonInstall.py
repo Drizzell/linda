@@ -59,7 +59,7 @@ def meson(
 		text=True,
 		check=False,
 		timeout=timeout,
-		env={**os.environ, "PKG_CONFIG_PATH": os.environ["LINDA_PKG_CONFIG_PATH"], **(env or {})},
+		env={**os.environ, **(env or {})},
 	)
 
 
@@ -356,13 +356,16 @@ def test_systemEspeakIsTheLibraryBySonameAndItsOwnData(tmp_path: Path):
 		"Name: espeak-ng\nDescription: a stand-in\nVersion: 1.52.0\nLibs: -L${libdir} -lespeak-ng\n",
 		encoding="utf-8",
 	)
+	pkgConfigPath = os.pathsep.join(
+		filter(None, (str(fake / "lib/pkgconfig"), os.environ.get("PKG_CONFIG_PATH")))
+	)
 	done = meson(
 		"setup",
 		str(tmp_path / "build"),
 		str(ROOT),
 		f"--prefix={PREFIX}",
 		*options(tmp_path, "espeak_library", "espeak_data"),
-		env={"PKG_CONFIG_PATH": f"{fake}/lib/pkgconfig:{os.environ['LINDA_PKG_CONFIG_PATH']}"},
+		env={"PKG_CONFIG_PATH": pkgConfigPath},
 		timeout=300,
 	)
 	assert done.returncode == 0, done.stdout[-6000:] + done.stderr[-6000:]

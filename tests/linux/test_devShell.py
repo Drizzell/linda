@@ -167,11 +167,6 @@ def _qt6PluginPath(value: str) -> None:
 	_holds(_directory(value), "platforms/libqxcb.so")
 
 
-def _xorgBin(value: str) -> None:
-	_program(_directory(value), "Xorg")
-	_program(_directory(value), "Xephyr")
-
-
 def _xorgModulePath(value: str) -> None:
 	dummy, server = value.split(",")
 	# The dummy video driver, and the server's own modules that it builds on.
@@ -215,24 +210,12 @@ def _speechd(value: str) -> None:
 	assert (path.parent.parent / "etc/speech-dispatcher/speechd.conf").is_file(), value
 
 
-def _mutter(value: str) -> None:
-	path = _elfFile(value)
-	assert path.name == "mutter" and os.access(path, os.X_OK), value
-
-
 def _mutterSchemas(value: str) -> None:
 	_holds(_directory(value), "glib-2.0/schemas/org.gnome.mutter.gschema.xml")
 
 
 def _mesa(value: str) -> None:
 	_holds(_directory(value), "share/glvnd/egl_vendor.d/50_mesa.json")
-
-
-def _swayBin(value: str) -> None:
-	_program(_directory(value), "sway")
-	_program(_directory(value), "swaymsg")
-	# Unwrapped: the wrapper is a script that sets the variables of a desktop session.
-	_elfFile(str(Path(value) / "sway"))
 
 
 def _virtualKeyboardProtocol(value: str) -> None:
@@ -348,9 +331,8 @@ SHELL_VARIABLES: dict[str, Callable[[str], None]] = {
 	"LINDA_VBUF_ENGINE": _vbufEngine,
 	"LINDA_BENCH_BIN": _benchBin,
 	"LINDA_CARGO_VENDOR_DIR": _cargoVendorDir,
-	"LINDA_PKG_CONFIG_PATH": _pkgConfigPath,
+	"PKG_CONFIG_PATH": _pkgConfigPath,
 	"LINDA_QT6_PLUGIN_PATH": _qt6PluginPath,
-	"LINDA_XORG_BIN": _xorgBin,
 	"LINDA_XORG_MODULE_PATH": _xorgModulePath,
 	"LINDA_MATE_DESKTOP_SCHEMAS": _mateDesktopSchemas,
 	"LINDA_BASH": _bash,
@@ -358,12 +340,11 @@ SHELL_VARIABLES: dict[str, Callable[[str], None]] = {
 	"LINDA_JAVA": _java,
 	"LINDA_JAVA_ATK_WRAPPER": _javaAtkWrapper,
 	"LINDA_SPEECHD": _speechd,
-	"LINDA_MUTTER": _mutter,
 	"LINDA_MUTTER_SCHEMAS": _mutterSchemas,
 	"LINDA_MESA": _mesa,
-	"LINDA_SWAY_BIN": _swayBin,
 	"LINDA_VIRTUAL_KEYBOARD_PROTOCOL": _virtualKeyboardProtocol,
 	"LINDA_RIG_PATH": _searchPath,
+	"LINDA_RIG_RO_BIND_DIRS": _searchPath,
 	"LINDA_RIG_XDG_DATA_DIRS": _searchPath,
 	"LINDA_RIG_FONTCONFIG_FILE": _rigFontconfigFile,
 	"LINDA_MINGW64_MCFGTHREAD_LIB": _mingwMcfgthreadLib,
@@ -391,6 +372,15 @@ def test_everyVariableNamingTheStoreIsChecked():
 		if name.startswith("LINDA_") and STORE in value and name not in SHELL_VARIABLES
 	)
 	assert not unchecked, f"add these to SHELL_VARIABLES: {unchecked}"
+
+
+def test_compositorsAndXServersAreOnRigPath():
+	rigPath = os.environ["LINDA_RIG_PATH"]
+	for name in ("mutter", "sway", "swaymsg", "Xorg", "Xephyr"):
+		found = shutil.which(name, path=rigPath)
+		assert found is not None, name
+		if name == "sway":
+			_elfFile(found)
 
 
 def test_liblouisVersionIsTheLibraryNvdaLoads(tmp_path: Path):

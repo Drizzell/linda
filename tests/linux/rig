@@ -2,17 +2,19 @@
 # Runs a command in a sandbox with its own X display, session bus,
 # accessibility bus, HOME and runtime directory. The sandbox has its own
 # process, network and IPC namespaces, no sound or input devices, none of the
-# live session's sockets or files, and no environment but what the dev shell
-# itself provides. So nothing started here can reach the live desktop, its
-# screen reader, its sound server or the keyboard, and nothing here depends
-# on the host's desktop. That is what makes it safe to crash a screen reader
-# under test.
+# live session's sockets or files, and a clean environment. Nothing started
+# here can reach the live desktop, its screen reader, its sound server or
+# the keyboard. That is what makes it safe to crash a screen reader under
+# test.
 #
 # Inside, the checkout and the system are read-only and /tmp is empty.
 # --bind DIR makes DIR visible and writable, for results that should outlive
-# the run or scripts kept outside the checkout. The locale is C.UTF-8, the
-# time zone UTC and the fonts the dev shell's, and of the caller's variables
-# only LINDA_ and BENCH_ ones get in; anything else goes through env, as in
+# the run or scripts kept outside the checkout. LINDA_RIG_RO_BIND_DIRS adds
+# colon-separated dependency directories read-only. LINDA_RIG_PATH and
+# LINDA_RIG_XDG_DATA_DIRS override the command and desktop data search paths.
+# LINDA_RIG_BWRAP selects the Bubblewrap executable used on the host.
+# The locale is C.UTF-8 and the time zone UTC. To set a test-specific variable use
+# env, as in
 # rig env LANG=pl_PL.UTF-8 command.
 #
 # LINDA_RIG_NET=1 in the caller's environment gives the sandbox the
@@ -26,7 +28,7 @@
 # instead of the X display, with a headless compositor on a virtual monitor of
 # the same size and a virtual keyboard in the pl layout that tests press keys
 # on through tests/linux/waylandKeyboard.py. Mutter has its accessibility
-# manager on the sandbox's session bus; sway puts swaymsg on PATH.
+# manager on the sandbox's session bus; sway and swaymsg come from PATH.
 # LINDA_RIG_SESSION=wayland alone means Mutter, and LINDA_RIG_XWAYLAND=1 lets
 # the compositor start Xwayland beside it, whose display alone is then
 # DISPLAY. Nothing about the X mode changes when the variables are unset.
@@ -41,6 +43,13 @@ set -euo pipefail
 fail() {
 	echo "rig: $*" >&2
 	exit 125
+}
+
+requireCommands() {
+	local program
+	for program in "$@"; do
+		command -v -- "$program" >/dev/null || fail "cannot find $program on PATH ($PATH)"
+	done
 }
 
 self=$(realpath -e -- "$0")
@@ -98,6 +107,7 @@ if [ "${1:-}" = --inside ]; then
 			fail "LINDA_RIG_MUTTER_SETTINGS names no file the sandbox can read: $mutterSettings"
 	fi
 	if [ "$session" = x11 ]; then
+		requireCommands Xvfb
 		# -noreset, because the server otherwise resets when its first client
 		# leaves and drops the root window property the accessibility bus is
 		# advertised on, which is how clients find that bus on a real desktop.
@@ -157,7 +167,8 @@ if [ "${1:-}" = --inside ]; then
 			done
 		fi
 		if [ "$compositor" = mutter ]; then
-			[ -n "${LINDA_MUTTER:-}" ] || fail "LINDA_MUTTER is not set; run inside the dev shell"
+			mutter=${LINDA_MUTTER:-mutter}
+			requireCommands "$mutter"
 			# Headless, so that it opens no device and reads no input of its own:
 			# its only keyboard is the virtual one below. Xwayland only on request,
 			# so that a client which falls back to X fails instead of passing
@@ -172,10 +183,17 @@ if [ "${1:-}" = --inside ]; then
 				cp -- "$mutterSettings" "$config/glib-2.0/settings/keyfile"
 				settings=(GSETTINGS_BACKEND=keyfile XDG_CONFIG_HOME="$config")
 			fi
-			env "${settings[@]}" XDG_DATA_DIRS="$LINDA_MUTTER_SCHEMAS:$XDG_DATA_DIRS" \
-				__EGL_VENDOR_LIBRARY_FILENAMES="$LINDA_MESA/share/glvnd/egl_vendor.d/50_mesa.json" \
-				LIBGL_DRIVERS_PATH="$LINDA_MESA/lib/dri" GBM_BACKENDS_PATH="$LINDA_MESA/lib/gbm" \
-				"$LINDA_MUTTER" --headless --wayland "${x11[@]}" --wayland-display=wayland-rig \
+			if [ -n "${LINDA_MUTTER_SCHEMAS:-}" ]; then
+				settings+=("XDG_DATA_DIRS=$LINDA_MUTTER_SCHEMAS:$XDG_DATA_DIRS")
+			fi
+			if [ -n "${LINDA_MESA:-}" ]; then
+				settings+=(
+					"__EGL_VENDOR_LIBRARY_FILENAMES=$LINDA_MESA/share/glvnd/egl_vendor.d/50_mesa.json"
+					"LIBGL_DRIVERS_PATH=$LINDA_MESA/lib/dri"
+					"GBM_BACKENDS_PATH=$LINDA_MESA/lib/gbm"
+				)
+			fi
+			env "${settings[@]}" "$mutter" --headless --wayland "${x11[@]}" --wayland-display=wayland-rig \
 				--virtual-monitor 1280x1024 >"$XDG_RUNTIME_DIR/mutter.log" 2>&1 &
 			for _ in $(seq 200); do
 				[ -S "$XDG_RUNTIME_DIR/wayland-rig" ] && break
@@ -194,7 +212,7 @@ if [ "${1:-}" = --inside ]; then
 					fail "Mutter wrote no X cookie"
 			fi
 		else
-			[ -n "${LINDA_SWAY_BIN:-}" ] || fail "LINDA_SWAY_BIN is not set; run inside the dev shell"
+			requireCommands sway swaymsg
 			# sway names its own socket and its Xwayland's display only to the
 			# programs it starts, so the first of them writes them down.
 			# Xwayland, when asked for, starts as Mutter's does: when a client
@@ -214,7 +232,7 @@ if [ "${1:-}" = --inside ]; then
 			# the renderer that draws in memory, which wants no GPU. Without the
 			# first wlroots would pick a backend from what it finds.
 			env WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1 \
-				"$LINDA_SWAY_BIN/sway" --config "$XDG_RUNTIME_DIR/sway.conf" \
+				sway --config "$XDG_RUNTIME_DIR/sway.conf" \
 				>"$XDG_RUNTIME_DIR/sway.log" 2>&1 &
 			for _ in $(seq 200); do
 				[ -s "$XDG_RUNTIME_DIR/sway.names" ] && [ -S "$SWAYSOCK" ] && break
@@ -230,7 +248,6 @@ if [ "${1:-}" = --inside ]; then
 				[ "$display" != - ] || fail "sway named no X display"
 				cookie=
 			fi
-			export PATH=$LINDA_SWAY_BIN:$PATH
 		fi
 		export WAYLAND_DISPLAY=$socket XDG_SESSION_TYPE=wayland
 		# Never Xvfb's: a Wayland run with it would quietly test the X route.
@@ -258,6 +275,7 @@ if [ "${1:-}" = --inside ]; then
 	# root window properties a real desktop has.
 	if [ -n "${LINDA_RIG_WM:-}" ]; then
 		[ "$LINDA_RIG_WM" = marco ] || fail "unknown window manager: $LINDA_RIG_WM"
+		requireCommands marco xprop
 		marco --no-force-fullscreen >"$XDG_RUNTIME_DIR/wm.log" 2>&1 &
 		up=
 		for _ in $(seq 100); do
@@ -291,10 +309,6 @@ within() {
 	return 1
 }
 
-if [ -z "${AT_SPI_BUS_LAUNCHER:-}" ] || [ -z "${LINDA_RIG_PATH:-}" ] ||
-	[ -z "${LINDA_RIG_FONTCONFIG_FILE:-}" ]; then
-	fail "run inside the dev shell, nix develop"
-fi
 case "${LINDA_RIG_NET:-}" in
 '' | 0) network= ;;
 1) network=1 ;;
@@ -340,6 +354,120 @@ while [ "${1:-}" = --bind ]; do
 done
 [ $# -gt 0 ] || usage
 
+# These are the paths that the rig can use for commands and desktop data.
+system=()
+visible=("$checkout" "$history")
+for dir in /etc /sys /usr /bin /sbin /lib /lib32 /lib64; do
+	if [ -d "$dir" ]; then
+		system+=(--ro-bind "$dir" "$dir")
+		visible+=("$dir")
+	fi
+done
+IFS=: read -ra dependencies <<<"${LINDA_RIG_RO_BIND_DIRS:-}"
+for dir in "${dependencies[@]}"; do
+	[[ $dir == /* ]] || fail "LINDA_RIG_RO_BIND_DIRS needs absolute directories: $dir"
+	dir=$(realpath -e -- "$dir") || fail "invalid directory in LINDA_RIG_RO_BIND_DIRS"
+	[ -d "$dir" ] || fail "LINDA_RIG_RO_BIND_DIRS entry is not a directory: $dir"
+	for kept in /run /dev /proc /sys /tmp/.X11-unix /tmp/.ICE-unix "$checkout" "$history"; do
+		if within "$dir" "$kept" || within "$kept" "$dir"; then
+			fail "LINDA_RIG_RO_BIND_DIRS: $dir would expose or replace $kept"
+		fi
+	done
+	for kept in /tmp /home "$liveHome" /nix /etc /usr /bin /var; do
+		if within "$kept" "$dir"; then
+			fail "LINDA_RIG_RO_BIND_DIRS: $dir would expose all of $kept"
+		fi
+	done
+	binds+=(--ro-bind "$dir" "$dir")
+	visible+=("$dir")
+done
+visible+=("${bound[@]}")
+
+mounted() {
+	local dir
+	for dir in "${visible[@]}"; do
+		if within "$1" "$dir"; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+visibleSearchPath() {
+	local IFS=: entry target
+	local -a entries kept=()
+	read -ra entries <<<"$1"
+	for entry in "${entries[@]}"; do
+		[[ $entry == /* && -d $entry ]] || continue
+		# Preserve symlinks in the search path, but check that their targets
+		# are visible too.
+		entry=$(realpath -ms -- "$entry")
+		target=$(realpath -e -- "$entry") || continue
+		if mounted "$entry" && mounted "$target"; then
+			kept+=("$entry")
+		fi
+	done
+	echo "${kept[*]}"
+}
+
+requestedPath=${LINDA_RIG_PATH-$PATH}
+sandboxPath=$(visibleSearchPath "$requestedPath")
+if [ -z "$sandboxPath" ]; then
+	fail "no PATH entries are visible in the sandbox; check LINDA_RIG_PATH and LINDA_RIG_RO_BIND_DIRS"
+fi
+dataDirs=$(visibleSearchPath "${LINDA_RIG_XDG_DATA_DIRS-/usr/local/share:/usr/share}")
+if [ -z "$dataDirs" ] && [ -n "${LINDA_RIG_XDG_DATA_DIRS:-}" ]; then
+	fail "no LINDA_RIG_XDG_DATA_DIRS entries are visible in the sandbox"
+fi
+
+bwrap=${LINDA_RIG_BWRAP:-bwrap}
+PATH=$requestedPath requireCommands "$bwrap"
+bwrap=$(PATH=$requestedPath command -v -- "$bwrap")
+python=$(PATH=$sandboxPath command -v python3) || fail "cannot find python3 on the rig's PATH"
+mounted "$(realpath -e -- "$python")" ||
+	fail "python3 points outside the sandbox: $python; add its installation to LINDA_RIG_RO_BIND_DIRS"
+PATH=$sandboxPath requireCommands bash dbus-run-session dbus-send
+
+# Read the installation's service file without activating anything on a bus.
+findAccessibilityLauncher() {
+	if PATH=$sandboxPath command -v at-spi-bus-launcher; then
+		return 0
+	fi
+
+	local dir service candidate
+	local -a dirs
+	IFS=: read -ra dirs <<<"$dataDirs"
+	for dir in "${dirs[@]}"; do
+		service=$dir/dbus-1/services/org.a11y.Bus.service
+		[ -r "$service" ] || continue
+		candidate=$(sed -n 's/^Exec=//p' "$service")
+		if [[ $candidate == /* && -x $candidate ]]; then
+			printf '%s\n' "$candidate"
+			return 0
+		fi
+	done
+	return 1
+}
+
+launcher=${AT_SPI_BUS_LAUNCHER:-}
+if [ -z "$launcher" ]; then
+	launcher=$(findAccessibilityLauncher) ||
+		fail "cannot find at-spi-bus-launcher; install AT-SPI or set AT_SPI_BUS_LAUNCHER"
+fi
+launcherPath=$(PATH=$sandboxPath command -v -- "$launcher") ||
+	fail "AT_SPI_BUS_LAUNCHER is not executable: $launcher"
+launcher=$launcherPath
+if ! mounted "$launcher" || ! mounted "$(realpath -e -- "$launcher")"; then
+	fail "AT_SPI_BUS_LAUNCHER is outside the sandbox: $launcher; add its prefix to LINDA_RIG_RO_BIND_DIRS"
+fi
+
+# On AppArmor hosts the private D-Bus clients cannot query the host's
+# securityfs through the read-only /sys bind. Give the rig an empty view
+# of that directory; the host's AppArmor enforcement still applies.
+if [ -d /sys/kernel/security/apparmor ]; then
+	system+=(--tmpfs /sys/kernel/security)
+fi
+
 # The caller's directory if the sandbox has it, so that relative paths mean
 # what the caller meant; otherwise the checkout, where a relative path that
 # meant somewhere else fails instead of naming the wrong file.
@@ -377,34 +505,32 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# The /nix/store entries of a colon-separated list.
-storeOnly() {
-	local IFS=: entries entry kept=()
-	read -ra entries <<<"$1"
-	for entry in "${entries[@]}"; do
-		if [[ $entry == /nix/store/* ]]; then
-			kept+=("$entry")
-		fi
-	done
-	echo "${kept[*]}"
-}
-
 # The sandbox's whole environment. Starting from nothing rather than from
 # the caller's: a desktop session exports dozens of variables that make
 # programs load its modules, start its services and read its settings.
 variables=()
-for name in "${!LINDA_@}" "${!BENCH_@}" AT_SPI_BUS_LAUNCHER GI_TYPELIB_PATH \
+for name in "${!LINDA_@}" "${!BENCH_@}" GI_TYPELIB_PATH \
 	GDK_PIXBUF_MODULE_FILE LOCALE_ARCHIVE; do
 	if [ -n "${!name:-}" ]; then
 		variables+=("$name=${!name}")
 	fi
 done
+# Keep the caller's order among package metadata directories visible in the rig.
+pkgConfigPath=$(visibleSearchPath "${PKG_CONFIG_PATH:-}")
+if [ -n "$pkgConfigPath" ]; then
+	variables+=("PKG_CONFIG_PATH=$pkgConfigPath")
+fi
+if [ -n "${LINDA_RIG_FONTCONFIG_FILE:-}" ]; then
+	fontConfig=$LINDA_RIG_FONTCONFIG_FILE
+	if [ ! -r "$fontConfig" ] || ! mounted "$fontConfig" || ! mounted "$(realpath -e -- "$fontConfig")"; then
+		fail "LINDA_RIG_FONTCONFIG_FILE is not readable in the sandbox: $LINDA_RIG_FONTCONFIG_FILE"
+	fi
+	variables+=("FONTCONFIG_FILE=$fontConfig")
+fi
 variables+=(
-	"PATH=$(storeOnly "$LINDA_RIG_PATH")"
-	"XDG_DATA_DIRS=$(storeOnly "${LINDA_RIG_XDG_DATA_DIRS:-}")"
-	# Otherwise fontconfig reads the host's /etc/fonts, and which fonts there
-	# are changes where lines wrap.
-	"FONTCONFIG_FILE=$LINDA_RIG_FONTCONFIG_FILE"
+	"PATH=$sandboxPath"
+	"XDG_DATA_DIRS=$dataDirs"
+	"AT_SPI_BUS_LAUNCHER=$launcher"
 	"HOME=$root/home"
 	"USER=$(id -un)"
 	"LOGNAME=$(id -un)"
@@ -446,9 +572,7 @@ fi
 namespaces=(--unshare-all)
 stack=()
 if [ -n "$network" ]; then
-	for program in pasta unshare nsenter ip; do
-		command -v "$program" >/dev/null || fail "$program is not on the dev shell's PATH"
-	done
+	PATH=$sandboxPath requireCommands pasta unshare nsenter ip
 	# Not an address of the host or of any network it is on: pasta answers it
 	# itself and passes only queries on the DNS ports to the host's resolver.
 	nameserver=169.254.1.1
@@ -466,29 +590,15 @@ if [ -n "$network" ]; then
 		-- "$self" --network "$root/network-ready" "$root/network-go" --)
 fi
 
-# The dynamic loader of the host's own programs, which /usr/bin/env is
-# when it runs a script's #! line in here. Outside NixOS the ELF header
-# names it under /lib64 or /lib, often links into /usr, and exec fails
-# with "No such file or directory" without them. Either may be absent,
-# as on NixOS.
-loader=()
-for dir in /lib64 /lib; do
-	if [ -e "$dir" ]; then
-		loader+=(--ro-bind "$dir" "$dir")
-	fi
-done
-
 # Python only to close every descriptor the caller left open, which could
 # be a socket to something live, before bwrap takes this process's place.
 # Standard input is named because a background job otherwise gets
 # /dev/null, and a script piped to the command would silently not run.
-"${scope[@]}" env -i "${variables[@]}" python3 -I -S -c '
+"${scope[@]}" env -i "${variables[@]}" "$python" -I -S -c '
 import os, sys
 os.closerange(3, 1 << 20)
 os.execvp(sys.argv[1], sys.argv[1:])
-' "${stack[@]}" bwrap --die-with-parent --new-session \
-	--ro-bind /nix /nix --ro-bind /etc /etc --ro-bind /sys /sys \
-	--ro-bind /bin /bin --ro-bind /usr /usr "${loader[@]}" \
+' "${stack[@]}" "$bwrap" --die-with-parent --new-session "${system[@]}" \
 	--dev /dev --proc /proc --tmpfs /tmp --dir /tmp/.X11-unix --tmpfs /run \
 	"${namespaces[@]}" \
 	--ro-bind "$checkout" "$checkout" --ro-bind "$history" "$history" \
@@ -506,12 +616,12 @@ if [ -n "$network" ]; then
 	[ -e "$root/network-ready" ] || fail "could not make the sandbox's network namespace"
 	# No port forwarded either way, and the host's loopback not mapped onto
 	# any address in there.
-	pasta --quiet --foreground --config-net \
+	PATH=$sandboxPath pasta --quiet --foreground --config-net \
 		-t none -u none -T none -U none \
 		--map-host-loopback none --map-guest-addr none \
 		--dns-forward "$nameserver" "$sandbox" &
 	helper=$!
-	enter=(nsenter --target "$sandbox" --user --net --preserve-credentials)
+	enter=(env "PATH=$sandboxPath" nsenter --target "$sandbox" --user --net --preserve-credentials)
 	up=
 	for _ in $(seq 200); do
 		if [ -n "$("${enter[@]}" ip -4 route show default 2>/dev/null)" ]; then
@@ -533,7 +643,7 @@ if [ -n "$network" ]; then
 		"${enter[@]}" --keep-caps ip route add prohibit "$address" 2>/dev/null ||
 			{ [[ $address == *:* ]] && [ ! -e /proc/net/if_inet6 ]; } ||
 			fail "could not shut off the host's address $address"
-	done < <(ip -o address show)
+	done < <(PATH=$sandboxPath ip -o address show)
 	echo >"$root/network-go"
 fi
 

@@ -99,17 +99,19 @@ def dummy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 	"""Xorg with the dummy driver, made the display of everything the test starts."""
 	configDir = tmp_path / "xorg.conf.d"
 	configDir.mkdir()
+	moduleOptions = []
+	if modulePath := os.environ.get("LINDA_XORG_MODULE_PATH"):
+		moduleOptions = ["-modulepath", modulePath]
 	server = startServer(
 		[
-			f"{os.environ['LINDA_XORG_BIN']}/Xorg",
+			"Xorg",
 			DUMMY_DISPLAY,
 			"-config",
 			str(XORG_CONFIG),
 			# Not the host's /etc/X11/xorg.conf.d, which the sandbox can read.
 			"-configdir",
 			str(configDir),
-			"-modulepath",
-			os.environ["LINDA_XORG_MODULE_PATH"],
+			*moduleOptions,
 			"-logfile",
 			str(tmp_path / "Xorg.log"),
 			"-nolisten",
@@ -527,7 +529,7 @@ def noGamma(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 	"""Xephyr in a window on the rig's Xvfb: RandR with one CRTC whose gamma ramp size is 0."""
 	server = startServer(
 		[
-			f"{os.environ['LINDA_XORG_BIN']}/Xephyr",
+			"Xephyr",
 			NO_GAMMA_DISPLAY,
 			"-screen",
 			"1024x768",

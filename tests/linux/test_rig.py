@@ -52,6 +52,7 @@ ALLOWED_VARIABLES = {
 	"LOGNAME",
 	"OLDPWD",
 	"PATH",
+	"PKG_CONFIG_PATH",
 	"PULSE_SERVER",
 	"PWD",
 	"PYTEST_ADDOPTS",
@@ -122,13 +123,28 @@ def test_environmentHoldsOnlyWhatTheRigGives():
 		for name in os.environ
 		if name not in ALLOWED_VARIABLES and not name.startswith(("LINDA_", "BENCH_"))
 	}
-	assert not strangers, f"variables from outside the dev shell: {sorted(strangers)}"
+	assert not strangers, f"variables from outside the rig: {sorted(strangers)}"
 
 
-def test_searchPathsHoldOnlyTheStore():
-	for name in ("PATH", "XDG_DATA_DIRS", "GI_TYPELIB_PATH"):
-		outside = [entry for entry in os.environ[name].split(":") if not entry.startswith("/nix/store/")]
-		assert not outside, f"{name} reaches outside the store: {outside}"
+def test_searchPathsHoldOnlyVisibleDirectories():
+	for name in ("PATH", "XDG_DATA_DIRS", "GI_TYPELIB_PATH", "PKG_CONFIG_PATH"):
+		for entry in filter(None, os.environ.get(name, "").split(":")):
+			path = Path(entry)
+			assert path.is_absolute() and path.is_dir(), f"{name} names {entry}"
+			assert not path.resolve().is_relative_to("/run"), f"{name} names a runtime path: {entry}"
+
+
+def test_explicitMissingAccessibilityLauncherIsRefused(tmp_path: Path):
+	launcher = tmp_path / "missing-launcher"
+	done = rig("true", env={**os.environ, "AT_SPI_BUS_LAUNCHER": str(launcher)})
+	assert done.returncode == 125
+	assert f"AT_SPI_BUS_LAUNCHER is not executable: {launcher}" in done.stderr
+
+
+def test_readOnlyBindOfRuntimeDirectoryIsRefused():
+	done = rig("true", env={**os.environ, "LINDA_RIG_RO_BIND_DIRS": "/run"})
+	assert done.returncode == 125
+	assert "LINDA_RIG_RO_BIND_DIRS: /run would expose or replace /run" in done.stderr
 
 
 def test_noVariableNamesTheLiveSession():
