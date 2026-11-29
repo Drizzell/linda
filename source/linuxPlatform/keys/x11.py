@@ -56,6 +56,53 @@ from . import ALTGR_CONTROL_SCAN, CaptureMode, GestureKey, KeyEvent, keyMap
 XKB_EXTENSION = "XKEYBOARD"
 #: XkbUseCoreKbd: the keyboard the core protocol uses, the master keyboard.
 XKB_CORE_KEYBOARD = 0x100
+#: XIAnyKeycode and XIAnyModifier: wildcards for XI2 passive key grabs and ungrabs.
+XI_ANY_KEYCODE = 0
+XI_ANY_MODIFIER = 1 << 31
+
+#: XIGrabModifierInfo in XIPassiveGrabDevice's reply (8 bytes per refused modifier).
+_GrabModifierInfo = rq.Struct(
+	rq.Card32("modifiers"),
+	rq.Card8("status"),
+	rq.Pad(3),
+)
+
+
+class _XIPassiveGrabDevice(rq.ReplyRequest):
+	"""XIPassiveGrabDevice with its full XIGrabModifierInfo reply list, so deferred pipelined grabs
+	can see every modifier the X server refused.
+
+	XI2 passive grabs (rather than core XGrabKey) are used because Xorg clears the XKB group bits
+	(0x6000) in the frozen core event's state when a core passive grab activates, causing
+	ReplayKeyboard to deliver secondary-layout keystrokes as group 0 (the first layout) to apps.
+	"""
+
+	_request = xinput.XIPassiveGrabDevice._request
+	_reply = rq.Struct(
+		rq.ReplyCode(),
+		rq.Pad(1),
+		rq.Card16("sequence_number"),
+		rq.ReplyLength(),
+		rq.LengthOf("modifiers", 2),
+		rq.Pad(22),
+		rq.List("modifiers", _GrabModifierInfo),
+	)
+
+
+class _XIAllowEvents(rq.Request):
+	"""XI 2.2 XIAllowEvents, to keep (SyncDevice) or replay (ReplayDevice) a grabbed press."""
+
+	_request = rq.Struct(
+		rq.Card8("opcode"),
+		rq.Opcode(53),
+		rq.RequestLength(),
+		rq.Card32("time"),
+		rq.Card16("deviceid"),
+		rq.Card8("event_mode"),
+		rq.Pad(1),
+		rq.Card32("touchid"),
+		rq.Window("grab_window"),
+	)
 
 
 class _XkbUseExtension(rq.ReplyRequest):
@@ -422,39 +469,47 @@ GUARD_SILENCE = 2.0
 #: Attempts, a second apart, to connect again after the X server closed the connection.
 RECONNECT_ATTEMPTS = 10
 #: The guard. It shares nothing with NVDA's interpreter, so that it runs whatever NVDA's threads do.
-#: Its standard input carries the heartbeat, "STATE RESOURCE WINDOW...": STATE 1 while the keyboard
-#: can be held and 0 while it cannot, RESOURCE one of the source's connection, each WINDOW one that
-#: keys are grabbed on. After GUARD_SILENCE without one while the keyboard can be held, it frees the
-#: keyboard and closes that connection; it ends when its input does.
+#: Its standard input carries the heartbeat, "STATE RESOURCE MASTERS WINDOW...": STATE 1 while the
+#: keyboard can be held and 0 while it cannot, RESOURCE one of the source's connection, MASTERS the
+#: comma-separated XI2 master keyboard IDs, each WINDOW one that keys are grabbed on. After
+#: GUARD_SILENCE without one while the keyboard can be held, it frees the keyboard and closes that
+#: connection; it ends when its input does.
 #:
 #: Closing the connection alone would free the keyboard but lose every key held up behind the
 #: captured press: the X server ends a closing client's active grab before its passive ones, and
 #: each held-up press then activates a passive grab of the client that is going and goes with it.
 #: So the guard first writes to the source's own connection, whose socket it was handed, the
-#: requests the source would have made: release every passive key grab on the root and on the
-#: windows, replay the held press to the application, and let go of the keyboard. The source's next
-#: request would then be numbered wrongly, which is one more reason to close the connection after
-#: them. They end with a change of a property of the root's, which the guard waits to see before it
-#: closes that connection from its own: the X server reads the two connections in no set order, and
-#: closed first, the source's connection took the held press with it, the presses behind it reaching
-#: the application without it.
+#: requests the source would have made: release every XI2 passive key grab on the root and on the
+#: windows, replay the held press on each master keyboard to the application, and let go of the
+#: keyboard. The source's next request would then be numbered wrongly, which is one more reason to
+#: close the connection after them. They end with a change of a property of the root's, which the
+#: guard waits to see before it closes that connection from its own: the X server reads the two
+#: connections in no set order, and closed first, the source's connection took the held press with
+#: it, the presses behind it reaching the application without it.
 GUARD_PROGRAM = r"""
 import json, os, select, struct, sys, time
 socket, root = int(sys.argv[1]), int(sys.argv[2])
 sys.path[:0] = json.loads(sys.argv[3])
 silence = float(sys.argv[4])
+xiOpcode = int(sys.argv[5])
 from Xlib import X, Xatom, display, error
 from Xlib.xobject.resource import Resource
 
 
-def free(windows):
-	# UngrabKey, AllowEvents and UngrabKeyboard, in the byte order the source's connection uses: this
-	# machine's.
+def free(windows, masters):
+	# XIPassiveUngrabDevice (opcode 55), XIAllowEvents (opcode 53, ReplayDevice=2), XIUngrabDevice
+	# (opcode 52), and core UngrabKeyboard (opcode 32, for input help), in the byte order the
+	# source's connection uses: this machine's.
 	requests = b"".join(
-		struct.pack("=BBHIHxx", 34, X.AnyKey, 3, grabWindow, X.AnyModifier)
+		struct.pack("=BBHIIHHBxxxI", xiOpcode, 55, 6, grabWindow, 0, master, 1, 1, 1 << 31)
 		for grabWindow in {root, *windows} - {0}
+		for master in masters
+		if master
 	)
-	requests += struct.pack("=BBHI", 35, X.ReplayKeyboard, 2, X.CurrentTime)
+	for master in masters:
+		if master:
+			requests += struct.pack("=BBHIHBxII", xiOpcode, 53, 5, X.CurrentTime, master, 2, 0, 0)
+			requests += struct.pack("=BBHIHxx", xiOpcode, 52, 3, X.CurrentTime, master)
 	requests += struct.pack("=BxHI", 32, 2, X.CurrentTime)
 	# ChangeProperty of nothing, as a mark that the X server has done the rest.
 	requests += struct.pack("=BBHIIIBxxxI", 18, X.PropModeReplace, 6, root, done, Xatom.STRING, 8, 0)
@@ -488,7 +543,7 @@ done = connection.intern_atom("_LINDA_KEY_GUARD")
 # the X server, the guard running for as long as NVDA does.
 connection.screen().root.change_attributes(event_mask=X.PropertyChangeMask)
 connection.sync()
-guarding, resource, windows, heard, pending = False, 0, [], time.monotonic(), b""
+guarding, resource, masters, windows, heard, pending = False, 0, [], [], time.monotonic(), b""
 while True:
 	timeout = max(0.0, heard + silence - time.monotonic()) if guarding and resource else None
 	readable, _w, _x = select.select([0, connection.fileno()], [], [], timeout)
@@ -499,15 +554,18 @@ while True:
 		if not chunk:
 			# NVDA has gone, or let the connection go; this guard's copy of the socket is the last.
 			if guarding:
-				free(windows)
+				free(windows, masters)
 			break
 		*lines, pending = (pending + chunk).split(b"\n")
 		for line in lines:
-			state, number, *grabWindows = line.split() + [b"0", b"0"]
-			guarding, resource, windows = state == b"1", int(number), [int(w) for w in grabWindows]
+			state, number, masterText, *grabWindows = line.split() + [b"0", b"0"]
+			guarding = state == b"1"
+			resource = int(number)
+			masters = [int(m) for m in masterText.split(b",") if m]
+			windows = [int(w) for w in grabWindows]
 			heard = time.monotonic()
 	elif guarding and resource and time.monotonic() >= heard + silence:
-		free(windows)
+		free(windows, masters)
 		try:
 			awaitDone(time.monotonic() + 1)
 			Resource(connection.display, resource).kill_client()
@@ -646,6 +704,8 @@ class _Ticket:
 	grab: int = 0
 	#: The modifiers it was pressed with, as X maps them.
 	effective: int = 0
+	#: The XI2 master keyboard device ID holding the keyboard for this press.
+	device: int = 0
 	#: True to replay the key to the application, False to keep it; None until NVDA says.
 	verdict: bool | None = None
 	#: Whether the X server's held press has come.
@@ -743,6 +803,9 @@ class X11KeySource:
 		self._hasRes = False
 		self._wmStateAtom: int | None = None
 		self._activeWindowAtom: int | None = None
+		self._xiOpcode: int | None = None
+		#: XI2 master keyboard device IDs passive grabs are placed on.
+		self._masterKeyboards: tuple[int, ...] = ()
 		self._xkbOpcode: int | None = None
 		#: XKB's first event number, while XKB is used.
 		self._xkbEvent: int | None = None
@@ -764,9 +827,9 @@ class X11KeySource:
 		self._grabKey: int | None = None
 		#: What that grab was made for: NVDA_GRAB or CAPTURE_GRAB.
 		self._grabKind = CAPTURE_GRAB
-		#: The key whose press made a grab of this source active, as the X server's own events under
-		#: the grab tell it; None while there is none.
-		self._serverGrab: int | None = None
+		#: (master device ID, key code) whose press made a grab of this source active, as the X server's
+		#: own events under the grab tell it; None while there is none.
+		self._serverGrab: tuple[int, int] | None = None
 		#: The window another program's grab took the focus from, as the X server said; None while no
 		#: other program is known to hold the keyboard. No grab of this source can take a key then.
 		self._otherGrab: int | None = None
@@ -955,9 +1018,10 @@ class X11KeySource:
 		try:
 			if not self._display.has_extension("XInputExtension"):
 				raise RuntimeError("the X server has no XInput extension")
+			self._xiOpcode = self._display.display.get_extension_major(xinput.extname)
 			version = xinput.XIQueryVersion(
 				display=self._display.display,
-				opcode=self._display.display.get_extension_major(xinput.extname),
+				opcode=self._xiOpcode,
 				major_version=XI_VERSION[0],
 				minor_version=XI_VERSION[1],
 			)
@@ -966,12 +1030,12 @@ class X11KeySource:
 					f"the X server has XInput {version.major_version}.{version.minor_version}, not 2.2",
 				)
 			root = self._display.screen().root
+			# Slave key events are selected per slave keyboard in _findXtestDevices (not AllDevices),
+			# so that master XI_KeyPress/XI_KeyRelease events arrive exclusively from this source's
+			# own XI2 passive grabs.
 			root.xinput_select_events(
 				[
-					(
-						xinput.AllDevices,
-						xinput.KeyPressMask | xinput.KeyReleaseMask | xinput.HierarchyChangedMask,
-					),
+					(xinput.AllDevices, xinput.HierarchyChangedMask),
 					(xinput.AllMasterDevices, xinput.RawKeyPressMask | xinput.RawKeyReleaseMask),
 				],
 			)
@@ -1037,6 +1101,8 @@ class X11KeySource:
 		except (OSError, error.ConnectionClosedError):
 			pass
 		self._display = None
+		self._xiOpcode = None
+		self._masterKeyboards = ()
 		self._grabbed = {}
 		self._boundGrabbed = {}
 		self._keysWindow = None
@@ -1260,10 +1326,24 @@ class X11KeySource:
 		return True
 
 	def _findXtestDevices(self) -> None:
-		"""Find the XTEST devices and the virtual keyboard, after any change of the devices: one added
-		comes in its own event before any of its keys, and the X server numbers devices anew as they
-		come and go."""
+		"""Find the XTEST devices, master/slave keyboards and the virtual keyboard, after any change of
+		the devices: one added comes in its own event before any of its keys, and the X server numbers
+		devices anew as they come and go."""
 		devices = self._display.xinput_query_device(xinput.AllDevices).devices
+		oldMasters = self._masterKeyboards
+		masters = tuple(sorted(device.deviceid for device in devices if device.use == xinput.MasterKeyboard))
+		self._masterKeyboards = masters
+		root = self._display.screen().root
+		for device in devices:
+			if device.use in (xinput.SlaveKeyboard, xinput.FloatingSlave):
+				xinput.XISelectEvents(
+					display=self._display.display,
+					opcode=self._xiOpcode,
+					window=root,
+					masks=[(device.deviceid, xinput.KeyPressMask | xinput.KeyReleaseMask)],
+					onerror=error.CatchError(),
+				)
+		self._display.flush()
 		self._xtestDevices = {device.deviceid for device in devices if "XTEST" in str(device.name)}
 		# Floating or disabled, its keys may still come here, and are the helper's all the same.
 		virtual = [
@@ -1291,6 +1371,12 @@ class X11KeySource:
 				except Exception:  # noqa: BLE001
 					_logError("Reporting the virtual keyboard's state")
 		self._copyControls()
+		if oldMasters and masters != oldMasters:
+			# A master keyboard came or went: renew passive grabs on the current master keyboards.
+			if self._consumedWanted is not None:
+				self._applyGrabs(*self._consumedWanted)
+			if self._captureMode != "off":
+				self._applyCapture(self._captureMode)
 
 	def _copyControls(self) -> None:
 		"""Give linda-keyd's virtual keyboard the core keyboard's repeat and AccessX settings.
@@ -1491,8 +1577,12 @@ class X11KeySource:
 		evtype = getattr(event, "evtype", None)
 		if evtype in (xinput.KeyPress, xinput.KeyRelease):
 			data = event.data
-			if data.deviceid == data.sourceid:
+			if data.deviceid not in self._masterKeyboards:
 				self._onSlave(data, evtype == xinput.KeyRelease)
+			elif evtype == xinput.KeyPress:
+				self._onHeld(data)
+			else:
+				self._onHeldRelease(data)
 		elif evtype in (xinput.RawKeyPress, xinput.RawKeyRelease):
 			data = event.data
 			if isinstance(data, (bytes, bytearray)):
@@ -1513,10 +1603,6 @@ class X11KeySource:
 			self._raw.append((time.monotonic(), keycode, isUp, sourceid))
 		elif evtype == xinput.HierarchyChanged:
 			self._findXtestDevices()
-		elif event.type == X.KeyPress:
-			self._onHeld(event)
-		elif event.type == X.KeyRelease:
-			self._onHeldRelease(event)
 		elif event.type in (X.FocusOut, X.FocusIn, X.DestroyNotify):
 			if event.type != X.DestroyNotify and event.mode in (X.NotifyNormal, X.NotifyUngrab):
 				# The X server says so only while no grab holds the keyboard: one of this source's has ended
@@ -1598,62 +1684,81 @@ class X11KeySource:
 			return now
 		return now - behind / 1000 if behind < EVENT_TIME_SPAN * 1000 else None
 
-	def _onHeld(self, event) -> None:
-		"""A core key press, which comes only through a grab of this source, and holds the keyboard
-		until it is answered."""
-		keycode = event.detail
+	def _onHeld(self, data) -> None:
+		"""A master XI2 key press, which comes only through a passive grab of this source, and holds
+		the master keyboard until it is answered."""
+		keycode = data.detail
+		device = data.deviceid
 		if self._held:
 			# Input help's grab of the whole keyboard holds nothing.
 			return
 		self._otherGrab = None
 		if self._serverGrab is None:
-			self._serverGrab = keycode
+			self._serverGrab = (device, keycode)
 		for ticket in self._tickets:
 			if ticket.keycode == keycode and not ticket.frozen:
+				ticket.device = device
 				ticket.frozen = True
 				ticket.settled.set()
 				return
 		now = time.monotonic()
+		effective = data.mods.effective_mods & 0xFF
 		if (
 			self._grabKey is None
 			and not self._captureFocused
-			and not self._grabMatches(keycode, event.state & 0xFF)
-			and not self._boundMatches(keycode, event.state & 0xFF)
+			and not self._grabMatches(keycode, effective)
+			and not self._boundMatches(keycode, effective)
 		):
 			# A grab of a document's keys that took a key with the focus not in the document: with the
 			# focus on the root window or PointerRoot, a grab on the window under the pointer takes keys
 			# too. The key goes back to the X server, to go where it would have gone, and comes to NVDA
 			# from its own event as any key not grabbed does, whichever of the two came first.
 			ticket = _Ticket(
-				keycode, now, grab=keycode, effective=event.state & 0xFF, verdict=True, frozen=True
+				keycode,
+				now,
+				grab=keycode,
+				effective=effective,
+				device=device,
+				verdict=True,
+				frozen=True,
 			)
 			ticket.settled.set()
 			self._tickets.append(ticket)
 			return
 		# Its slave event has not come, and may never: deliver it from its raw event.
-		ticket = self._ticket(keycode, event.state & 0xFF, now)
+		ticket = self._ticket(keycode, effective, now)
+		ticket.device = device
 		ticket.frozen = True
 		ticket.settled.set()
 		for index, (arrival, rawKeycode, rawIsUp, sourceid) in enumerate(self._raw):
 			if (rawKeycode, rawIsUp) == (keycode, False):
 				del self._raw[index]
 				self._rawDelivered.append((now, keycode, False, sourceid))
-				self._process(keycode, False, False, None, None, sourceid, arrival, ticket)
+				self._process(
+					keycode,
+					False,
+					bool(data.flags & xinput.KeyRepeat),
+					data.mods,
+					data.groups,
+					sourceid,
+					arrival,
+					ticket,
+				)
 				return
 		# Delivered already without being taken for held, or never seen at all: the application gets
 		# it, which is where a key goes that NVDA was not asked about.
 		ticket.verdict = True
 
-	def _onHeldRelease(self, event) -> None:
-		"""A core key release, which comes only through a grab of this source: that of the key whose
-		press made the grab active ends it, and any other holds the keyboard until it is answered,
-		which it is at once, as a release has nothing for NVDA to decide."""
+	def _onHeldRelease(self, data) -> None:
+		"""A master XI2 key release, which comes only through a passive grab of this source: that of
+		the key whose press made the grab active ends it, and any other holds the master keyboard until
+		it is answered, which it is at once, as a release has nothing for NVDA to decide."""
 		if self._held:
 			return
-		if event.detail == self._serverGrab:
+		if (data.deviceid, data.detail) == self._serverGrab:
 			self._serverGrab = None
 			return
-		self._display.allow_events(X.SyncKeyboard, X.CurrentTime)
+		self._xiAllow(data.deviceid, xinput.SyncDevice)
 		self._display.flush()
 
 	def _ticket(self, keycode: int, effective: int, arrival: float) -> _Ticket:
@@ -1848,13 +1953,76 @@ class X11KeySource:
 			if verdict:
 				held.replayed = True
 				self._grabChord(held)
-				self._display.allow_events(X.ReplayKeyboard, X.CurrentTime)
+				self._xiAllow(held.device, xinput.ReplayDevice)
 				self._replayed(held)
 			else:
 				# The grab goes on, and the server holds the keyboard again on the next key under it.
-				self._display.allow_events(X.SyncKeyboard, X.CurrentTime)
+				self._xiAllow(held.device, xinput.SyncDevice)
 			self._display.flush()
 		return None
+
+	def _xiAllow(self, deviceid: int, eventMode: int) -> None:
+		_XIAllowEvents(
+			display=self._display.display,
+			opcode=self._xiOpcode,
+			time=X.CurrentTime,
+			deviceid=deviceid,
+			event_mode=eventMode,
+			touchid=0,
+			grab_window=0,
+			onerror=error.CatchError(),
+		)
+
+	def _xiPassiveGrab(self, window, keycode: int, modifiers: list[int]) -> list[_XIPassiveGrabDevice]:
+		"""Queue pipelined XI2 passive grabs for keycode with modifiers on every master keyboard."""
+		return [
+			_XIPassiveGrabDevice(
+				display=self._display.display,
+				opcode=self._xiOpcode,
+				time=X.CurrentTime,
+				grab_window=window,
+				cursor=X.NONE,
+				detail=keycode,
+				deviceid=master,
+				grab_type=xinput.GrabtypeKeycode,
+				grab_mode=xinput.GrabModeSync,
+				paired_device_mode=xinput.GrabModeAsync,
+				owner_events=False,
+				mask=xinput.KeyPressMask | xinput.KeyReleaseMask,
+				modifiers=modifiers,
+				defer=True,
+			)
+			for master in self._masterKeyboards
+		]
+
+	@staticmethod
+	def _xiGrabFailed(requests: list[_XIPassiveGrabDevice]) -> set[int] | None:
+		"""Collect replies from _xiPassiveGrab: the modifiers refused on any master keyboard, or None
+		if the window or device failed outright."""
+		failed: set[int] = set()
+		ok = bool(requests)
+		for request in requests:
+			try:
+				request.reply()
+			except error.XError:
+				ok = False
+				continue
+			failed.update(info.modifiers for info in request.modifiers)
+		return failed if ok else None
+
+	def _xiPassiveUngrab(self, window, keycode: int, modifiers: list[int]) -> None:
+		gone = error.CatchError()
+		for master in self._masterKeyboards:
+			xinput.XIPassiveUngrabDevice(
+				display=self._display.display,
+				opcode=self._xiOpcode,
+				grab_window=window,
+				detail=keycode,
+				deviceid=master,
+				grab_type=xinput.GrabtypeKeycode,
+				modifiers=modifiers,
+				onerror=gone,
+			)
 
 	def _grabChord(self, held: _Ticket) -> None:
 		"""Before a press NVDA passed with an NVDA key held is replayed, which ends the NVDA key's grab,
@@ -1876,10 +2044,10 @@ class X11KeySource:
 		window = self._keysWindow
 		if self._chordKey is not None or window is None:
 			return
-		catcher = error.CatchError(error.BadAccess, error.BadWindow)
-		window.grab_key(X.AnyKey, X.AnyModifier, False, X.GrabModeAsync, X.GrabModeSync, onerror=catcher)
-		self._display.sync()
-		if catcher.get_error():
+		requests = self._xiPassiveGrab(window, XI_ANY_KEYCODE, [XI_ANY_MODIFIER])
+		self._display.flush()
+		failed = self._xiGrabFailed(requests)
+		if failed is None or failed:
 			log.debugWarning("Another program holds a key on the focused window, so NVDA's chord ends here")
 			return
 		self._chordKey = nvdaKey
@@ -1890,8 +2058,8 @@ class X11KeySource:
 		window = self._keysWindow
 		if window is None:
 			return
-		# The one request lets go of every grab of this source on the window.
-		window.ungrab_key(X.AnyKey, X.AnyModifier, onerror=error.CatchError(error.BadWindow))
+		# The one request per master lets go of every XI2 passive key grab of this source on the window.
+		self._xiPassiveUngrab(window, XI_ANY_KEYCODE, [XI_ANY_MODIFIER])
 		self._grabbed = {}
 		self._boundGrabbed = {}
 		self._grabKeys(window)
@@ -1931,11 +2099,12 @@ class X11KeySource:
 			return None
 		# Every grab of this source holds the keyboard on its key, the NVDA keys' among them.
 		guarding = bool(self._grabbed) or bool(self._captured) or bool(self._boundGrabbed) or self._held
+		masters = ",".join(str(master) for master in self._masterKeyboards) or "0"
 		windows = " ".join(
 			str(window.id if window is not None else 0)
 			for window in (self._keysWindow, self._captureWindow, self._captureTop)
 		)
-		beat = f"{int(guarding)} {self._guardResource} {windows}\n"
+		beat = f"{int(guarding)} {self._guardResource} {masters} {windows}\n"
 		lastTime, lastBeat = self._lastBeat
 		if beat != lastBeat or (guarding and now - lastTime >= HEARTBEAT_INTERVAL):
 			try:
@@ -1966,6 +2135,7 @@ class X11KeySource:
 					str(self._display.screen().root.id),
 					json.dumps([path for path in sys.path if path]),
 					str(GUARD_SILENCE),
+					str(self._xiOpcode),
 				],
 				stdin=subprocess.PIPE,
 				stdout=subprocess.DEVNULL,
@@ -2072,15 +2242,13 @@ class X11KeySource:
 		# The window may have gone, and its grabs with it.
 		gone = error.CatchError(error.BadWindow)
 		for keycode, modifiers in grabbed.items():
-			for mod in modifiers or [X.AnyModifier]:
-				window.ungrab_key(keycode, mod, onerror=gone)
+			self._xiPassiveUngrab(window, keycode, modifiers or [XI_ANY_MODIFIER])
 		for keycode, masks in (bound or {}).items():
-			for mask in masks:
-				window.ungrab_key(keycode, mask, onerror=gone)
+			self._xiPassiveUngrab(window, keycode, sorted(masks))
 		if self._chordKey is not None:
 			# A chord does not follow the focus to another window.
 			self._chordKey = None
-			window.ungrab_key(X.AnyKey, X.AnyModifier, onerror=gone)
+			self._xiPassiveUngrab(window, XI_ANY_KEYCODE, [XI_ANY_MODIFIER])
 			self._topGrabsLost(window)
 			if self._captureWindow is not None and self._captureWindow.id == window.id:
 				self._dropCapture()
@@ -2094,24 +2262,25 @@ class X11KeySource:
 		application sees its window lose the focus while one is held, as one grabbed on the root
 		would; the root when no window may be grabbed on."""
 		self._keysWindow = window
-		catchers = []
+		pending = []
 		for keycode, modifiers, label in self._keysWanted():
-			catcher = error.CatchError(error.BadAccess, error.BadWindow)
-			for mod in modifiers or [X.AnyModifier]:
-				window.grab_key(keycode, mod, False, X.GrabModeAsync, X.GrabModeSync, onerror=catcher)
+			mods = modifiers or [XI_ANY_MODIFIER]
+			requests = self._xiPassiveGrab(window, keycode, mods)
 			# Until they are made, a chord typed in the window as the focus reaches it reaches the
 			# application as well: each key's go out as soon as they are built, the NVDA keys' first, and
 			# the replies are waited for once.
 			self._display.flush()
-			catchers.append((keycode, modifiers, label, catcher))
-		self._display.sync()
+			pending.append((keycode, modifiers, mods, label, requests))
 		refused = []
-		for keycode, modifiers, label, catcher in catchers:
-			if catcher.get_error():
+		for keycode, modifiers, mods, label, requests in pending:
+			failed = self._xiGrabFailed(requests)
+			if failed is None or failed:
 				if label not in refused:
 					refused.append(label)
-				for mod in modifiers or [X.AnyModifier]:
-					window.ungrab_key(keycode, mod, onerror=error.CatchError(error.BadWindow))
+				if failed is not None:
+					succeeded = [mod for mod in mods if mod not in failed]
+					if succeeded:
+						self._xiPassiveUngrab(window, keycode, succeeded)
 			else:
 				self._grabbed[keycode] = modifiers
 		for label in refused:
@@ -2124,24 +2293,24 @@ class X11KeySource:
 	def _grabBound(self, window) -> None:
 		"""Grab the keys bound in every program on window, where the NVDA keys are: as those, they follow
 		the focus to each window, a document's or not, and are never left behind on one it has left."""
-		catchers: list[tuple[int, int, error.CatchError]] = []
+		pending: list[tuple[int, list[int], list[_XIPassiveGrabDevice]]] = []
 		for keycode, bases in self._boundSet.items():
-			for base in bases:
-				for lock in LOCK_COMBINATIONS:
-					catcher = error.CatchError(error.BadAccess, error.BadWindow)
-					window.grab_key(
-						keycode, base | lock, False, X.GrabModeAsync, X.GrabModeSync, onerror=catcher
-					)
-					catchers.append((keycode, base | lock, catcher))
-		if not catchers:
+			mods = sorted({base | lock for base in bases for lock in LOCK_COMBINATIONS})
+			if mods:
+				pending.append((keycode, mods, self._xiPassiveGrab(window, keycode, mods)))
+		if not pending:
 			return
-		self._display.sync()
+		self._display.flush()
 		refused = 0
-		for keycode, mask, catcher in catchers:
-			if catcher.get_error():
-				refused += 1
+		for keycode, mods, requests in pending:
+			failed = self._xiGrabFailed(requests)
+			if failed is None:
+				refused += len(mods)
 			else:
-				self._boundGrabbed.setdefault(keycode, set()).add(mask)
+				refused += len(failed)
+				succeeded = set(mods) - failed
+				if succeeded:
+					self._boundGrabbed[keycode] = succeeded
 		if refused:
 			# Asked again on every window the focus reaches, where another program's grab of a key it
 			# makes a shortcut of its own refuses NVDA's: the record is not worth a warning each time.
@@ -2165,10 +2334,8 @@ class X11KeySource:
 		if window is None:
 			return
 		bound, self._boundGrabbed = self._boundGrabbed, {}
-		gone = error.CatchError(error.BadWindow)
 		for keycode, masks in bound.items():
-			for mask in masks:
-				window.ungrab_key(keycode, mask, onerror=gone)
+			self._xiPassiveUngrab(window, keycode, sorted(masks))
 		self._yieldToBound()
 		self._grabBound(window)
 
@@ -2176,16 +2343,18 @@ class X11KeySource:
 		"""Let go of a document's grabs of keys now bound in every program, which its grabs leave out
 		from then on. Made on the window the bound keys are grabbed on, or on one the focus comes back
 		to, a grab of the same key would be taken over by theirs, and let go of with the document's."""
-		gone = error.CatchError(error.BadWindow)
 		kept: list[dict[int, set[int]]] = []
 		for window, grabbed in ((self._captureWindow, self._captured), (self._captureTop, self._topGrabbed)):
 			left: dict[int, set[int]] = {}
 			for keycode, masks in grabbed.items():
+				removed = []
 				for mask in masks:
 					if not self._isBound(keycode, mask):
 						left.setdefault(keycode, set()).add(mask)
-					elif window is not None:
-						window.ungrab_key(keycode, mask, onerror=gone)
+					else:
+						removed.append(mask)
+				if removed and window is not None:
+					self._xiPassiveUngrab(window, keycode, sorted(removed))
 			kept.append(left)
 		self._captured, self._topGrabbed = kept
 
@@ -2402,29 +2571,29 @@ class X11KeySource:
 		top = self._captureTop
 		if top is None or self._topGrabbed or not self._captured:
 			return
-		catchers: list[tuple[int, int, error.CatchError]] = []
+		pending: list[tuple[int, list[int], list[_XIPassiveGrabDevice]]] = []
 		for keycode, masks in self._captured.items():
-			for mask in masks:
-				catcher = error.CatchError(error.BadAccess, error.BadWindow)
-				top.grab_key(keycode, mask, False, X.GrabModeAsync, X.GrabModeSync, onerror=catcher)
-				catchers.append((keycode, mask, catcher))
-		self._display.sync()
+			mods = sorted(masks)
+			if mods:
+				pending.append((keycode, mods, self._xiPassiveGrab(top, keycode, mods)))
+		self._display.flush()
 		# Another program's grab of the same key there, or the window gone, leaves that key ungrabbed, and
 		# a press of it is not one the X server will hold.
 		grabbed: dict[int, set[int]] = {}
-		for keycode, mask, catcher in catchers:
-			if not catcher.get_error():
-				grabbed.setdefault(keycode, set()).add(mask)
+		for keycode, mods, requests in pending:
+			failed = self._xiGrabFailed(requests)
+			if failed is not None:
+				succeeded = set(mods) - failed
+				if succeeded:
+					grabbed[keycode] = succeeded
 		self._topGrabbed = grabbed
 
 	def _ungrabTop(self) -> None:
 		top, grabbed, self._topGrabbed = self._captureTop, self._topGrabbed, {}
 		if top is None or not grabbed:
 			return
-		gone = error.CatchError(error.BadWindow)
 		for keycode, masks in grabbed.items():
-			for mask in masks:
-				top.ungrab_key(keycode, mask, onerror=gone)
+			self._xiPassiveUngrab(top, keycode, sorted(masks))
 		self._display.flush()
 
 	def _modeIsStillAway(self, window, processID: int | None) -> bool:
@@ -2523,8 +2692,7 @@ class X11KeySource:
 			# The window may have gone, and its grabs with it.
 			gone = error.CatchError(error.BadWindow)
 			for keycode, masks in self._captured.items():
-				for mask in masks:
-					window.ungrab_key(keycode, mask, onerror=gone)
+				self._xiPassiveUngrab(window, keycode, sorted(masks))
 			if self._keysWindow is None or window.id != self._keysWindow.id:
 				window.change_attributes(event_mask=X.NoEventMask, onerror=gone)
 		self._captured = {}
@@ -2541,15 +2709,11 @@ class X11KeySource:
 			d.sync()
 			self._logCapture("off")
 			return
-		catchers: list[tuple[int, int, error.CatchError]] = []
+		pending: list[tuple[int, list[int], list[_XIPassiveGrabDevice]]] = []
 		for keycode, bases in wanted.items():
-			for base in bases:
-				for lock in LOCK_COMBINATIONS:
-					catcher = error.CatchError(error.BadAccess, error.BadWindow)
-					window.grab_key(
-						keycode, base | lock, False, X.GrabModeAsync, X.GrabModeSync, onerror=catcher
-					)
-					catchers.append((keycode, base | lock, catcher))
+			mods = sorted({base | lock for base in bases for lock in LOCK_COMBINATIONS})
+			if mods:
+				pending.append((keycode, mods, self._xiPassiveGrab(window, keycode, mods)))
 		self._captureWindow = window
 		self._captureWindowProcess = self._windowPid(window)
 		self._captureClientProcess = self._clientPid(window)
@@ -2563,14 +2727,18 @@ class X11KeySource:
 				onerror=error.CatchError(error.BadWindow),
 			)
 		# The window has the focus, which the NVDA keys follow too, the more surely for a second look.
-		self._followFocus()
-		d.sync()
+		d.flush()
 		refused = 0
-		for keycode, mask, catcher in catchers:
-			if catcher.get_error():
-				refused += 1
+		for keycode, mods, requests in pending:
+			failed = self._xiGrabFailed(requests)
+			if failed is None:
+				refused += len(mods)
 			else:
-				self._captured.setdefault(keycode, set()).add(mask)
+				refused += len(failed)
+				succeeded = set(mods) - failed
+				if succeeded:
+					self._captured[keycode] = succeeded
+		self._followFocus()
 		if refused:
 			log.debugWarning(f"{refused} key combinations for {mode} mode are held by another program")
 		self._logCapture(mode)
@@ -2624,9 +2792,40 @@ class X11KeySource:
 		self._holdWanted = hold
 		d = self._display
 		if hold:
-			status = d.screen().root.grab_keyboard(False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime)
-			self._held = status == X.GrabSuccess
+			root = d.screen().root
+			held = bool(self._masterKeyboards)
+			grabbed: list[int] = []
+			for master in self._masterKeyboards:
+				try:
+					reply = xinput.XIGrabDevice(
+						display=d.display,
+						opcode=self._xiOpcode,
+						grab_window=root,
+						time=X.CurrentTime,
+						cursor=X.NONE,
+						deviceid=master,
+						grab_mode=xinput.GrabModeAsync,
+						paired_device_mode=xinput.GrabModeAsync,
+						owner_events=False,
+						mask=xinput.KeyPressMask | xinput.KeyReleaseMask,
+					)
+				except error.XError:
+					held = False
+					break
+				if reply.status != X.GrabSuccess:
+					held = False
+					break
+				grabbed.append(master)
+			self._held = held
 			if not self._held:
+				for master in grabbed:
+					xinput.XIUngrabDevice(
+						display=d.display,
+						opcode=self._xiOpcode,
+						time=X.CurrentTime,
+						deviceid=master,
+						onerror=error.CatchError(),
+					)
 				if self._holdRetry is None:
 					log.warning(
 						"Another program holds the keyboard, so keys still reach applications during input help "
@@ -2653,7 +2852,14 @@ class X11KeySource:
 			)
 			if nvdaKey is not None:
 				self._holdChord(nvdaKey)
-			d.ungrab_keyboard(X.CurrentTime)
+			for master in self._masterKeyboards:
+				xinput.XIUngrabDevice(
+					display=d.display,
+					opcode=self._xiOpcode,
+					time=X.CurrentTime,
+					deviceid=master,
+					onerror=error.CatchError(),
+				)
 			d.sync()
 			self._held = False
 			self._holdRetry = None

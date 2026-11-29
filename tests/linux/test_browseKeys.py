@@ -776,6 +776,54 @@ def test_polishAltGrLettersOnAPage(desktop: DesktopSession, tmp_path: Path):
 		subprocess.run(["setxkbmap", "us"], check=True)
 
 
+def test_secondKeyboardLayoutTypesOnAPage(desktop: DesktopSession, keyboard: Keyboard, tmp_path: Path):
+	"""Typing in a second XKB layout group (e.g. Russian in us,ru) in focus mode delivers that
+	layout's characters to Firefox rather than falling back to group 0, and toggling back to the
+	first layout or to browse mode still works."""
+	subprocess.run(["setxkbmap", "-layout", "us,ru", "-option", "grp:alt_shift_toggle"], check=True)
+	try:
+		nvda, page = startPage(desktop, tmp_path)
+		enterField(desktop, nvda)
+
+		# Switch to the second layout (Russian, XKB group 1) with Alt+Shift.
+		keyboard.press("alt+shift")
+		time.sleep(SETTLE)
+		mark = desktop.mark()
+		keyboard.type("asdf")
+		page.waitForField("фыва")
+		keyboard.press("shift+a")
+		page.waitForField("фываФ")
+		time.sleep(SETTLE)
+		spoken = desktop.spokenSince(mark)
+		for char in ("ф", "ы", "в", "а"):
+			assert spoken.count(char) == 1, spoken
+
+		# Switch back to the first layout (US, XKB group 0) and confirm Latin letters resume.
+		keyboard.press("alt+shift")
+		time.sleep(SETTLE)
+		keyboard.type("ab")
+		page.waitForField("фываФab")
+		typedKeys = [key for key in page.log() if key != "Alt+GroupNext"]
+		assert typedKeys == ["ф", "ы", "в", "а", "Ф", "a", "b"], page.log()
+
+		# Switch to Russian again and return to browse mode: quick navigation still traps the key.
+		keyboard.press("alt+shift")
+		time.sleep(SETTLE)
+		logged = page.log()
+		stepOn(keyboard, desktop, "Escape", "Browse mode")
+		waitForCapture(nvda, "browse")
+		stepOn(keyboard, desktop, "control+Home", "heading level 1 Keys page")
+		stepOn(keyboard, desktop, "h", "Field and link heading level 2")
+		assert page.log() == logged
+		assert page.field() == "фываФab"
+
+		keyboard.press("alt+shift")
+		time.sleep(SETTLE)
+		quitNVDA(desktop, nvda)
+	finally:
+		subprocess.run(["setxkbmap", "-option", "", "-layout", "us"], check=True)
+
+
 def test_blockedMainThreadLetsKeysThrough(desktop: DesktopSession, tmp_path: Path):
 	nvda, page = startPage(desktop, tmp_path)
 	desktop.press("Insert+shift+F11", gap=0)
