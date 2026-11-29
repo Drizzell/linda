@@ -312,7 +312,8 @@ poisoned = silentNode.key in typedChars._textChangeNodes
 typedChars._fallbackEcho(keyQ)
 afterFallback = list(events)
 
-# 3. _noteTypingKey does not queue fallback at all when focus is a terminal.
+# 3. _noteTypingKey does not queue fallback at all when focus is a terminal, and never triggers
+# AutoPropertyObject getters (e.g. focus.role -> atspiRole) from the key source's non-main thread.
 termNode = Node(":1.11", "/term", None)
 term = types.SimpleNamespace(label="term", role=controlTypes.Role.TERMINAL, node=termNode)
 api.getFocusObject = lambda: term
@@ -323,11 +324,29 @@ queued.clear()
 typedChars._noteTypingKey(True)
 termQueued = len(queued)
 
+
+class StrictFocus:
+	roleCalls = 0
+
+	@property
+	def role(self):
+		self.roleCalls += 1
+		return controlTypes.Role.CHECKBOX
+
+
+strictFocus = StrictFocus()
+api.getFocusObject = lambda: strictFocus
+keySpace = makeKey(" ")
+inputHook.deliveringKey = lambda: keySpace
+typedChars._noteTypingKey(True)
+strictRoleCalls = strictFocus.roleCalls
+
 result = {
 	"afterClutterInsert": afterClutterInsert,
 	"poisoned": poisoned,
 	"afterFallback": afterFallback,
 	"termQueued": termQueued,
+	"strictRoleCalls": strictRoleCalls,
 }
 """,
 	)
@@ -338,3 +357,4 @@ result = {
 		["typedCharacter", "silent", "q"],
 	]
 	assert value["termQueued"] == 0
+	assert value["strictRoleCalls"] == 0

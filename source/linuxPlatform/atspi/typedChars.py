@@ -89,9 +89,21 @@ _otherSinceCancel = True
 
 
 def _isTerminalFocus() -> bool:
-	import api
+	"""Whether the current focus is a terminal, safe to call off the main thread.
 
-	return getattr(api.getFocusObject(), "role", None) == _terminalRole()
+	Must never invoke AutoPropertyObject getters (such as focus.role -> atspiRole): calling AT-SPI
+	from a non-main thread raises NodeGone and poisons the focus object's property cache with
+	atspiRole='invalid' / Role.UNKNOWN for the rest of the core cycle.
+	"""
+	import api
+	from NVDAObjects.behaviors import Terminal
+
+	focus = api.getFocusObject()
+	if focus is None:
+		return False
+	if isinstance(focus, Terminal):
+		return True
+	return focus.__dict__.get("role") == _terminalRole()
 
 
 def _noteTypingKey(pressed: bool) -> bool:
