@@ -10,6 +10,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NoReturn
@@ -306,11 +307,63 @@ def ensurePrefixInitialized(prefix: Path, runner: WineRunner) -> bool:
 	return True
 
 
-def detectPrefixArch(prefix: Path) -> Literal["win64", "win32"]:
-	"""Detect whether *prefix* is a 64-bit/WoW64 prefix or pure 32-bit prefix."""
-	syswow64 = findCaseInsensitivePath(prefix, "drive_c", "windows", "syswow64")
-	if syswow64.is_dir():
+def isElf32Binary(path: str | Path | None) -> bool:
+	"""Return whether *path* is a 32-bit ELF executable (e.g. pure 32-bit Wine)."""
+	if not path:
+		return False
+	try:
+		with open(path, "rb") as f:
+			header = f.read(5)
+		return len(header) == 5 and header[:4] == b"\x7fELF" and header[4] == 1
+	except OSError:
+		return False
+
+
+def _peMachineArch(path: Path) -> Literal["win64", "win32"] | None:
+	"""Return ``"win32"`` or ``"win64"`` from a PE file's COFF machine header, or ``None``."""
+	try:
+		with open(path, "rb") as f:
+			dos = f.read(0x40)
+			if len(dos) < 0x40 or dos[:2] != b"MZ":
+				return None
+			peOffset = int.from_bytes(dos[0x3C:0x40], "little")
+			if peOffset < 0x40 or peOffset > 1024 * 1024:
+				return None
+			f.seek(peOffset)
+			hdr = f.read(6)
+			if len(hdr) < 6 or hdr[:4] != b"PE\0\0":
+				return None
+			machine = int.from_bytes(hdr[4:6], "little")
+	except OSError:
+		return None
+	if machine == 0x014C:
+		return "win32"
+	if machine in (0x8664, 0xAA64):
 		return "win64"
+	return None
+
+
+def _system32PeArch(prefix: Path) -> Literal["win64", "win32"] | None:
+	"""Infer prefix architecture from ``system32/ntdll.dll`` or ``system32/kernel32.dll``."""
+	sys32 = findCaseInsensitivePath(prefix, "drive_c", "windows", "system32")
+	if not sys32.is_dir():
+		return None
+	for dllName in ("ntdll.dll", "kernel32.dll"):
+		dllPath = findCaseInsensitivePath(sys32, dllName)
+		if dllPath.is_file():
+			arch = _peMachineArch(dllPath)
+			if arch is not None:
+				return arch
+	return None
+
+
+def detectPrefixArch(
+	prefix: Path,
+	*,
+	env: Mapping[str, str] | None = None,
+	runnerBin: str | Path | None = None,
+) -> Literal["win64", "win32"]:
+	"""Detect whether *prefix* is a 64-bit/WoW64 prefix or pure 32-bit prefix."""
 	systemReg = prefix / "system.reg"
 	if systemReg.is_file():
 		try:
@@ -326,8 +379,19 @@ def detectPrefixArch(prefix: Path) -> Literal["win64", "win32"]:
 						return "win64"
 		except OSError:
 			pass
-	if os.environ.get("WINEARCH", "").strip().lower() == "win32":
+	if (peArch := _system32PeArch(prefix)) is not None:
+		return peArch
+	if isElf32Binary(runnerBin):
 		return "win32"
+	envMap = os.environ if env is None else env
+	wineArch = envMap.get("WINEARCH", "").strip().lower()
+	if wineArch == "win32":
+		return "win32"
+	if wineArch == "win64":
+		return "win64"
+	syswow64 = findCaseInsensitivePath(prefix, "drive_c", "windows", "syswow64")
+	if syswow64.is_dir():
+		return "win64"
 	return "win64"
 
 
@@ -785,7 +849,7 @@ def setupPrefix(
 	resolvedPrefix = resolvePrefix(prefix)
 	runner = resolveRunner(resolvedPrefix, wineLoader)
 	initialized = ensurePrefixInitialized(resolvedPrefix, runner)
-	arch = detectPrefixArch(resolvedPrefix)
+	arch = detectPrefixArch(resolvedPrefix, runnerBin=runner.wineserver or runner.wine)
 	changedFiles = installPrefixFiles(resolvedPrefix, assets, arch, installShims=installShims)
 	servicesUpdated = False
 	if registerServices:

@@ -2446,3 +2446,117 @@ def test_wineExecEnvConsistencyAndUnwritableRuntimeDir(tmp_path: Path) -> None:
 	outValidXdg = json.loads(rValidXdgBadHost.stdout)
 	assert outValidXdg["WINE_HOST_XDG_RUNTIME_DIR"] == str(validXdg)
 	assert str(validXdg / "linda") in (outValidXdg["PV_RO"] or "").split(":")
+
+
+def test_win32PrefixArchDetectionRaceAndSelfHeal(tmp_path: Path) -> None:
+	"""Verify win32 arch detection beats stray syswow64, discovery waits for system.reg, and staging self-heals."""
+	_ensureSourceOnPath()
+	from unittest import mock
+
+	from linuxPlatform.wine import discovery, paths, setup
+
+	# 1. system.reg #arch=win32 takes precedence over a stray syswow64 directory
+	polluted = tmp_path / "polluted-win32"
+	sys32 = polluted / "drive_c" / "windows" / "system32"
+	syswow64 = polluted / "drive_c" / "windows" / "syswow64"
+	sys32.mkdir(parents=True)
+	syswow64.mkdir(parents=True)
+	(polluted / "system.reg").write_text(
+		"WINE REGISTRY Version 2\n;; All keys relative to \\\\Machine\n\n#arch=win32\n",
+		encoding="utf-8",
+	)
+	assert setup.detectPrefixArch(polluted) == "win32"
+
+	# 2. 32-bit ELF runnerBin and env={"WINEARCH": "win32"} fallbacks work without #arch=
+	noArch = tmp_path / "no-arch-header"
+	(noArch / "drive_c" / "windows" / "system32").mkdir(parents=True)
+	(noArch / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+	fakeElf32 = tmp_path / "wineserver32"
+	fakeElf32.write_bytes(b"\x7fELF\x01" + b"\x00" * 16)
+	fakeElf32.chmod(0o755)
+	fakeElf64 = tmp_path / "wineserver64"
+	fakeElf64.write_bytes(b"\x7fELF\x02" + b"\x00" * 16)
+	fakeElf64.chmod(0o755)
+	assert setup.isElf32Binary(fakeElf32) is True
+	assert setup.isElf32Binary(fakeElf64) is False
+	assert setup.detectPrefixArch(noArch, runnerBin=fakeElf32) == "win32"
+	assert setup.detectPrefixArch(noArch, runnerBin=fakeElf64) == "win64"
+	assert setup.detectPrefixArch(noArch, env={"WINEARCH": "win32"}) == "win32"
+
+	# 3. _discoverPrefixes waits while system32 is empty without system.reg/syswow64 (no wineboot race),
+	#    then immediately detects win32 once system32/kernel32.dll (PE32) lands even before system.reg flushes
+	booting = tmp_path / "booting-win32"
+	(booting / "drive_c" / "windows" / "system32").mkdir(parents=True)
+	fakeWine = tmp_path / "wine"
+	fakeWine.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+	fakeWine.chmod(0o755)
+	fakeServer = mock.MagicMock()
+	fakeServer.infoPath = str(tmp_path / "wine-bridge.json")
+	disc = discovery.WinePrefixDiscovery(fakeServer)
+	wsEntry = discovery._ProcEntry(
+		pid=61001,
+		comm="wineserver",
+		exe=str(fakeElf32),
+		cmdline=[str(fakeElf32)],
+		env={"WINEPREFIX": str(booting), "WINELOADER": str(fakeWine)},
+		isWineserver=True,
+		lindaExe=None,
+		mntNs=disc._selfMntNs,
+		envReadable=True,
+	)
+	clientEntry = discovery._ProcEntry(
+		pid=61002,
+		comm="notepad.exe",
+		exe=str(fakeWine),
+		cmdline=["C:\\windows\\notepad.exe"],
+		env={"WINEPREFIX": str(booting), "WINELOADER": str(fakeWine)},
+		isWineserver=False,
+		lindaExe=None,
+		mntNs=disc._selfMntNs,
+		envReadable=True,
+	)
+	with (
+		mock.patch.object(disc, "_scanProc", return_value=[wsEntry, clientEntry]),
+		mock.patch("linuxPlatform.wine.discovery._liveWineServerSocketStats", return_value=(set(), {})),
+		mock.patch("linuxPlatform.wine.discovery._activeWindowPid", return_value=None),
+	):
+		assert disc._discoverPrefixes() == []
+
+	# Once a 32-bit PE kernel32.dll exists (before system.reg is flushed), discovery resolves arch="win32"
+	assets = paths.resolveWineAssets()
+	assert assets is not None
+	dll64Bytes = assets.controllerDll64.read_bytes()
+	unsuffixed64Bytes = assets.unsuffixedControllerDll64.read_bytes()
+	dll32Bytes = assets.controllerDll32.read_bytes()
+	unsuffixed32Bytes = assets.unsuffixedControllerDll32.read_bytes()
+	(booting / "drive_c" / "windows" / "system32" / "kernel32.dll").write_bytes(dll32Bytes)
+	with (
+		mock.patch.object(disc, "_scanProc", return_value=[wsEntry, clientEntry]),
+		mock.patch("linuxPlatform.wine.discovery._liveWineServerSocketStats", return_value=(set(), {})),
+		mock.patch("linuxPlatform.wine.discovery._activeWindowPid", return_value=None),
+	):
+		discovered = disc._discoverPrefixes()
+	assert len(discovered) == 1
+	assert discovered[0].arch == "win32"
+
+	# 4. _stageControllerDlls on win32 self-heals Linda's wrongly-staged 64-bit shims & empty syswow64
+	(sys32 / "nvdaControllerClient64.dll").write_bytes(dll64Bytes)
+	(sys32 / "nvdaControllerClient.dll").write_bytes(unsuffixed64Bytes)
+	(syswow64 / "nvdaControllerClient32.dll").write_bytes(dll32Bytes)
+	(syswow64 / "nvdaControllerClient.dll").write_bytes(unsuffixed32Bytes)
+
+	disc._stageControllerDlls(polluted, os.path.realpath(polluted), "win32", assets)
+	assert not (sys32 / "nvdaControllerClient64.dll").exists()
+	assert (sys32 / "nvdaControllerClient32.dll").read_bytes() == dll32Bytes
+	assert (sys32 / "nvdaControllerClient.dll").read_bytes() == unsuffixed32Bytes
+	assert not syswow64.exists()
+
+	# Third-party files in syswow64 are preserved when cleaning up Linda shims
+	syswow64.mkdir()
+	thirdParty = syswow64 / "custom_third_party.dll"
+	thirdParty.write_bytes(b"not-linda")
+	(syswow64 / "nvdaControllerClient32.dll").write_bytes(dll32Bytes)
+	disc._stageControllerDlls(polluted, os.path.realpath(polluted), "win32", assets)
+	assert not (syswow64 / "nvdaControllerClient32.dll").exists()
+	assert thirdParty.read_bytes() == b"not-linda"
+	assert syswow64.is_dir()
