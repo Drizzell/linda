@@ -25,7 +25,7 @@ TITLE = "Java editor"
 #: Seconds after the IDE answered NVDA too late before NVDA asks it anything again, with some to spare.
 IDEA_UNANSWERED = 3.0
 
-pytestmark = [pytest.mark.needsVariable("LINDA_JAVA"), pytest.mark.needsVariable("LINDA_JAVA_ATK_WRAPPER")]
+pytestmark = pytest.mark.needsVariable("LINDA_JAVA_ATK_WRAPPER")
 
 
 @pytest.fixture
@@ -37,7 +37,7 @@ def desktop(tmp_path: Path) -> Iterator[DesktopSession]:
 def _start(desktop: DesktopSession) -> None:
 	wrapper = Path(os.environ["LINDA_JAVA_ATK_WRAPPER"])
 	command = [
-		os.environ["LINDA_JAVA"],
+		os.environ.get("LINDA_JAVA", "java"),
 		"-cp",
 		str(wrapper / "share" / "java" / "java-atk-wrapper.jar"),
 		f"-Djava.library.path={wrapper / 'lib'}",

@@ -549,7 +549,7 @@ def test_wirePlumberRemembersNothingOfLinda(pipewire: PipewireFixture, tmp_path:
 		)
 	player = subprocess.Popen(
 		[
-			str(pipewire.pipewireBin / "pw-play"),
+			pipewire.toolPath("pw-play"),
 			"--properties",
 			"{ application.id = rig-control application.name = RigControl }",
 			str(control),

@@ -49,7 +49,7 @@ IDEA_START_BOUND = 240.0
 #: about a key in its editor too late for NVDA, which then said nothing of the key.
 IDEA_SETTLE = 40.0
 
-pytestmark = [pytest.mark.needsVariable("LINDA_JAVA"), pytest.mark.needsVariable("LINDA_JAVA_ATK_WRAPPER")]
+pytestmark = pytest.mark.needsVariable("LINDA_JAVA_ATK_WRAPPER")
 needsIdea = pytest.mark.needsVariable("LINDA_INTELLIJ_IDEA")
 
 
@@ -62,7 +62,7 @@ def desktop(tmp_path: Path) -> Iterator[DesktopSession]:
 def _javaCommand(*args: str) -> list[str]:
 	wrapper = Path(os.environ["LINDA_JAVA_ATK_WRAPPER"])
 	return [
-		os.environ["LINDA_JAVA"],
+		os.environ.get("LINDA_JAVA", "java"),
 		"-cp",
 		str(wrapper / "share" / "java" / "java-atk-wrapper.jar"),
 		f"-Djava.library.path={wrapper / 'lib'}",

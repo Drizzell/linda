@@ -10,7 +10,6 @@ in real-time and discard it, with their monitors recorded by parec or the fixtur
 """
 
 import os
-import shutil
 import subprocess
 import threading
 import time
@@ -25,40 +24,6 @@ import pytest
 HERE = Path(__file__).resolve().parent
 CONFIG_TEMPLATE = HERE / "pulse" / "default.pa.in"
 RATE = 48000
-
-
-def _findPulseBin() -> str:
-	if "LINDA_PULSEAUDIO_BIN" in os.environ:
-		p = os.environ["LINDA_PULSEAUDIO_BIN"]
-		if os.path.isdir(p):
-			candidate = os.path.join(p, "pulseaudio")
-			if os.path.exists(candidate):
-				return candidate
-		elif os.path.exists(p):
-			return p
-	found = shutil.which("pulseaudio")
-	if found:
-		return found
-	for candidate in ["/usr/bin/pulseaudio", "/bin/pulseaudio", "/usr/local/bin/pulseaudio"]:
-		if os.path.exists(candidate) and os.access(candidate, os.X_OK):
-			return candidate
-	return "pulseaudio"
-
-
-def _findParecBin(pulseBin: str | None = None) -> str:
-	if "LINDA_PAREC_BIN" in os.environ:
-		return os.environ["LINDA_PAREC_BIN"]
-	if pulseBin:
-		parecNeighbor = Path(pulseBin).parent / "parec"
-		if parecNeighbor.exists() and os.access(parecNeighbor, os.X_OK):
-			return str(parecNeighbor)
-	found = shutil.which("parec")
-	if found:
-		return found
-	for candidate in ["/usr/bin/parec", "/bin/parec", "/usr/local/bin/parec"]:
-		if os.path.exists(candidate) and os.access(candidate, os.X_OK):
-			return candidate
-	return "parec"
 
 
 def _refuseOutsideTheRig() -> None:
@@ -101,7 +66,6 @@ class PulseFixture:
 		self.socket = self.socketDir / "native"
 		self.configFile = workDir / "default.pa"
 		self.daemon: subprocess.Popen | None = None
-		self._pulseBin: str = ""
 		self._monitors: list[PulseMonitor] = []
 		self._logs: list = []
 
@@ -121,10 +85,9 @@ class PulseFixture:
 		_refuseOutsideTheRig()
 		self.socket.unlink(missing_ok=True)
 
-		pulseBin = _findPulseBin()
-		if not (os.path.exists(pulseBin) or shutil.which(pulseBin)):
-			pytest.skip(f"PulseAudio daemon binary ({pulseBin}) not found")
-		self._pulseBin = pulseBin
+		pulseBin = harness.findAudioTool("pulseaudio")
+		if pulseBin is None:
+			pytest.skip("pulseaudio was not found on PATH or LINDA_RIG_AUDIO_PATH")
 
 		# Render config file with socket path
 		configText = CONFIG_TEMPLATE.read_text(encoding="utf-8")
@@ -219,7 +182,9 @@ class PulseMonitor:
 		self._changed = threading.Condition()
 		self._stopping = threading.Event()
 
-		parecBin = _findParecBin(fixture._pulseBin)
+		parecBin = harness.findAudioTool("parec")
+		if parecBin is None:
+			pytest.skip("parec was not found on PATH or LINDA_RIG_AUDIO_PATH")
 		env = dict(os.environ)
 		env["PULSE_SERVER"] = f"unix:{fixture.socket}"
 

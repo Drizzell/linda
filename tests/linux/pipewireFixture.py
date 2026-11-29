@@ -17,6 +17,7 @@ or, as a pytest fixture, which tests/linux/conftest.py registers, take a paramet
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -34,26 +35,24 @@ CONFIG_DIR = HERE / "pipewire"
 #: The graph's rate in the daemon's configuration, and the rate pwmon records at.
 RATE = 48000
 
-#: What has to be named for the fixture and the sink under test. The dev shell names each.
-VARIABLES = {
-	"LINDA_PIPEWIRE_BIN": "PipeWire's bin directory",
-	"LINDA_WIREPLUMBER_BIN": "WirePlumber's bin directory",
-	"LINDA_PWSINK_LIB": "libpwsink.so",
-	"LINDA_PWMON": "pwmon",
-}
+
+def monitorProgram() -> str | None:
+	return shutil.which(os.environ.get("LINDA_PWMON", "pwmon"))
 
 
 def missingVariables() -> str | None:
 	"""A sentence saying what to set, or None when everything the fixture needs is named."""
-	missing = [f"{name} to {what}" for name, what in VARIABLES.items() if not os.environ.get(name)]
+	missing = []
+	for program in ("pipewire", "wireplumber"):
+		if harness.findAudioTool(program) is None:
+			missing.append(f"put {program} on PATH or LINDA_RIG_AUDIO_PATH")
+	if not Path(os.environ.get("LINDA_PWSINK_LIB", "")).is_file():
+		missing.append("set LINDA_PWSINK_LIB to the built libpwsink.so")
+	if monitorProgram() is None:
+		missing.append("put Linda's pwmon on PATH or set LINDA_PWMON to its executable")
 	if not missing:
 		return None
-	return (
-		"Set "
-		+ ", ".join(missing)
-		+ ". The dev shell names them all: nix develop . -c tests/linux/rig python3 -m pytest "
-		"tests/linux/test_pipewireSink.py"
-	)
+	return "PipeWire fixture needs these dependencies: " + "; ".join(missing)
 
 
 def requireVariables() -> None:
@@ -61,6 +60,18 @@ def requireVariables() -> None:
 	missing = missingVariables()
 	if missing:
 		pytest.fail(missing, pytrace=False)
+
+
+def pipewireLibraryDirectory() -> Path:
+	"""Find the directory that holds the client library and its modules."""
+	libDir = os.environ.get("LINDA_PIPEWIRE_LIB_DIR")
+	if not libDir:
+		query = ["pkg-config", "--variable=libdir", "libpipewire-0.3"]
+		try:
+			libDir = subprocess.check_output(query, text=True).strip()
+		except (OSError, subprocess.CalledProcessError):
+			pytest.fail("cannot find PipeWire's libraries; set LINDA_PIPEWIRE_LIB_DIR", pytrace=False)
+	return Path(libDir).resolve()
 
 
 def assertCleanThroughPipewire(done: harness.ChildResult, *, ignoring: Collection[str] = ()) -> None:
@@ -73,15 +84,15 @@ def assertCleanThroughPipewire(done: harness.ChildResult, *, ignoring: Collectio
 	sound server. Anything else of that package, such as its JACK or PulseAudio libraries, still counts.
 	"""
 	done.assertClean(ignoring={"audio", *ignoring})
-	pipewireLib = Path(os.path.realpath(os.environ["LINDA_PIPEWIRE_BIN"])).parent / "lib"
+	pipewireLib = pipewireLibraryDirectory()
+	modules = pipewireLib / "pipewire-0.3"
 	unexpected = []
 	for what in done.audio:
 		how, _, mapped = what.partition(" ")
 		path = Path(mapped)
-		if how == "mapped" and (
-			(path.parent == pipewireLib and path.name.startswith("libpipewire-0.3.so"))
-			or (path.parent == pipewireLib / "pipewire-0.3" and path.name.startswith("libpipewire-module-"))
-		):
+		isClientLibrary = path.parent == pipewireLib and path.name.startswith("libpipewire-0.3.so")
+		isClientModule = path.parent == modules and path.name.startswith("libpipewire-module-")
+		if how == "mapped" and (isClientLibrary or isClientModule):
 			continue
 		unexpected.append(what)
 	assert not unexpected, "sound reached other than through PipeWire's client library:\n" + "\n".join(
@@ -184,8 +195,6 @@ class PipewireFixture:
 		workDir.mkdir(parents=True, exist_ok=True)
 		self.config = "pipewire.conf" if sinks else "pipewire-nosinks.conf"
 		self.sinks = sinks
-		self.pipewireBin = Path(os.environ["LINDA_PIPEWIRE_BIN"])
-		self.wireplumberBin = Path(os.environ["LINDA_WIREPLUMBER_BIN"])
 		self.socket = Path(os.environ["XDG_RUNTIME_DIR"]) / "pipewire-0"
 		#: WirePlumber's own state, which is where it remembers streams.
 		self.stateDir = workDir / "wireplumber-state"
@@ -219,11 +228,17 @@ class PipewireFixture:
 		self._started.append(process)
 		return process
 
+	def toolPath(self, name: str) -> str:
+		program = harness.findAudioTool(name)
+		if program is None:
+			pytest.fail(f"cannot find {name} on PATH or LINDA_RIG_AUDIO_PATH", pytrace=False)
+		return program
+
 	def tool(self, name: str, *args: str, check: bool = True) -> str:
 		"""Runs one of PipeWire's own tools against the daemon and returns what it printed."""
 		_refuseOutsideTheRig()
 		done = subprocess.run(
-			[str(self.pipewireBin / name), *args],
+			[self.toolPath(name), *args],
 			capture_output=True,
 			text=True,
 			timeout=10,
@@ -244,7 +259,7 @@ class PipewireFixture:
 		for stale in (self.socket, self.socket.with_name("pipewire-0.lock")):
 			stale.unlink(missing_ok=True)
 		self.daemon = self._spawn(
-			[self.pipewireBin / "pipewire", "-c", self.config],
+			[self.toolPath("pipewire"), "-c", self.config],
 			"pipewire",
 			# Only the daemon reads this directory: its configuration, and none of the host's drop-ins.
 			{"PIPEWIRE_CONFIG_DIR": str(CONFIG_DIR)},
@@ -258,7 +273,7 @@ class PipewireFixture:
 	def startSessionManager(self, *, waitForDefault: bool | None = None) -> None:
 		self.stateDir.mkdir(exist_ok=True)
 		self.sessionManager = self._spawn(
-			[self.wireplumberBin / "wireplumber", "--profile", "policy"],
+			[self.toolPath("wireplumber"), "--profile", "policy"],
 			"wireplumber",
 			{"GIO_USE_VFS": "local", "XDG_STATE_HOME": str(self.stateDir)},
 		)
@@ -397,7 +412,10 @@ class Monitor:
 		_refuseOutsideTheRig()
 		self.sink = sink
 		self.raw = fixture.workDir / f"monitor-{sink}-{time.monotonic_ns()}.raw"
-		args = [os.environ["LINDA_PWMON"], sink, "--raw", str(self.raw)]
+		program = monitorProgram()
+		if program is None:
+			pytest.fail("cannot find Linda's pwmon on PATH or through LINDA_PWMON", pytrace=False)
+		args = [program, sink, "--raw", str(self.raw)]
 		if passive:
 			args.append("--passive")
 		self.process = subprocess.Popen(

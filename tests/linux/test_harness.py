@@ -592,6 +592,20 @@ def test_audioLibrariesAreKnownByName():
 	assert harness.isAudioLibrary("/nix/store/x-speechd-minimal/lib/libspeechd.so.2")
 	assert harness.isAudioLibrary("libout123.so.0")
 	assert not harness.isAudioLibrary("/nix/store/x-icu/lib/libicuuc.so.76")
+
+
+def test_audioToolSearchUsesPathUnlessOverridden(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+	default = tmp_path / "default"
+	override = tmp_path / "override"
+	for directory in (default, override):
+		directory.mkdir()
+		(directory / "pipewire").touch(mode=0o755)
+
+	monkeypatch.setenv("PATH", str(default))
+	monkeypatch.delenv("LINDA_RIG_AUDIO_PATH", raising=False)
+	assert harness.findAudioTool("pipewire") == str(default / "pipewire")
+	monkeypatch.setenv("LINDA_RIG_AUDIO_PATH", str(override))
+	assert harness.findAudioTool("pipewire") == str(override / "pipewire")
 	assert harness.soundReached() == []
 
 

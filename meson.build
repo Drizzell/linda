@@ -84,6 +84,16 @@ else
     suite: 'engine',
     timeout: 1800,
   )
+  custom_target('pwmon',
+    output: 'pwmon',
+    command: [
+      python, src / 'tools' / 'cargo-libraries',
+      '--pwmon', vendor_args, cargo, cargo_target, '@OUTDIR@',
+    ],
+    console: true,
+    build_always_stale: true,
+    build_by_default: false,
+  )
 endif
 
 wine_dir = pkglibdir / 'wine'

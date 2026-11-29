@@ -324,18 +324,13 @@
 
             # PipeWire's headers and pkg-config file, for crates that link
             # libpipewire, and those of the libraries the Meson build looks for. Named here rather than listed as an input, because
-            # stdenv puts every input's bin directory on PATH, and so on the rig's
-            # PATH, which is this shell's own. Tests reach PipeWire's programs
-            # only through the two variables below, and a host without them gets
-            # none from this shell.
+            # stdenv puts every input's bin directory on PATH. Audio fixtures
+            # get a separate search path so the program under test doesn't get
+            # the daemon tools on its PATH.
             PKG_CONFIG_PATH = lib.makeSearchPath "lib/pkgconfig" (
               map lib.getDev (with pkgs; [ pipewire icu liblouis at-spi2-core ])
             );
-            # For tests that start a private daemon and session manager inside the
-            # rig.
-            LINDA_PIPEWIRE_BIN = "${lib.getBin pkgs.pipewire}/bin";
-            LINDA_WIREPLUMBER_BIN = "${lib.getBin pkgs.wireplumber}/bin";
-            LINDA_PULSEAUDIO_BIN = "${lib.getBin pkgs.pulseaudio}/bin";
+            LINDA_PIPEWIRE_LIB_DIR = "${lib.getLib pkgs.pipewire}/lib";
             LINDA_PULSE_LIB = "${pkgs.pulseaudio}/lib/libpulse.so.0";
             # The library the PipeWire sink loads, the same file the package's wrappers name, and the
             # recorder its tests listen with. The shell does not choose the sink: a run that wants
@@ -470,6 +465,11 @@
               export LINDA_RIG_XDG_DATA_DIRS="''${LINDA_RIG_XDG_DATA_DIRS-$rigDataDirs}"
               export LINDA_RIG_RO_BIND_DIRS="/nix/store''${LINDA_RIG_RO_BIND_DIRS:+:$LINDA_RIG_RO_BIND_DIRS}"
               unset rigPath rigDataDirs
+
+              audioPath="${lib.makeBinPath (map lib.getBin [ pkgs.pipewire pkgs.wireplumber pkgs.pulseaudio ])}"
+              export LINDA_RIG_AUDIO_PATH="''${LINDA_RIG_AUDIO_PATH-$audioPath}"
+              unset audioPath
+
               # Browse mode's libraries, as the package's wrappers name them. Set here rather than as
               # attributes, which nix develop would put over the caller's own: a run that names a
               # library built in the checkout keeps it.

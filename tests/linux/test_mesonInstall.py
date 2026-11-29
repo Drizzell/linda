@@ -77,7 +77,11 @@ def options(work: Path, *leftOut: str) -> list[str]:
 		libraries.mkdir()
 		for name, path in builtFiles().items():
 			(libraries / name).symlink_to(path)
-	given = [f"-D{name}={os.environ[variable]}" for name, variable in OPTIONS.items() if name not in leftOut]
+	given = [
+		f"-D{name}={os.environ.get(variable, '')}"
+		for name, variable in OPTIONS.items()
+		if name not in leftOut
+	]
 	return [f"-Dprebuilt_libraries={libraries}", *given]
 
 
@@ -238,7 +242,7 @@ def test_installPathsNameWhatTheBuildFoundAndBuilt(installed: Installed):
 		"LINDA_ESPEAK_DATA_DIR": os.environ["LINDA_ESPEAK_DATA_DIR"],
 		"LINDA_ICU_LIB_DIR": os.environ["LINDA_ICU_LIB_DIR"],
 		"LINDA_ICU_VERSION_MAJOR": os.environ["LINDA_ICU_VERSION_MAJOR"],
-		"LINDA_OPENEVV_DRIVER_DIR": os.environ["LINDA_OPENEVV_DRIVER_DIR"],
+		"LINDA_OPENEVV_DRIVER_DIR": os.environ.get("LINDA_OPENEVV_DRIVER_DIR", ""),
 	}
 
 

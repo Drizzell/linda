@@ -363,22 +363,30 @@ for dir in /etc /sys /usr /bin /sbin /lib /lib32 /lib64; do
 		visible+=("$dir")
 	fi
 done
-IFS=: read -ra dependencies <<<"${LINDA_RIG_RO_BIND_DIRS:-}"
-for dir in "${dependencies[@]}"; do
-	[[ $dir == /* ]] || fail "LINDA_RIG_RO_BIND_DIRS needs absolute directories: $dir"
-	dir=$(realpath -e -- "$dir") || fail "invalid directory in LINDA_RIG_RO_BIND_DIRS"
-	[ -d "$dir" ] || fail "LINDA_RIG_RO_BIND_DIRS entry is not a directory: $dir"
+checkReadOnlyDependency() {
+	local path=$1 kept
 	for kept in /run /dev /proc /sys /tmp/.X11-unix /tmp/.ICE-unix "$checkout" "$history"; do
-		if within "$dir" "$kept" || within "$kept" "$dir"; then
-			fail "LINDA_RIG_RO_BIND_DIRS: $dir would expose or replace $kept"
+		if within "$path" "$kept" || within "$kept" "$path"; then
+			fail "LINDA_RIG_RO_BIND_DIRS: $path would expose or replace $kept"
 		fi
 	done
 	for kept in /tmp /home "$liveHome" /nix /etc /usr /bin /var; do
-		if within "$kept" "$dir"; then
-			fail "LINDA_RIG_RO_BIND_DIRS: $dir would expose all of $kept"
+		if within "$kept" "$path"; then
+			fail "LINDA_RIG_RO_BIND_DIRS: $path would expose all of $kept"
 		fi
 	done
-	binds+=(--ro-bind "$dir" "$dir")
+}
+
+IFS=: read -ra dependencies <<<"${LINDA_RIG_RO_BIND_DIRS:-}"
+for dir in "${dependencies[@]}"; do
+	[[ $dir == /* ]] || fail "LINDA_RIG_RO_BIND_DIRS needs absolute directories: $dir"
+	dir=$(realpath -ms -- "$dir")
+	[ -d "$dir" ] || fail "LINDA_RIG_RO_BIND_DIRS entry is not a directory: $dir"
+	target=$(realpath -e -- "$dir")
+	checkReadOnlyDependency "$dir"
+	checkReadOnlyDependency "$target"
+	# Keep the requested mount point so that uv's version alias works.
+	binds+=(--ro-bind "$target" "$dir")
 	visible+=("$dir")
 done
 visible+=("${bound[@]}")

@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Run a command with the Python and runtime paths of a local Meson build.
+
+Run with the project's Python 3.13 environment. For example:
+
+	.venv/bin/python tests/linux/with-build build tools/build-artifacts --doc-languages en
+	.venv/bin/python tests/linux/with-build build tests/linux/rig python3 -m pytest tests/linux/test_harness.py
+
+Build Meson's pwmon target as well when running PipeWire tests.
+"""
+
+import argparse
+import ast
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Iterable
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+LIBRARIES = {
+	"LINDA_VBUF_LIB": "libnvdaVbuf.so",
+	"LINDA_VBUF_ENGINE": "libbre_vbuf.so",
+	"LINDA_PWSINK_LIB": "libpwsink.so",
+}
+
+
+def pkgDirectory(package: str, variable: str) -> str:
+	query = ["pkg-config", f"--variable={variable}", package]
+	return subprocess.check_output(query, text=True).strip()
+
+
+def buildDefaults(build: Path) -> dict[str, str]:
+	"""Read Meson's install settings and point them at the files in the build."""
+	installPaths = build / "installPaths.py"
+	(assignment,) = ast.parse(installPaths.read_text(encoding="utf-8"), filename=str(installPaths)).body
+	defaults = ast.literal_eval(assignment.value)
+
+	optionsFile = build / "meson-info" / "intro-buildoptions.json"
+	options = {entry["name"]: entry["value"] for entry in json.loads(optionsFile.read_text())}
+	libraryDirectory = Path(options["prebuilt_libraries"] or build)
+	for name, filename in LIBRARIES.items():
+		defaults[name] = str(libraryDirectory / filename)
+
+	# Each test chooses its own audio sink. Wine assets need separate setup.
+	defaults.pop("LINDA_AUDIO_SINK", None)
+	defaults.pop("LINDA_WINE_DIR", None)
+	defaults["LINDA_NVDA_CLDR_DIR"] = options["cldr_data"]
+	if "LINDA_LOUIS_TABLES_DIR" not in os.environ:
+		defaults["LINDA_LOUIS_TABLES_DIR"] = options["louis_tables"] or pkgDirectory("liblouis", "tablesdir")
+
+	espeakLibrary = defaults["LINDA_ESPEAK_LIB"]
+	if espeakLibrary == "libespeak-ng.so.1" and "LINDA_ESPEAK_LIB" not in os.environ:
+		directory = Path(pkgDirectory("espeak-ng", "libdir"))
+		defaults["LINDA_ESPEAK_LIB"] = str(directory / espeakLibrary)
+
+	monitor = build / "pwmon"
+	if monitor.is_file():
+		defaults["LINDA_PWMON"] = str(monitor)
+	return defaults
+
+
+def addReadOnlyMounts(environment: dict[str, str], build: Path, pathVariables: Iterable[str]) -> None:
+	"""Expose the Python installation and any build files outside the checkout."""
+
+	# Keep the spelling of uv's interpreter path as well as its real prefix.
+	# A venv's python and pyvenv.cfg can both refer to uv's version alias.
+	directories = [
+		build,
+		Path(sys.prefix),
+		Path(sys.base_prefix),
+		Path(sys._base_executable).parent.parent,
+	]
+	for name in pathVariables:
+		path = Path(environment[name])
+		if path.is_absolute() and path.exists():
+			directories.append(path if path.is_dir() else path.parent)
+
+	mounts = environment.get("LINDA_RIG_RO_BIND_DIRS", "").split(":")
+	alreadyMounted = (ROOT, Path("/usr"), Path("/lib"))
+	for directory in directories:
+		directory = Path(os.path.abspath(directory))
+		if not any(directory.is_relative_to(parent) for parent in alreadyMounted):
+			mounts.append(str(directory))
+	environment["LINDA_RIG_RO_BIND_DIRS"] = ":".join(dict.fromkeys(filter(None, mounts)))
+
+
+def main() -> None:
+	parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+	parser.add_argument("build", type=Path, help="a configured and compiled Linda Meson build directory")
+	parser.add_argument("command", nargs=argparse.REMAINDER, help="command and arguments")
+	args = parser.parse_args()
+	if not args.command:
+		parser.error("supply a command")
+	if sys.version_info[:2] != (3, 13):
+		parser.error("run this with Linda's Python 3.13 environment")
+
+	build = args.build.resolve()
+	try:
+		defaults = buildDefaults(build)
+	except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+		parser.error(f"cannot read the local build at {build}: {error}")
+
+	environment = {**defaults, **os.environ}
+	for name in LIBRARIES:
+		if not Path(environment[name]).is_file():
+			parser.error(f"{name} does not name a built library: {environment[name]}")
+
+	pythonBin = Path(sys.executable).parent
+	path = environment["PATH"]
+	rigPath = environment.get("LINDA_RIG_PATH", path)
+	environment["PATH"] = f"{pythonBin}:{path}"
+	environment["LINDA_RIG_PATH"] = f"{pythonBin}:{rigPath}"
+	addReadOnlyMounts(environment, build, defaults)
+	os.execvpe(args.command[0], args.command, environment)
+
+
+if __name__ == "__main__":
+	main()

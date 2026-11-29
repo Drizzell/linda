@@ -95,11 +95,6 @@ def _holds(directory: Path, *names: str) -> None:
 	assert not missing, f"{directory} holds no {', '.join(missing)}"
 
 
-def _program(directory: Path, name: str) -> None:
-	path = directory / name
-	assert path.is_file() and os.access(path, os.X_OK), f"{directory} holds no program {name}"
-
-
 def _searchPath(value: str) -> None:
 	entries = [entry for entry in value.split(":") if entry]
 	assert entries, "the list is empty"
@@ -145,17 +140,10 @@ def _openevvDriverDir(value: str) -> None:
 	_holds(_directory(value), *OPENEVV_DRIVER_FILES, OPENEVV_ENGINE)
 
 
-def _pipewireBin(value: str) -> None:
-	_program(_directory(value), "pipewire")
-	_program(_directory(value), "pw-cli")
-
-
-def _wireplumberBin(value: str) -> None:
-	_program(_directory(value), "wireplumber")
-
-
-def _pulseaudioBin(value: str) -> None:
-	_program(_directory(value), "pulseaudio")
+def _audioPath(value: str) -> None:
+	_searchPath(value)
+	for name in ("pipewire", "pw-cli", "wireplumber", "pulseaudio", "parec"):
+		assert shutil.which(name, path=value) is not None, name
 
 
 def _pulseLib(value: str) -> None:
@@ -321,9 +309,8 @@ SHELL_VARIABLES: dict[str, Callable[[str], None]] = {
 	"LINDA_ESPEAK_LIB": _espeakLib,
 	"LINDA_ESPEAK_DATA_DIR": _espeakDataDir,
 	"LINDA_OPENEVV_DRIVER_DIR": _openevvDriverDir,
-	"LINDA_PIPEWIRE_BIN": _pipewireBin,
-	"LINDA_WIREPLUMBER_BIN": _wireplumberBin,
-	"LINDA_PULSEAUDIO_BIN": _pulseaudioBin,
+	"LINDA_RIG_AUDIO_PATH": _audioPath,
+	"LINDA_PIPEWIRE_LIB_DIR": _directory,
 	"LINDA_PULSE_LIB": _pulseLib,
 	"LINDA_PWSINK_LIB": _pwsinkLib,
 	"LINDA_PWMON": _pwmon,
@@ -409,11 +396,9 @@ def test_noPipewireOrWireplumberProgramIsOnPath(searchPath: str):
 	"""Not one of the programs PipeWire's and WirePlumber's packages install, nothing from a directory of
 	a package that plays, records or routes sound or speaks, and none of OTHER_SOUND_PROGRAMS.
 
-	So the tests reach PipeWire only through LINDA_PIPEWIRE_BIN, and a host without PipeWire's
-	tools gets none from the shell. Firefox is on PATH for the browser tests and can play sound; the rig
-	gives it no sound server. Inside the rig PATH is the store part of LINDA_RIG_PATH, which is the
-	shell's PATH without what nix develop appended from the caller's, so this is what the shell itself
-	put there."""
+	The fixtures launch audio tools through LINDA_RIG_AUDIO_PATH. The main PATH is available
+	to the applications under test. Firefox is on that path and can play sound, so the rig
+	also gives it no sound server."""
 	directories = [entry for entry in os.environ[searchPath].split(":") if entry]
 	fromSoundPackages = [
 		entry
@@ -422,8 +407,8 @@ def test_noPipewireOrWireplumberProgramIsOnPath(searchPath: str):
 	]
 	assert not fromSoundPackages, f"on {searchPath}: {fromSoundPackages}"
 	programs = set(OTHER_SOUND_PROGRAMS)
-	for variable in ("LINDA_PIPEWIRE_BIN", "LINDA_WIREPLUMBER_BIN", "LINDA_PULSEAUDIO_BIN"):
-		programs.update(os.listdir(os.environ[variable]))
+	for directory in os.environ["LINDA_RIG_AUDIO_PATH"].split(os.pathsep):
+		programs.update(os.listdir(directory))
 	found = {
 		name: where for name in sorted(programs) if (where := shutil.which(name, path=os.environ[searchPath]))
 	}
@@ -521,7 +506,7 @@ def test_pwsinkNeedsOnlyPipewiresClientFromTheStore(tmp_path: Path):
 		prepare="none",
 	)
 	done.assertClean(ignoring={"audio"})
-	pipewireLib = Path(os.path.realpath(os.environ["LINDA_PIPEWIRE_BIN"])).parent / "lib"
+	pipewireLib = Path(os.environ["LINDA_PIPEWIRE_LIB_DIR"]).resolve()
 	mapped = [what.removeprefix("mapped ") for what in done.value]
 	assert len(mapped) == len(done.value) == 1, done.value
 	assert Path(mapped[0]).parent == pipewireLib and Path(mapped[0]).name.startswith("libpipewire-0.3.so"), (

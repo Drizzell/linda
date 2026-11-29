@@ -181,7 +181,7 @@ class Brltty:
 		with open(self.directory / f"brltty{self._starts}.log", "w") as log:
 			self.process = subprocess.Popen(
 				[
-					os.environ["LINDA_BRLTTY"],
+					os.environ.get("LINDA_BRLTTY", "brltty"),
 					"--no-daemon",
 					"--standard-error",
 					"--log-level=info,brlkeys,server",

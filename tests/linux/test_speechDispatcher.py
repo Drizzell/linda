@@ -17,6 +17,7 @@ nothing in the rig, so marks and ends come as fast as the module synthesizes.
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -32,17 +33,22 @@ SPEECHD_VARIABLE = "LINDA_SPEECHD"
 
 
 def speechdBinary() -> Path:
-	value = os.environ.get(SPEECHD_VARIABLE)
-	if not value:
+	binary = shutil.which(os.environ.get(SPEECHD_VARIABLE, "speech-dispatcher"))
+	if binary is None:
 		pytest.fail(
-			f"{SPEECHD_VARIABLE} is unset. Run the tests in the dev shell, which names the daemon.",
+			f"cannot find speech-dispatcher on PATH or through {SPEECHD_VARIABLE}",
 			pytrace=False,
 		)
-	return Path(value)
+	return Path(binary)
 
 
 def speechdConfigDir() -> Path:
-	return speechdBinary().parent.parent / "etc" / "speech-dispatcher"
+	if directory := os.environ.get("LINDA_SPEECHD_CONFIG_DIR"):
+		return Path(directory)
+	packaged = speechdBinary().parent.parent / "etc" / "speech-dispatcher"
+	if packaged.is_dir():
+		return packaged
+	return Path("/etc/speech-dispatcher")
 
 
 #: Added to the package's configuration for the tests' daemons, which the stock one leaves to the host
@@ -430,7 +436,7 @@ def test_startsTheDaemonOnPathWhenNoneRuns(tmp_path: Path):
 	wrapper = bin / "speech-dispatcher"
 	wrapper.write_text(
 		SPAWN_WRAPPER.format(
-			bash=os.environ["LINDA_BASH"],
+			bash=os.environ.get("LINDA_BASH", shutil.which("bash")),
 			record=record,
 			speechd=speechdBinary(),
 			config=absent.configDir,

@@ -3,7 +3,7 @@
 where Meson expects them, or with --test runs the tests of the crates that need no D-Bus and no
 PipeWire.
 
-cargo-libraries [--test] [--vendor-dir DIR] CARGO TARGET_DIR [OUT_DIR]
+cargo-libraries [--test | --pwmon] [--vendor-dir DIR] CARGO TARGET_DIR [OUT_DIR]
 
 Cargo keeps its own record of what is current, so Meson runs this on every build. With --vendor-dir,
 the crates come from that directory, as cargo vendor writes it, and nothing is fetched. Run from the
@@ -44,7 +44,11 @@ def vendorFlags(vendorDir: str | None) -> list[str]:
 
 def main() -> None:
 	parser = argparse.ArgumentParser()
-	parser.add_argument("--test", action="store_true")
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument("--test", action="store_true")
+	mode.add_argument(
+		"--pwmon", action="store_true", help="build and copy only Linda's PipeWire test recorder"
+	)
 	parser.add_argument("--vendor-dir")
 	parser.add_argument("cargo")
 	parser.add_argument("targetDir")
@@ -53,8 +57,14 @@ def main() -> None:
 	command = [args.cargo, "test" if args.test else "build", "--release", "--locked"]
 	command += ["--manifest-path", str(ENGINE / "Cargo.toml"), "--target-dir", args.targetDir]
 	command += vendorFlags(args.vendor_dir)
-	for package in TESTED if args.test else BUILT:
-		command += ["--package", package]
+	artifacts = tuple(BUILT.values())
+	if args.pwmon:
+		command += ["--package", "linda-pwsink", "--bin", "pwmon"]
+		artifacts = ("pwmon",)
+	else:
+		packages = TESTED if args.test else BUILT
+		for package in packages:
+			command += ["--package", package]
 	environment = dict(os.environ)
 	# Where cargo keeps what it downloads, when the caller has not said: in the build directory rather
 	# than the home directory, which a package builder often cannot write.
@@ -64,7 +74,7 @@ def main() -> None:
 		sys.exit(f"cargo-libraries: error: cargo exited with status {result.returncode}")
 	if args.test:
 		return
-	for name in BUILT.values():
+	for name in artifacts:
 		built = Path(args.targetDir) / "release" / name
 		temp = Path(args.outDir) / (name + ".tmp")
 		shutil.copy2(built, temp)
