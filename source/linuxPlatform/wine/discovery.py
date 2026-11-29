@@ -942,15 +942,23 @@ class WinePrefixDiscovery:
 		discovered: list[DiscoveredPrefix] = []
 		for prefixReal, group in grouped.items():
 			prefixPath = Path(prefixReal)
-			# Wait until drive_c/windows/system32 exists so we don't race wineboot --init.
+			# Wait until the prefix is populated enough to determine its architecture without
+			# racing wineboot --init (system.reg, a core system32 PE DLL, or syswow64).
 			sys32 = setup.findCaseInsensitivePath(prefixPath, "drive_c", "windows", "system32")
-			if not sys32.is_dir() and not (prefixPath / "system.reg").is_file():
-				continue
+			syswow64 = setup.findCaseInsensitivePath(prefixPath, "drive_c", "windows", "syswow64")
+			if not (prefixPath / "system.reg").is_file():
+				if not sys32.is_dir():
+					continue
+				if not syswow64.is_dir() and setup._system32PeArch(prefixPath) is None:
+					continue
 
-			arch = setup.detectPrefixArch(prefixPath)
+			groupEnv = next((e.env for e in group if "WINEARCH" in e.env), None)
+			arch = setup.detectPrefixArch(prefixPath, env=groupEnv)
 			wineBin, wineServerBin, runnerEnv = _resolveRunnerForGroup(group, arch)
 			if not wineBin:
 				continue
+			if arch != "win32" and setup.isElf32Binary(wineServerBin or wineBin):
+				arch = "win32"
 
 			wsPid = next((e.pid for e in group if e.isWineserver), None)
 			wsMntNs = next((e.mntNs for e in group if e.isWineserver and e.mntNs), None)
@@ -1064,17 +1072,22 @@ class WinePrefixDiscovery:
 					self._knownAssetHashes.add(setup.fileSha256(p))
 
 		sys32 = setup.findCaseInsensitivePath(prefixPath, "drive_c", "windows", "system32")
+		syswow64 = setup.findCaseInsensitivePath(prefixPath, "drive_c", "windows", "syswow64")
 		targets: list[tuple[Path, Path]] = []
 		if arch != "win32":
-			syswow64 = setup.findCaseInsensitivePath(prefixPath, "drive_c", "windows", "syswow64")
 			targets.extend(
 				[
 					(assets.controllerDll64, sys32 / "nvdaControllerClient64.dll"),
 					(assets.unsuffixedControllerDll64, sys32 / "nvdaControllerClient.dll"),
-					(assets.controllerDll32, syswow64 / "nvdaControllerClient32.dll"),
-					(assets.unsuffixedControllerDll32, syswow64 / "nvdaControllerClient.dll"),
 				]
 			)
+			if syswow64.is_dir():
+				targets.extend(
+					[
+						(assets.controllerDll32, syswow64 / "nvdaControllerClient32.dll"),
+						(assets.unsuffixedControllerDll32, syswow64 / "nvdaControllerClient.dll"),
+					]
+				)
 		else:
 			targets.extend(
 				[
@@ -1084,6 +1097,37 @@ class WinePrefixDiscovery:
 			)
 
 		changed = False
+		if arch == "win32":
+			# Clean up Linda-owned 64-bit/syswow64 shims if an earlier race staged win64 DLLs
+			# into a win32 prefix; never touch third-party files or non-empty syswow64 dirs.
+			staleCandidates = [sys32 / "nvdaControllerClient64.dll"]
+			if syswow64.is_dir():
+				staleCandidates.extend(
+					[
+						syswow64 / "nvdaControllerClient32.dll",
+						syswow64 / "nvdaControllerClient.dll",
+					]
+				)
+			for stale in staleCandidates:
+				if not stale.is_file():
+					continue
+				try:
+					staleHash = setup.fileSha256(stale)
+				except OSError:
+					continue
+				if staleHash in self._knownAssetHashes or manifest.get(str(stale)) == staleHash:
+					try:
+						stale.unlink()
+						manifest.pop(str(stale), None)
+						changed = True
+					except OSError:
+						pass
+			if syswow64.is_dir():
+				try:
+					syswow64.rmdir()
+				except OSError:
+					pass
+
 		for src, dest in targets:
 			try:
 				didStage, digest, skipped = setup.atomicStageFile(
