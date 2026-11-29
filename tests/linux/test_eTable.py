@@ -1,6 +1,7 @@
-"""Evolution's message list, its own e-table widget, is read as a GTK 3 tree view is.
+"""Evolution's message list, its own e-table widget, is read as a GTK 3 tree view is, and Tab in its
+Preferences window's section list goes to the section's page.
 
-It never carries the focused state, its cells have no TableCell interface, and it names no toolkit, so
+The list never carries the focused state, its cells have no TableCell interface, and it names no toolkit, so
 its cursor moves were dropped as stale and its rows read as empty.
 
 Run under the rig:
@@ -94,6 +95,124 @@ def fakeCall(node, func, *args):
 atspiClient.call = fakeCall
 result["cellPosition"] = list(atspiClient.Client.cellPosition(fake, CELL))
 """
+
+
+PREFERENCES = """
+import NVDAHelper  # noqa: F401
+import nvwave  # noqa: F401
+import speech  # noqa: F401
+import inputCore
+import languageHandler
+from baseObject import ScriptableObject
+from linuxPlatform import inputHook, processes
+from linuxPlatform.atspi import handler
+from linuxPlatform.atspi.client import Node
+import NVDAObjects.AtSpi as atspiObjects
+
+languageHandler.setLanguage("en")
+inputCore.initialize()
+
+
+def node(name):
+	return Node(":1.79", "/" + name, None)
+
+
+# Evolution's Preferences window: a list of sections in a scroll pane, and beside it the page, whose
+# first control is in a scroll pane of its own.
+TREE = {
+	"container": ["scroll", "pages"],
+	"scroll": ["viewport"],
+	"viewport": ["list"],
+	"list": ["mail", "contacts"],
+	"pages": ["pageScroll"],
+	"pageScroll": ["pageBox"],
+	"pageBox": ["hidden", "label", "check"],
+}
+ROLES = {
+	"container": "filler",
+	"scroll": "scroll pane",
+	"viewport": "viewport",
+	"list": "list box",
+	"mail": "list item",
+	"contacts": "list item",
+	"pages": "panel",
+	"pageScroll": "scroll pane",
+	"pageBox": "panel",
+	"hidden": "check box",
+	"label": "label",
+	"check": "check box",
+}
+PARENTS = {child: parent for parent, children in TREE.items() for child in children}
+STATES = {
+	"pageScroll": {"focusable", "sensitive", "showing"},
+	"hidden": {"focusable", "sensitive"},
+	"check": {"focusable", "sensitive", "showing"},
+}
+
+
+class FakeClient:
+	def parent(self, n):
+		name = PARENTS.get(n.path[1:])
+		return node(name) if name else None
+
+	def role(self, n):
+		return ROLES[n.path[1:]]
+
+	def childCount(self, n):
+		return len(TREE.get(n.path[1:], []))
+
+	def children(self, n):
+		return [node(name) for name in TREE.get(n.path[1:], [])]
+
+	def states(self, n):
+		return frozenset(STATES.get(n.path[1:], {"showing"}))
+
+
+atspiObjects._client = lambda: FakeClient()
+handler.processIDOf = lambda n: 4242
+result = {}
+processes.getAppName = lambda processID: "evolution"
+page = atspiObjects._evolutionPreferencesPage(node("contacts"))
+result["page"] = page.path if page else None
+first = atspiObjects._firstControlIn(page)
+result["firstControl"] = first.path if first else None
+processes.getAppName = lambda processID: "caja"
+result["otherProgramPage"] = atspiObjects._evolutionPreferencesPage(node("contacts"))
+
+
+class Keeping(ScriptableObject):
+	keepsGesturesFromApplication = True
+
+	def script_toPage(self, gesture):
+		pass
+
+	__gestures = {"kb:tab": "toPage", "kb:shift+tab": "toPage"}
+
+
+class Leaving(Keeping):
+	keepsGesturesFromApplication = False
+
+
+result["kept"] = len(inputHook._keptByFocus(Keeping()))
+result["left"] = len(inputHook._keptByFocus(Leaving()))
+result["sectionKeeps"] = atspiObjects.EvolutionPreferencesSection.keepsGesturesFromApplication
+"""
+
+
+def test_preferencesSectionTabGoesToItsPage(tmp_path: Path):
+	done = harness.runChild(tmp_path, PREFERENCES, timeout=30)
+	done.assertClean()
+	v = done.value
+	# A section's page is the scroll pane's sibling, and Tab lands on its first control that shows,
+	# not on the scroll pane around it.
+	assert v["page"] == "/pages", v
+	assert v["firstControl"] == "/check", v
+	assert v["otherProgramPage"] is None, v
+	# Tab and Shift+Tab are kept from Evolution there, as a global plugin's keys are, and only for an
+	# object that asks.
+	assert v["kept"] == 2, v
+	assert v["left"] == 0, v
+	assert v["sectionKeeps"] is True, v
 
 
 def test_evolutionsListIsReadAsATreeView(tmp_path: Path):
