@@ -9,13 +9,19 @@ Which sink is used is decided once per process, by the environment or else by wh
 fixed (linuxPlatform.installSettings). LINDA_AUDIO_SINK names it: null, capture, pipewire or pulse.
 Unset or empty, the capture sink is used when LINDA_AUDIO_CAPTURE_DIR names a directory, and the null
 sink otherwise. The capture sink writes what was played to that directory; neither it nor the null
-sink opens a sound device or loads a sound library. There is no fallback from one sink to another:
-a sink that cannot be used fails.
+sink opens a sound device or loads a sound library.
+
+The PipeWire sink the installation names is not trusted unasked: a moment of silence is played
+through it, and a screen reader on a desktop where PulseAudio still serves the sound, and PipeWire
+links nothing, is heard through PulseAudio instead. A sink named in the environment is used as
+named, and when PulseAudio cannot be used either, the PipeWire sink is kept. Every other sink that
+cannot be used fails.
 """
 
 import errno
 import os
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -30,6 +36,13 @@ CAPTURE_DIR_VARIABLE = "LINDA_AUDIO_CAPTURE_DIR"
 #: The length of the queue a stream holds ahead of the listener, as WASAPI's shared-mode buffer
 #: in upstream's player.
 BUFFER_MS = 400
+
+#: How long a sink being probed is given to take a moment of silence to an output.
+PROBE_MS = 1000
+#: The silence a probe writes, in milliseconds, well inside BUFFER_MS.
+PROBE_SILENCE_MS = 200
+#: How often a probe looks at what the sink has delivered, in seconds.
+PROBE_POLL_S = 0.01
 
 WAVE_FORMAT_PCM = 1
 WAVE_FORMAT_IEEE_FLOAT = 3
@@ -184,7 +197,7 @@ class SinkStream(ABC):
 class Sink(ABC):
 	"""Where every stream of the process goes."""
 
-	#: Which sink this is: "null", "capture" or "pipewire".
+	#: Which sink this is: "null", "capture", "pipewire" or "pulse".
 	kind: str
 	#: Says in the log which sink is in use.
 	description: str
@@ -246,6 +259,67 @@ def getSink() -> Sink:
 		return _sink
 
 
+def _reachesOutput(sink: Sink) -> bool:
+	"""Whether a moment of silence played through the sink reaches an output, or cannot tell.
+
+	The sink is asked to play rather than trusted, because libpwsink keeps time by the wall clock
+	when the graph links or consumes nothing, so a stream that reaches no output leaves no error
+	behind. The silence written cannot be heard. A sink that cannot be probed at all answers True, so
+	that a sink is never given up for a question it could not answer.
+	"""
+	fmt = StreamFormat(WAVE_FORMAT_PCM, 1, 22050, 16)
+	try:
+		stream = sink.openStream("", fmt, lambda: None)
+	except OSError:
+		return False
+	except Exception:  # noqa: BLE001
+		return True
+	try:
+		frames = max(1, min(stream.bufferFrames, fmt.samplesPerSec * PROBE_SILENCE_MS // 1000))
+		stream.write(bytes(frames * fmt.blockAlign))
+		stream.start()
+		deadline = time.monotonic() + PROBE_MS / 1000
+		while time.monotonic() < deadline:
+			if sink.deliveredFrames() > 0:
+				return True
+			time.sleep(PROBE_POLL_S)
+		return sink.deliveredFrames() > 0
+	except OSError:
+		return False
+	except Exception:  # noqa: BLE001
+		return True
+	finally:
+		try:
+			stream.close()
+		except Exception:  # noqa: BLE001, S110
+			pass
+
+
+def _pipewireOrPulse() -> Sink:
+	"""The PipeWire sink when it reaches an output, else PulseAudio, else PipeWire as it was.
+
+	The installed build names PipeWire, and a desktop can keep PulseAudio as the server that plays
+	while PipeWire runs beside it and links nothing: libpwsink then keeps time by the wall clock and
+	the screen reader is silent without an error to show for it. PulseAudio is tried only when a probe
+	shows PipeWire reaching no output; when it cannot be used either, the PipeWire sink is returned as
+	it was, so that a probe never takes the audio away.
+	"""
+	from .pipewireSink import PipewireSink
+
+	sink = PipewireSink()
+	if not _reachesOutput(sink):
+		from logHandler import log
+
+		log.warning("PipeWire took no audio to an output; trying PulseAudio")
+		try:
+			from .pulseSink import PulseSink
+
+			return PulseSink()
+		except OSError as e:
+			log.warning(f"PulseAudio could not be used either, {e}; keeping the PipeWire sink")
+	return sink
+
+
 def _selectSink() -> Sink:
 	kind = installSettings.get(SINK_VARIABLE) or ""
 	captureDir = os.environ.get(CAPTURE_DIR_VARIABLE, "")
@@ -267,7 +341,9 @@ def _selectSink() -> Sink:
 	if kind == "pipewire":
 		from .pipewireSink import PipewireSink
 
-		return PipewireSink()
+		if SINK_VARIABLE in os.environ:
+			return PipewireSink()
+		return _pipewireOrPulse()
 	if kind in ("pulse", "pulseaudio"):
 		from .pulseSink import PulseSink
 

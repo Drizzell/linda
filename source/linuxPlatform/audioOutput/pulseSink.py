@@ -1,8 +1,9 @@
 """A sink that plays through PulseAudio, by way of libpulse.so.0.
 
 Provides an audio output sink for systems running PulseAudio (such as Ubuntu 22.04 LTS),
-selected explicitly via LINDA_AUDIO_SINK=pulse (or pulseaudio) or configured via
-installation settings.
+selected explicitly via LINDA_AUDIO_SINK=pulse (or pulseaudio), configured via
+installation settings, or taken up automatically when the installed PipeWire sink turns out to
+reach no output (see linuxPlatform.audioOutput).
 
 Stopping speech is immediate: abort() flushes queued audio on the sound server and corks
 playback so that no tail of speech lingers after a key press.
