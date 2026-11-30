@@ -13,8 +13,8 @@ def test_mathcatRegistersAndPresentsMath(tmp_path: Path):
 		import gui
 		import mathPres
 		import libmathcat_py
+		from mathPres._navNodeMapping import prepareMathMlForNavigation
 		from mathPres.MathCAT import localization
-		from mathPres.MathCAT._navNodeMapping import prepareMathMlForNavigation
 
 		mathPres.initialize()
 		assert mathPres.speechProvider

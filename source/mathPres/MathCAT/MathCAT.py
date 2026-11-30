@@ -35,12 +35,12 @@ from synthDriverHandler import (
 )
 
 import mathPres
-from .localization import getLanguageToUse
-from .navCommands import NAV_COMMANDS
-from ._navNodeMapping import (
+from mathPres._navNodeMapping import (
 	prepareMathMlForNavigation,
 	removeSyntheticIdsFromMathMl,
 )
+from .localization import getLanguageToUse
+from .navCommands import NAV_COMMANDS
 from .preferences import applyUserPreferences
 from .speech import convertSSMLTextForNVDA
 

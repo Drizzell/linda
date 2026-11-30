@@ -8,8 +8,8 @@
 import unittest
 from xml.etree import ElementTree
 
+from mathPres import _navNodeMapping as navNodeMapping
 from mathPres._mathMlNode import MathMlNodeInfo
-from mathPres.MathCAT import _navNodeMapping as navNodeMapping
 
 
 class TestMathCatNavNodeMapping(unittest.TestCase):
