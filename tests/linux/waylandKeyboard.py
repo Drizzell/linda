@@ -18,7 +18,6 @@ and it sends the modifiers itself after every key that changes them.
 Tests press keys with press(), as desktopSession.DesktopSession.press does with xdotool on X.
 """
 
-import fcntl
 import importlib.util
 import os
 import socket
@@ -209,15 +208,13 @@ def _keymap():
 
 
 def _keymapFile(text: str) -> int:
-	"""A descriptor of an unlinked file holding text, NUL-terminated as wl_keyboard.keymap's is, and
-	sealed against change, because Mutter takes a keymap only from such a file.
+	"""Return an anonymous file descriptor holding a NUL-terminated keymap.
 
-	Not against more seals: Mutter adds the ones it needs itself, and fails when it cannot, without
-	saying so, and then crashes (meta_sealed_fd_new_take_memfd and handle_set_keymap in 51.0)."""
+	Mutter adds its own seals when it receives the descriptor.
+	"""
 	fd = os.memfd_create("rig-keymap", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
 	os.write(fd, text.encode() + b"\0")
 	os.lseek(fd, 0, os.SEEK_SET)
-	fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
 	return fd
 
 
