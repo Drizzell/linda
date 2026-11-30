@@ -45,8 +45,6 @@ from .connectionInfo import ConnectionInfo
 from .protocol import PROTOCOL_VERSION, RemoteMessageType, hostPortToAddress
 from .serializer import Serializer
 
-import sys
-
 
 @dataclass
 class RemoteExtensionPoint:
@@ -457,15 +455,10 @@ class TCPTransport(Transport):
 		if self.timeout:
 			serverSock.settimeout(self.timeout)
 		serverSock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-		if sys.platform == "win32":
-			serverSock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 60000, 2000))
-		else:
-			# The keep-alive Windows gives: on, first probe after 60 s idle, then every 2 s, and the
-			# connection dropped after the 10 unanswered probes that Windows always sends.
-			serverSock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-			serverSock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
-			serverSock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 2)
-			serverSock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 10)
+		serverSock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+		serverSock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
+		serverSock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 2)
+		serverSock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 10)
 		ctx = ssl.SSLContext(ssl.PROTOCOL_TLSv1_2)
 		if insecure:
 			ctx.verify_mode = ssl.CERT_NONE
@@ -563,7 +556,7 @@ class TCPTransport(Transport):
 		if not extensionPoint:
 			log.warning(f"Received message with unhandled type: {messageType} {obj!r}")
 			return
-		if sys.platform != "win32" and messageType is RemoteMessageType.KEY:
+		if messageType is RemoteMessageType.KEY:
 			# A key goes to the keyboard from this reader thread instead of waiting for the main
 			# thread: that one may be busy for seconds with a dialog or a script, and a key it types
 			# stays down all that time. On a Linux follower the X server then repeats it into the

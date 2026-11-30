@@ -4,13 +4,13 @@
 # See the file COPYING for more details.
 # Copyright (C) 2008-2016 NV Access Limited, Aleksey Sadovoy, Babbage B.v.
 
-"""Contains mapping from the Windows key names to their localized labels.
+"""Contains mapping from key names to their localized labels.
 
 As there are localizable strings at module level,
 this can only be imported once localization is set up via `languageHandler.initialize`.
 """
 
-import sys
+import buildVersion
 
 localizedKeyLabels = {
 	# Translators: This is the name of the back key found on multimedia keyboards for controlling the web-browser.
@@ -184,11 +184,8 @@ def getKeyCombinationLabel(keyCombination):
 	return "+".join(localizedKeyLabels.get(key, key) for key in keys)
 
 
-if sys.platform != "win32":
-	import buildVersion
-
-	# The NVDA key is Linda's key, though gesture identifiers still call it nvda.
-	localizedKeyLabels["nvda"] = buildVersion.name
-	# X and the desktops on it call the key with the Windows logo Super. English only, as no translation
-	# of NVDA's has the name.
-	localizedKeyLabels.update(windows="super", leftwindows="left super", rightwindows="right super")
+# The NVDA key is Linda's key, though gesture identifiers still call it nvda.
+localizedKeyLabels["nvda"] = buildVersion.name
+# X and the desktops on it call the key with the Windows logo Super. English only, as no translation
+# of NVDA's has the name.
+localizedKeyLabels.update(windows="super", leftwindows="left super", rightwindows="right super")

@@ -5,19 +5,11 @@
 
 """Unit tests for MathCAT NavNode mapping helpers."""
 
-import sys  # noqa: I001
 import unittest
 from xml.etree import ElementTree
-from types import ModuleType
-from typing import TYPE_CHECKING, cast
-from unittest.mock import patch
 
-from locationHelper import RectLTRB
-from mathPres._mathMlNode import MathMlNodeInfo, MathMlNodeRectInfo
+from mathPres._mathMlNode import MathMlNodeInfo
 from mathPres.MathCAT import _navNodeMapping as navNodeMapping
-
-if TYPE_CHECKING:
-	from NVDAObjects import NVDAObject
 
 
 class TestMathCatNavNodeMapping(unittest.TestCase):
@@ -77,30 +69,6 @@ class TestMathCatNavNodeMapping(unittest.TestCase):
 				"nvda-math-node-1-0-0": MathMlNodeInfo(path=(0, 0), tag="mi"),
 			},
 		)
-
-	def test_prepareMathMlForNavigation_mapsMatchingIa2Nodes(self) -> None:
-		rootRect = RectLTRB(left=0, top=0, right=100, bottom=50)
-		mismatchedRect = RectLTRB(left=10, top=10, right=20, bottom=20)
-
-		class FakeIa2WebMath:
-			def _getMathNodeInfoByPath(self) -> dict[tuple[int, ...], MathMlNodeRectInfo]:
-				return {
-					(): MathMlNodeRectInfo(path=(), tag="math", rect=rootRect),
-					(0,): MathMlNodeRectInfo(path=(0,), tag="mstyle", rect=mismatchedRect),
-				}
-
-		sourceObj = cast("NVDAObject", FakeIa2WebMath())
-		fakeIa2WebModule = ModuleType("NVDAObjects.IAccessible.ia2Web")
-		fakeIa2WebModule.Math = FakeIa2WebMath
-		with patch.dict(sys.modules, {"NVDAObjects.IAccessible.ia2Web": fakeIa2WebModule}):
-			result, rectsById = navNodeMapping.prepareMathMlForNavigation(
-				"<math><mrow><mi>x</mi></mrow></math>",
-				sourceObj,
-			)
-
-		root = ElementTree.fromstring(result)
-		self.assertEqual(root.get("id"), "nvda-math-node-root")
-		self.assertEqual(rectsById, {"nvda-math-node-root": rootRect})
 
 	def test_removeSyntheticIdsFromMathMl(self):
 		testCases = [

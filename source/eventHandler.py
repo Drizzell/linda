@@ -5,7 +5,6 @@
 
 import threading  # noqa: I001
 import typing
-from comtypes import COMError
 
 import garbageHandler
 import queueHandler
@@ -17,13 +16,8 @@ import controlTypes
 from logHandler import log
 import globalPluginHandler
 import config
-from winBindings import user32
-import winUser
 import extensionPoints
-import oleacc
 from utils.security import objectBelowLockScreenAndWindowsIsLocked
-import winVersion
-from comInterfaces import IAccessible2Lib as IA2
 
 if typing.TYPE_CHECKING:
 	import NVDAObjects
@@ -38,11 +32,6 @@ _pendingEventCountsLock = threading.RLock()
 
 #: the last object queued for a gainFocus event. Useful for code running outside NVDA's core queue
 lastQueuedFocusObject = None
-
-
-# Handle virtual desktop switch announcements in Windows 10 and later
-_virtualDesktopName: str | None = None
-_canAnnounceVirtualDesktopNames: bool = winVersion.getWinVer() >= winVersion.WIN10_1903
 
 
 def queueEvent(eventName, obj, **kwargs):
@@ -194,13 +183,6 @@ class FocusLossCancellableSpeechCommand(_CancellableSpeechCommand):
 		super().__init__(reportDevInfo=reportDevInfo)
 
 		if self.isLastFocusObj():
-			# Objects may be re-used.
-			# WAS_GAIN_FOCUS_OBJ_ATTR_NAME state should be cleared at some point?
-			# perhaps instead keep a weak ref list of obj that had focus, clear on keypress?
-
-			# Assumption: we only process one focus event at a time, so even if several focus events are queued,
-			# all focused objects will still gain this tracking attribute. Otherwise, this may need to be set via
-			# api.setFocusObject when api.getFocusObject is set.
 			setattr(obj, WAS_GAIN_FOCUS_OBJ_ATTR_NAME, True)
 		elif not hasattr(obj, WAS_GAIN_FOCUS_OBJ_ATTR_NAME):
 			setattr(obj, WAS_GAIN_FOCUS_OBJ_ATTR_NAME, False)
@@ -212,7 +194,6 @@ class FocusLossCancellableSpeechCommand(_CancellableSpeechCommand):
 			or self.isAncestorOfCurrentFocus()
 			# Ensure titles for dialogs gaining focus are reported, EG NVDA Find dialog
 			or self.isForegroundObject()
-			# Ensure menu items are reported when focus is gained to the menu start (see #12624).
 			or self.isMenuItemOfCurrentFocus()
 		)
 		return stillValid
@@ -242,54 +223,6 @@ class FocusLossCancellableSpeechCommand(_CancellableSpeechCommand):
 		return self._obj is foreground or self._obj == foreground
 
 	def isMenuItemOfCurrentFocus(self) -> bool:
-		"""
-		Checks if the current object is a menu item of the current focus.
-		The only known case where this returns True is the following (see #12624, #14550):
-
-		When opening a submenu in certain applications (like Thunderbird 78.12),
-		NVDA can process a menu start event after the first item in the menu is focused.
-		The menu start event causes a focus event on the menu, taking NVDA's focus from the menu item.
-		Additionally, the "menu" parent of the submenu item is not keyboard focusable, and is separate from
-		the menu item which triggered the submenu.
-		The object tree in this case (menu item > submenu (not keyboard focusable) > submenu item).
-		The focus event order after activating the menu item's sub menu is (submenu item, submenu).
-		"""
-		from NVDAObjects import IAccessible
-
-		lastFocus = api.getFocusObject()
-
-		# This case can only occur when:
-		# 1. the old and new focus targets are instances of IAccessible; and
-		# 2. the old focus is a menuitem, menuitemradio or menuitemcheckbox; and
-		# 3. the new focus is a menu; and
-		# 4. the old focus has a parent.
-		if not (
-			isinstance(self._obj, IAccessible.IAccessible)
-			and isinstance(lastFocus, IAccessible.IAccessible)
-			and self._obj.IAccessibleRole
-			in (
-				oleacc.ROLE_SYSTEM_MENUITEM,
-				IA2.IA2_ROLE_CHECK_MENU_ITEM,
-				IA2.IA2_ROLE_RADIO_MENU_ITEM,
-			)
-			and lastFocus.IAccessibleRole == oleacc.ROLE_SYSTEM_MENUPOPUP
-			and self._obj.parent
-		):
-			return False
-
-		# Check that the old focus is a descendant of the new focus.
-		ancestor = self._obj.parent
-		while ancestor is not None:
-			if ancestor == lastFocus:
-				log.debugWarning(
-					"This ancestor menu was not announced properly, and should have been focused before the submenu item.\n"
-					f"Object info: {self._obj.devInfo}\n"
-					f"Ancestor info: {ancestor.devInfo}",
-				)
-				return True
-
-			ancestor = ancestor.parent
-
 		return False
 
 
@@ -325,26 +258,11 @@ def executeEvent(
 	):
 		return
 	try:
-		global _virtualDesktopName
 		isGainFocus = eventName == "gainFocus"
 		# Allow NVDAObjects to redirect focus events to another object of their choosing.
 		if isGainFocus and obj.focusRedirect:
 			obj = obj.focusRedirect
 		sleepMode = obj.sleepMode
-		# Handle possible virtual desktop name change event.
-		# More effective in Windows 10 Version 1903 and later.
-		from NVDAObjects.window import Window
-
-		if (
-			eventName == "nameChange"
-			and isinstance(obj, Window)
-			and obj.windowClassName == "#32769"
-			and _canAnnounceVirtualDesktopNames
-		):
-			import core
-
-			_virtualDesktopName = obj.name
-			core.callLater(250, handlePossibleDesktopNameChange)
 		if (
 			isGainFocus
 			and not doPreGainFocus(obj, sleepMode=sleepMode)
@@ -359,22 +277,6 @@ def executeEvent(
 		log.exception(f"error executing event: {eventName} on {obj} with extra args of {kwargs}")
 
 
-def handlePossibleDesktopNameChange() -> None:
-	"""
-	Reports the new virtual desktop name if changed.
-	On Windows versions lower than Windows 10, this function does nothing.
-	"""
-	global _virtualDesktopName
-	# Virtual desktop switch announcement works more effectively in Version 1903 and later.
-	if not _canAnnounceVirtualDesktopNames:
-		return
-	if _virtualDesktopName:
-		import ui
-
-		ui.message(_virtualDesktopName)
-		_virtualDesktopName = None
-
-
 def doPreGainFocus(obj: "NVDAObjects.NVDAObject", sleepMode: bool = False) -> bool:
 	if objectBelowLockScreenAndWindowsIsLocked(
 		obj,
@@ -387,16 +289,6 @@ def doPreGainFocus(obj: "NVDAObjects.NVDAObject", sleepMode: bool = False) -> bo
 		return False
 	if speech.manager._shouldCancelExpiredFocusEvents():
 		log._speechManagerDebug("executeEvent: Removing cancelled speech commands.")
-		# ask speechManager to check if any of it's queued utterances should be cancelled
-		# Note: Removing cancelled speech commands should happen after all dependencies for the isValid check
-		# have been updated:
-		# - obj.WAS_GAIN_FOCUS_OBJ_ATTR_NAME
-		# - api.setFocusObject()
-		# - api.getFocusAncestors()
-		# When these are updated:
-		# - obj.WAS_GAIN_FOCUS_OBJ_ATTR_NAME
-		#   - Set during creation of the _CancellableSpeechCommand.
-		# - api.getFocusAncestors() via api.setFocusObject() called in doPreGainFocus
 		speech._manager.removeCancelledSpeechCommands()
 
 	if api.getFocusDifferenceLevel() <= 1:
@@ -411,7 +303,6 @@ def doPreGainFocus(obj: "NVDAObjects.NVDAObject", sleepMode: bool = False) -> bo
 		if not api.setForegroundObject(newForeground):
 			return False
 		executeEvent("foreground", newForeground)
-	handlePossibleDesktopNameChange()
 	if sleepMode:
 		return True
 	# Fire focus entered events for all new ancestors of the focus if this is a gainFocus event
@@ -449,17 +340,7 @@ _acceptEventsByProcess = {}
 
 
 def requestEvents(eventName=None, processId=None, windowClassName=None):
-	"""Request that particular events be accepted from a platform API.
-	Normally, L{shouldAcceptEvent} rejects certain events, including
-	most show events, events indicating changes in background processes, etc.
-	This function allows plugins to override this for specific cases;
-	e.g. to receive show events from a specific control or
-	to receive certain events even when in the background.
-	Note that NVDA may block some events at a lower level and doesn't listen for some event types at all.
-	In these cases, you will not be able to override this.
-	This should generally be called when a plugin is instantiated.
-	All arguments must be provided.
-	"""
+	"""Request that particular events be accepted from a platform API."""
 	if not eventName or not processId or not windowClassName:
 		raise ValueError("eventName, processId or windowClassName not specified")
 	entry = (eventName, processId, windowClassName)
@@ -479,121 +360,7 @@ def handleAppTerminate(appModule):
 
 
 def shouldAcceptEvent(eventName, windowHandle=None):
-	"""Check whether an event should be accepted from a platform API.
-	Creating NVDAObjects and executing events can be expensive
-	and might block the main thread noticeably if the object is slow to respond.
-	Therefore, this should be used before NVDAObject creation to filter out any unnecessary events.
-	A platform API handler may do its own filtering before this.
-	"""
+	"""Check whether an event should be accepted from a platform API."""
 	if not windowHandle:
-		# We can't filter without a window handle.
 		return True
-	wClass = winUser.getClassName(windowHandle)
-	key = (
-		eventName,
-		winUser.getWindowThreadProcessID(windowHandle)[0],
-		wClass,
-	)
-	if key in _acceptEvents:
-		return True
-	if (
-		eventName == "valueChange"
-		and config.conf["presentation"]["progressBarUpdates"]["reportBackgroundProgressBars"]
-	):
-		return True
-	if eventName == "hide":
-		return False
-	if eventName == "show":
-		# Only accept 'show' events for specific cases, as otherwise we get flooded.
-		return wClass in (
-			"Frame Notification Bar",  # notification bars
-			"tooltips_class32",  # tooltips
-			"mscandui21.candidate",
-			"mscandui40.candidate",
-			"MSCandUIWindow_Candidate",  # IMM candidates
-			"TTrayAlert",  # 5405: Skype
-		)
-	if (
-		eventName == "alert"
-		and winUser.getClassName(winUser.getAncestor(windowHandle, winUser.GA_PARENT))
-		== "ToastChildWindowClass"
-	):
-		# Toast notifications.
-		return True
-	if eventName in ("menuEnd", "switchEnd", "desktopSwitch"):
-		# #5302, #5462: These events can be fired on the desktop window
-		# or windows that would otherwise be blocked.
-		# Platform API handlers will translate these events to focus events anyway,
-		# so we must allow them here.
-		return True
-	if windowHandle == winUser.getDesktopWindow():
-		# #5595: Events for the cursor get mapped to the desktop window.
-		return True
-
-	# #6713: Edge (and soon all UWP apps) will no longer have windows as descendants of the foreground window.
-	# However, it does look like they are always  equal to or descendants of the "active" window of the input thread.
-	gi = winUser.getGUIThreadInfo(0)
-	if wClass.startswith("Windows.UI.Core"):  # noqa: SIM102
-		if winUser.isDescendantWindow(gi.hwndActive, windowHandle):
-			return True
-
-	fg = winUser.getForegroundWindow()
-	# #5504, #14916, #15432 : Some windows, such as in the Office ribbon or Edge downloads window
-	# aren't directly beneath the foreground window, so our foreground application checks fail.
-	# However, they share the same root owner and events for them should be allowed.
-	if winUser.getAncestor(windowHandle, winUser.GA_ROOTOWNER) == winUser.getAncestor(
-		fg,
-		winUser.GA_ROOTOWNER,
-	):
-		return True
-	if (
-		winUser.isDescendantWindow(fg, windowHandle)
-		# #3899, #3905: Covers cases such as the Firefox Page Bookmarked window and OpenOffice/LibreOffice context menus.
-		or winUser.isDescendantWindow(fg, winUser.getAncestor(windowHandle, winUser.GA_ROOTOWNER))
-	):
-		# This is for the foreground application.
-		return True
-	if (
-		user32.GetWindowLong(windowHandle, winUser.GWL_EXSTYLE) & winUser.WS_EX_TOPMOST
-		or user32.GetWindowLong(
-			winUser.getAncestor(windowHandle, winUser.GA_ROOT),
-			winUser.GWL_EXSTYLE,
-		)
-		& winUser.WS_EX_TOPMOST
-	):
-		# This window or its root is a topmost window.
-		# This includes menus, combo box pop-ups and the task switching list.
-		return True
-	# This may be an event for a windowless embedded Chrome document
-	# (E.g. Microsoft Loop component).
-	if wClass == "Chrome_RenderWidgetHostHWND":  # noqa: SIM102
-		# The event is for a Chromium document
-		if winUser.getClassName(gi.hwndFocus) == "Chrome_WidgetWin_0":
-			# The real win32 focus is on a Chrome embedding window.
-			# See if we can get from the event's Chromium document to the Chrome embedding window
-			# via ancestors in the UIA tree.
-			rootWindowHandle = winUser.getAncestor(windowHandle, winUser.GA_ROOT)
-			import UIAHandler
-
-			try:
-				rootElement = UIAHandler.handler.clientObject.elementFromHandle(rootWindowHandle)
-			except COMError:
-				log.debugWarning("Could not create UIA element for root of Chromium document", exc_info=True)
-			else:
-				condition = UIAHandler.handler.clientObject.CreatePropertyCondition(
-					UIAHandler.UIA_NativeWindowHandlePropertyId,
-					gi.hwndFocus,
-				)
-				try:
-					walker = UIAHandler.handler.clientObject.CreateTreeWalker(condition)
-					ancestorElement = walker.NormalizeElement(rootElement)
-				except COMError:
-					log.debugWarning(
-						"Unable to normalize root Chromium element to focused ancestor",
-						exc_info=True,
-					)
-					ancestorElement = None
-				if ancestorElement:
-					# The real focused window is an ancestor of the Chromium document in the UIA tree.
-					return True
-	return False
+	return eventName != "hide"

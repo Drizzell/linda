@@ -14,7 +14,6 @@ import copy  # noqa: I001
 import logging
 import math
 import re
-import sys
 from abc import ABCMeta, abstractmethod
 from collections.abc import Callable, Container
 from enum import IntEnum
@@ -23,8 +22,6 @@ from typing import (
 	Any,
 )
 
-import audio
-import audioDucking
 import braille
 import braille.constants
 import braille.display
@@ -34,27 +31,21 @@ import characterProcessing
 import config
 import core
 import globalVars
-import installer
 import keyboardHandler
 import languageHandler
-from linuxPlatform.windowsOnly import startfile
+from linuxPlatform import keyRouteChoice, nvdaAddonStore
+from linuxPlatform.files import startfile
+from linuxPlatform.soundThemes import gui as soundThemesGui
 import logHandler
-from _magnifier import getMagnifier
-from _magnifier.commands import toggleMagnifier
-import _magnifier.config as magnifierConfig
-from _magnifier.utils.types import Filter, FullScreenMode, MagnifierTrackingType
-from _magnifier.fullscreenMagnifier import FullScreenMagnifier
 import platformFeatures
 from platformFeatures import Feature
 import queueHandler
 import requests
 import speech
 import speechDictHandler
-import systemUtils
 import vision
 import vision.providerBase
 import vision.providerInfo
-import winUser
 import wx
 from wx.lib import scrolledpanel
 
@@ -95,20 +86,9 @@ import screenCurtain
 import api
 import ui
 from . import guiHelper
-
-if sys.platform != "win32":
-	from linuxPlatform import keyRouteChoice, nvdaAddonStore
-	from linuxPlatform.soundThemes import gui as soundThemesGui
-
-try:
-	import updateCheck
-except RuntimeError:
-	updateCheck = None
 import time
 import weakref
 
-import touchHandler
-import winVersion
 from autoSettingsUtils.autoSettings import AutoSettings
 from autoSettingsUtils.driverSetting import BooleanDriverSetting, DriverSetting, NumericDriverSetting
 from autoSettingsUtils.utils import UnsupportedConfigParameterError
@@ -890,199 +870,12 @@ class GeneralSettingsPanel(SettingsPanel):
 		# start NVDA by pressing the shortcut key (CTRL+Alt+N by default).
 		self.startAfterLogonCheckBox = wx.CheckBox(self, label=_("St&art NVDA after I sign in"))
 		self.startAfterLogonCheckBox.SetValue(config.getStartAfterLogon())
-		if sys.platform != "win32":
-			# An XDG autostart entry starts any copy, installed or not, and easeOfAccess says why when it
-			# cannot start this one.
-			if globalVars.appArgs.secure:
-				self.startAfterLogonCheckBox.Disable()
-		elif globalVars.appArgs.secure or not config.isInstalledCopy():
+		# An XDG autostart entry starts any copy, installed or not, and easeOfAccess says why when it
+		# cannot start this one.
+		if globalVars.appArgs.secure:
 			self.startAfterLogonCheckBox.Disable()
 		settingsSizerHelper.addItem(self.startAfterLogonCheckBox)
 		self.bindHelpEvent("GeneralSettingsStartAfterLogOn", self.startAfterLogonCheckBox)
-		self.startOnLogonScreenCheckBox = wx.CheckBox(
-			self,
-			# Translators: The label for a setting in general settings to
-			# allow NVDA to come up in Windows login screen (useful if user
-			# needs to enter passwords or if multiple user accounts are present
-			# to allow user to choose the correct account).
-			label=_("Use NVDA during sign-in (requires administrator privileges)"),
-		)
-		self.bindHelpEvent("GeneralSettingsStartOnLogOnScreen", self.startOnLogonScreenCheckBox)
-		self.startOnLogonScreenCheckBox.SetValue(config.getStartOnLogonScreen())
-		if globalVars.appArgs.secure or not config.isInstalledCopy():
-			self.startOnLogonScreenCheckBox.Disable()
-		settingsSizerHelper.addItem(self.startOnLogonScreenCheckBox)
-
-		self.copySettingsButton = wx.Button(
-			self,
-			label=_(
-				# Translators: The label for a button in general settings to copy
-				# current user settings to system settings (to allow current
-				# settings to be used in secure screens such as User Account
-				# Control (UAC) dialog).
-				"Use currently saved settings during sign-in and on secure screens"
-				" (requires administrator privileges)",
-			),
-		)
-		self.bindHelpEvent("GeneralSettingsCopySettings", self.copySettingsButton)
-		self.copySettingsButton.Bind(wx.EVT_BUTTON, self.onCopySettings)
-		if globalVars.appArgs.secure or not config.isInstalledCopy():
-			self.copySettingsButton.Disable()
-		settingsSizerHelper.addItem(self.copySettingsButton)
-
-		item = self.autoCheckForUpdatesCheckBox = wx.CheckBox(
-			self,
-			# Translators: The label of a checkbox in general settings to toggle automatic checking for updated versions of NVDA.
-			# If not checked, user must check for updates manually.
-			label=_("Automatically check for &updates to NVDA"),
-		)
-		self.bindHelpEvent("GeneralSettingsCheckForUpdates", self.autoCheckForUpdatesCheckBox)
-		item.Value = config.conf["update"]["autoCheck"]
-		if not updateCheck:
-			item.Value = False
-			item.Disable()
-		settingsSizerHelper.addItem(item)
-
-		item = self.notifyForPendingUpdateCheckBox = wx.CheckBox(
-			self,
-			# Translators: The label of a checkbox in general settings to toggle startup notifications
-			# for a pending NVDA update.
-			label=_("Notify for &pending update on startup"),
-		)
-		self.bindHelpEvent("GeneralSettingsNotifyPendingUpdates", self.notifyForPendingUpdateCheckBox)
-		item.Value = config.conf["update"]["startupNotification"]
-		if not updateCheck:
-			item.Value = False
-			item.Disable()
-		settingsSizerHelper.addItem(item)
-
-		# Translators: The label for the update mirror on the General Settings panel.
-		mirrorBoxSizer = wx.StaticBoxSizer(wx.HORIZONTAL, self, label=_("Update mirror"))
-		mirrorBox = mirrorBoxSizer.GetStaticBox()
-		mirrorBoxSizerHelper = guiHelper.BoxSizerHelper(self, sizer=mirrorBoxSizer)
-		settingsSizerHelper.addItem(mirrorBoxSizerHelper)
-
-		# Use an ExpandoTextCtrl because even when read-only it accepts focus from keyboard, which
-		# standard read-only TextCtrl does not. ExpandoTextCtrl is a TE_MULTILINE control, however
-		# by default it renders as a single line. Standard TextCtrl with TE_MULTILINE has two lines,
-		# and a vertical scroll bar. This is not neccessary for the single line of text we wish to
-		# display here.
-		# Note: To avoid code duplication, the value of this text box will be set in `onPanelActivated`.
-		self.mirrorURLTextBox = ExpandoTextCtrl(
-			mirrorBox,
-			size=(self.scaleSize(250), -1),
-			style=wx.TE_READONLY,
-		)
-		# Translators: This is the label for the button used to change the NVDA update mirror URL,
-		# it appears in the context of the update mirror group on the General page of NVDA's settings.
-		changeMirrorBtn = wx.Button(mirrorBox, label=_("Change..."))
-		mirrorBoxSizerHelper.addItem(
-			guiHelper.associateElements(
-				self.mirrorURLTextBox,
-				changeMirrorBtn,
-			),
-		)
-		self.bindHelpEvent("UpdateMirror", mirrorBox)
-		self.mirrorURLTextBox.Bind(wx.EVT_CHAR_HOOK, self._enterTriggersOnChangeMirrorURL)
-		changeMirrorBtn.Bind(wx.EVT_BUTTON, self.onChangeMirrorURL)
-		if not updateCheck:
-			mirrorBox.Disable()
-
-		item = self.preventDisplayTurningOffCheckBox = wx.CheckBox(
-			self,
-			# Translators: The label of a checkbox in general settings.
-			label=_("Prevent &display from turning off during say all or reading with braille"),
-		)
-		self.bindHelpEvent("PreventDisplayTurningOff", self.preventDisplayTurningOffCheckBox)
-		item.Value = config.conf["general"]["preventDisplayTurningOff"]
-		settingsSizerHelper.addItem(item)
-		_hideUnsupported(Feature.SECURE_SCREENS, self.startOnLogonScreenCheckBox, self.copySettingsButton)
-		_hideUnsupported(
-			Feature.UPDATE_CHECK,
-			self.autoCheckForUpdatesCheckBox,
-			self.notifyForPendingUpdateCheckBox,
-			mirrorBoxSizer,
-		)
-		_hideUnsupported(Feature.KEEP_DISPLAY_ON, self.preventDisplayTurningOffCheckBox)
-
-	def onChangeMirrorURL(self, evt: wx.CommandEvent | wx.KeyEvent):
-		"""Show the dialog to change the update mirror URL, and refresh the dialog in response to the URL being changed."""
-		# Import late to avoid circular dependency.
-		from gui._SetURLDialog import _SetURLDialog
-
-		changeMirror = _SetURLDialog(
-			self,
-			# Translators: Title of the dialog used to change NVDA's update server mirror URL.
-			title=_("Set NVDA Update Mirror"),
-			configPath=("update", "serverURL"),
-			helpId="SetURLDialog",
-			urlTransformer=lambda url: f"{url}?versionType=stable",
-			responseValidator=_isResponseUpdateMetadata,
-		)
-		ret = changeMirror.ShowModal()
-		if ret == wx.ID_OK:
-			self.Freeze()
-			# trigger a refresh of the settings
-			self.onPanelActivated()
-			self._sendLayoutUpdatedEvent()
-			self.Thaw()
-
-	def _enterTriggersOnChangeMirrorURL(self, evt: wx.KeyEvent):
-		"""Open the change update mirror URL dialog in response to the enter key in the mirror URL read-only text box."""
-		if evt.KeyCode == wx.WXK_RETURN:
-			self.onChangeMirrorURL(evt)
-		else:
-			evt.Skip()
-
-	def onCopySettings(self, evt):
-		from .addonStoreGui.controls.messageDialogs import _getAddonsToCopy
-
-		if (addonsToCopy := _getAddonsToCopy(self.GetTopLevelParent())) is None:
-			return
-		progressDialog = gui.IndeterminateProgressDialog(
-			gui.mainFrame,
-			# Translators: The title of the dialog presented while settings are being copied
-			_("Copying Settings"),
-			# Translators: The message displayed while settings are being copied
-			# to the system configuration (for use on Windows logon etc)
-			_("Please wait while settings are copied to the system configuration."),
-		)
-		while True:
-			try:
-				systemUtils.ExecAndPump(config.setSystemConfigToCurrentConfig, addonsToCopy=addonsToCopy)
-				res = True
-				break
-			except installer.RetriableFailure:
-				log.debugWarning("Error when copying settings to system config", exc_info=True)
-				message = _(
-					# Translators: a message dialog asking to retry or cancel when copying settings  fails
-					"Unable to copy a file. "
-					"Perhaps it is currently being used by another process or you have run out of disc space on the drive you are copying to.",
-				)
-				# Translators: the title of a retry cancel dialog when copying settings  fails
-				title = _("Error Copying")
-				if winUser.MessageBox(None, message, title, winUser.MB_RETRYCANCEL) == winUser.IDRETRY:
-					continue
-				res = False
-				break
-			except:  # noqa: E722
-				log.debugWarning("Error when copying settings to system config", exc_info=True)
-				res = False
-				break
-		progressDialog.done()
-		del progressDialog
-		if not res:
-			# Translators: The message displayed when errors were found while trying to copy current configuration to system settings.
-			gui.messageBox(_("Error copying NVDA user settings"), _("Error"), wx.OK | wx.ICON_ERROR, self)
-		else:
-			gui.messageBox(
-				# Translators: The message displayed when copying configuration to system settings was successful.
-				_("Successfully copied NVDA user settings"),
-				# Translators: The message title displayed when copying configuration to system settings was successful.
-				_("Success"),
-				wx.OK | wx.ICON_INFORMATION,
-				self,
-			)
 
 	def onSave(self):
 		if (
@@ -1096,38 +889,6 @@ class GeneralSettingsPanel(SettingsPanel):
 		config.conf["general"]["playStartAndExitSounds"] = self.playStartAndExitSoundsCheckBox.IsChecked()
 		if self.startAfterLogonCheckBox.IsEnabled():
 			config.setStartAfterLogon(self.startAfterLogonCheckBox.GetValue())
-		if self.startOnLogonScreenCheckBox.IsEnabled():
-			try:
-				config.setStartOnLogonScreen(self.startOnLogonScreenCheckBox.GetValue())
-			except (OSError, RuntimeError):
-				gui.messageBox(
-					_("This change requires administrator privileges."),
-					_("Insufficient Privileges"),
-					style=wx.OK | wx.ICON_ERROR,
-					parent=self,
-				)
-		if updateCheck:
-			config.conf["update"]["autoCheck"] = self.autoCheckForUpdatesCheckBox.IsChecked()
-			config.conf["update"]["startupNotification"] = self.notifyForPendingUpdateCheckBox.IsChecked()
-			updateCheck.terminate()
-			updateCheck.initialize()
-
-		config.conf["general"]["preventDisplayTurningOff"] = self.preventDisplayTurningOffCheckBox.IsChecked()
-
-	def onPanelActivated(self):
-		if updateCheck:
-			self._updateCurrentMirrorURL()
-		super().onPanelActivated()
-
-	def _updateCurrentMirrorURL(self):
-		self.mirrorURLTextBox.SetValue(
-			(
-				url
-				if (url := config.conf["update"]["serverURL"])
-				# Translators: A value that appears in NVDA's Settings to indicate that no mirror is in use.
-				else _("No mirror")
-			),
-		)
 
 	def postSave(self):
 		if self.oldLanguage != config.conf["general"]["language"]:
@@ -2335,103 +2096,6 @@ class ReviewCursorPanel(SettingsPanel):
 		config.conf["reviewCursor"]["simpleReviewMode"] = self.simpleReviewModeCheckBox.IsChecked()
 
 
-class InputCompositionPanel(SettingsPanel):
-	# Translators: This is the label for the Input Composition settings panel.
-	title = _("Input Composition")
-	helpId = "InputCompositionSettings"
-
-	def makeSettings(self, settingsSizer):
-		self.autoReportAllCandidatesCheckBox = wx.CheckBox(
-			self,
-			wx.ID_ANY,
-			# Translators: This is the label for a checkbox in the
-			# Input composition settings panel.
-			label=_("Automatically report all available &candidates"),
-		)
-		self.bindHelpEvent("InputCompositionReportAllCandidates", self.autoReportAllCandidatesCheckBox)
-		self.autoReportAllCandidatesCheckBox.SetValue(
-			config.conf["inputComposition"]["autoReportAllCandidates"],
-		)
-		settingsSizer.Add(self.autoReportAllCandidatesCheckBox, border=10, flag=wx.BOTTOM)
-		self.announceSelectedCandidateCheckBox = wx.CheckBox(
-			self,
-			wx.ID_ANY,
-			# Translators: This is the label for a checkbox in the
-			# Input composition settings panel.
-			label=_("Announce &selected candidate"),
-		)
-		self.bindHelpEvent(
-			"InputCompositionAnnounceSelectedCandidate",
-			self.announceSelectedCandidateCheckBox,
-		)
-		self.announceSelectedCandidateCheckBox.SetValue(
-			config.conf["inputComposition"]["announceSelectedCandidate"],
-		)
-		settingsSizer.Add(self.announceSelectedCandidateCheckBox, border=10, flag=wx.BOTTOM)
-		self.candidateIncludesShortCharacterDescriptionCheckBox = wx.CheckBox(
-			self,
-			wx.ID_ANY,
-			# Translators: This is the label for a checkbox in the
-			# Input composition settings panel.
-			label=_("Always include short character &description when announcing candidates"),
-		)
-		self.bindHelpEvent(
-			"InputCompositionCandidateIncludesShortCharacterDescription",
-			self.candidateIncludesShortCharacterDescriptionCheckBox,
-		)
-		self.candidateIncludesShortCharacterDescriptionCheckBox.SetValue(
-			config.conf["inputComposition"]["alwaysIncludeShortCharacterDescriptionInCandidateName"],
-		)
-		settingsSizer.Add(self.candidateIncludesShortCharacterDescriptionCheckBox, border=10, flag=wx.BOTTOM)
-		self.reportReadingStringChangesCheckBox = wx.CheckBox(
-			self,
-			wx.ID_ANY,
-			# Translators: This is the label for a checkbox in the
-			# Input composition settings panel.
-			label=_("Report changes to the &reading string"),
-		)
-		self.bindHelpEvent(
-			"InputCompositionReadingStringChanges",
-			self.reportReadingStringChangesCheckBox,
-		)
-		self.reportReadingStringChangesCheckBox.SetValue(
-			config.conf["inputComposition"]["reportReadingStringChanges"],
-		)
-		settingsSizer.Add(self.reportReadingStringChangesCheckBox, border=10, flag=wx.BOTTOM)
-		self.reportCompositionStringChangesCheckBox = wx.CheckBox(
-			self,
-			wx.ID_ANY,
-			# Translators: This is the label for a checkbox in the
-			# Input composition settings panel.
-			label=_("Report changes to the &composition string"),
-		)
-		self.bindHelpEvent(
-			"InputCompositionCompositionStringChanges",
-			self.reportCompositionStringChangesCheckBox,
-		)
-		self.reportCompositionStringChangesCheckBox.SetValue(
-			config.conf["inputComposition"]["reportCompositionStringChanges"],
-		)
-		settingsSizer.Add(self.reportCompositionStringChangesCheckBox, border=10, flag=wx.BOTTOM)
-
-	def onSave(self):
-		config.conf["inputComposition"]["autoReportAllCandidates"] = (
-			self.autoReportAllCandidatesCheckBox.IsChecked()
-		)
-		config.conf["inputComposition"]["announceSelectedCandidate"] = (
-			self.announceSelectedCandidateCheckBox.IsChecked()
-		)
-		config.conf["inputComposition"]["alwaysIncludeShortCharacterDescriptionInCandidateName"] = (
-			self.candidateIncludesShortCharacterDescriptionCheckBox.IsChecked()
-		)
-		config.conf["inputComposition"]["reportReadingStringChanges"] = (
-			self.reportReadingStringChangesCheckBox.IsChecked()
-		)
-		config.conf["inputComposition"]["reportCompositionStringChanges"] = (
-			self.reportCompositionStringChangesCheckBox.IsChecked()
-		)
-
-
 class ObjectPresentationPanel(SettingsPanel):
 	panelDescription = _(
 		# Translators: This is a label appearing on the Object Presentation settings panel.
@@ -2731,24 +2395,6 @@ class BrowseModePanel(SettingsPanel):
 		)
 		self.bindHelpEvent("NativeSelectionModeSetting", self.nativeSelectionModeCombo)
 
-		# browseMode imports gui, which imports from settingsDialogs, so a top-level import
-		# would create a circular dependency. Keep this import lazy.
-		import browseMode
-
-		# Store element types for use in onSave (excludes the always-active "default" entry).
-		self._browseModeElements = list(browseMode.BrowseModeTreeInterceptor._browseTouchNavRegistry)
-		self._browseModeCheckListBox: nvdaControls.CustomCheckListBox = sHelper.addLabeledControl(
-			# Translators: Label for the list of browse mode touch navigation element types in browse mode settings.
-			_("T&ouch navigation elements:"),
-			nvdaControls.CustomCheckListBox,
-			choices=[label for _itemType, label in self._browseModeElements],
-		)
-		self._browseModeCheckListBox.Enable(touchHandler.touchSupported())
-		_hideUnsupported(Feature.TOUCH, self._browseModeCheckListBox.GetContainingSizer())
-		enabledTypes = set(config.conf["virtualBuffers"]["browseModeTouchNavigationElements"])
-		for i, (itemType, _label) in enumerate(self._browseModeElements):
-			self._browseModeCheckListBox.Check(i, itemType in enabledTypes)
-
 	def onSave(self):
 		config.conf["virtualBuffers"]["maxLineLength"] = self.maxLengthEdit.GetValue()
 		config.conf["virtualBuffers"]["linesPerPage"] = self.pageLinesEdit.GetValue()
@@ -2770,11 +2416,6 @@ class BrowseModePanel(SettingsPanel):
 		)
 		self.searchHistoryCombo.saveCurrentValueToConf()
 		self.nativeSelectionModeCombo.saveCurrentValueToConf()
-		config.conf["virtualBuffers"]["browseModeTouchNavigationElements"] = [
-			itemType
-			for i, (itemType, _label) in enumerate(self._browseModeElements)
-			if self._browseModeCheckListBox.IsChecked(i)
-		]
 
 
 class MathSettingsPanel(SettingsPanel):
@@ -3651,16 +3292,15 @@ class DocumentNavigationPanel(SettingsPanel):
 		)
 		self.bindHelpEvent("ParagraphStyle", self.paragraphStyleCombo)
 
-		if sys.platform != "win32":
-			# Translators: Label for a checkbox in Document Navigation settings that swaps
-			# Up/Down line navigation with Control+Up/Down paragraph navigation in browse mode.
-			swapLineAndParagraphLabel = _("&Swap line and paragraph navigation")
-			self.swapLineAndParagraphCheckBox = sHelper.addItem(
-				wx.CheckBox(self, label=swapLineAndParagraphLabel),
-			)
-			self.swapLineAndParagraphCheckBox.SetValue(
-				config.conf["documentNavigation"]["swapLineAndParagraphNavigation"],
-			)
+		# Translators: Label for a checkbox in Document Navigation settings that swaps
+		# Up/Down line navigation with Control+Up/Down paragraph navigation in browse mode.
+		swapLineAndParagraphLabel = _("&Swap line and paragraph navigation")
+		self.swapLineAndParagraphCheckBox = sHelper.addItem(
+			wx.CheckBox(self, label=swapLineAndParagraphLabel),
+		)
+		self.swapLineAndParagraphCheckBox.SetValue(
+			config.conf["documentNavigation"]["swapLineAndParagraphNavigation"],
+		)
 
 		# Translators: This is a label for the word segmentation standard in the document navigation dialog
 		wordNavigationUnitLabel = _("&Word Segmentation Standard:")
@@ -3674,10 +3314,9 @@ class DocumentNavigationPanel(SettingsPanel):
 
 	def onSave(self) -> None:
 		self.paragraphStyleCombo.saveCurrentValueToConf()
-		if sys.platform != "win32":
-			config.conf["documentNavigation"]["swapLineAndParagraphNavigation"] = (
-				self.swapLineAndParagraphCheckBox.IsChecked()
-			)
+		config.conf["documentNavigation"]["swapLineAndParagraphNavigation"] = (
+			self.swapLineAndParagraphCheckBox.IsChecked()
+		)
 		self.wordSegCombo.saveCurrentValueToConf()
 
 	def postSave(self) -> None:
@@ -3722,19 +3361,6 @@ class AudioPanel(SettingsPanel):
 				selection = 0
 		self.deviceList.SetSelection(selection)
 
-		# Translators: This is a label for the audio ducking combo box in the Audio Settings dialog.
-		duckingListLabelText = _("Audio d&ucking mode:")
-		self.duckingList = sHelper.addLabeledControl(
-			duckingListLabelText,
-			wx.Choice,
-			choices=[mode.displayString for mode in audioDucking.AudioDuckingMode],
-		)
-		self.bindHelpEvent("SelectSynthesizerDuckingMode", self.duckingList)
-		index = config.conf["audio"]["audioDuckingMode"]
-		self.duckingList.SetSelection(index)
-		if not audioDucking.isAudioDuckingSupported() or audioDucking._isAudioDuckingSuspended():
-			self.duckingList.Disable()
-
 		# Translators: This is the label for a checkbox control in the
 		# Audio settings panel.
 		label = _("Volume of NVDA sounds follows voice volume")
@@ -3755,19 +3381,6 @@ class AudioPanel(SettingsPanel):
 		self.bindHelpEvent("SoundVolume", self.soundVolSlider)
 		self.soundVolSlider.SetValue(config.conf["audio"]["soundVolume"])
 
-		# Translators: This is a label for the sound split combo box in the Audio Settings dialog.
-		soundSplitLabelText = _("&Sound split mode:")
-		self.soundSplitComboBox = sHelper.addLabeledControl(
-			soundSplitLabelText,
-			wx.Choice,
-			choices=[mode.displayString for mode in audio.SoundSplitState],
-		)
-		self.bindHelpEvent("SelectSoundSplitMode", self.soundSplitComboBox)
-		index = config.conf["audio"]["soundSplitState"]
-		self.soundSplitComboBox.SetSelection(index)
-
-		self._appendSoundSplitModesList(sHelper)
-
 		self._onSoundVolChange(None)
 
 		audioAwakeTimeLabelText = _(
@@ -3785,27 +3398,6 @@ class AudioPanel(SettingsPanel):
 			initial=config.conf["audio"]["audioAwakeTime"],
 		)
 		self.bindHelpEvent("AudioAwakeTime", self.audioAwakeTimeEdit)
-		_hideUnsupported(Feature.AUDIO_DUCKING, self.duckingList.GetContainingSizer())
-		_hideUnsupported(
-			Feature.SOUND_SPLIT,
-			self.soundSplitComboBox.GetContainingSizer(),
-			self.soundSplitModesList.GetContainingSizer(),
-		)
-
-	def _appendSoundSplitModesList(self, settingsSizerHelper: guiHelper.BoxSizerHelper) -> None:
-		self._allSoundSplitModes = list(audio.SoundSplitState)
-		self.soundSplitModesList: nvdaControls.CustomCheckListBox = settingsSizerHelper.addLabeledControl(
-			# Translators: Label of the list where user can select sound split modes that will be available.
-			_("&Modes available in the 'Cycle sound split mode' command:"),
-			nvdaControls.CustomCheckListBox,
-			choices=[mode.displayString for mode in self._allSoundSplitModes],
-		)
-		self.bindHelpEvent("CustomizeSoundSplitModes", self.soundSplitModesList)
-		includedModes: list[int] = config.conf["audio"]["includedSoundSplitModes"]
-		self.soundSplitModesList.Checked = [
-			mIndex for mIndex in range(len(self._allSoundSplitModes)) if mIndex in includedModes
-		]
-		self.soundSplitModesList.Select(0)
 
 	def onSave(self):
 		selectedOutputDevice = self._deviceIds[self.deviceList.GetSelection()]
@@ -3824,21 +3416,6 @@ class AudioPanel(SettingsPanel):
 
 		config.conf["audio"]["soundVolumeFollowsVoice"] = self.soundVolFollowCheckBox.IsChecked()
 		config.conf["audio"]["soundVolume"] = self.soundVolSlider.GetValue()
-
-		if platformFeatures.isSupported(Feature.SOUND_SPLIT):
-			index = self.soundSplitComboBox.GetSelection()
-			config.conf["audio"]["soundSplitState"] = index
-			audio._setSoundSplitState(audio.SoundSplitState(index))
-			config.conf["audio"]["includedSoundSplitModes"] = [
-				mIndex
-				for mIndex in range(len(self._allSoundSplitModes))
-				if mIndex in self.soundSplitModesList.CheckedItems
-			]
-		if audioDucking.isAudioDuckingSupported():
-			index = self.duckingList.GetSelection()
-			config.conf["audio"]["audioDuckingMode"] = index
-			audioDucking.setAudioDuckingMode(index)
-
 		config.conf["audio"]["audioAwakeTime"] = self.audioAwakeTimeEdit.GetValue()
 
 	def onPanelActivated(self):
@@ -3849,50 +3426,31 @@ class AudioPanel(SettingsPanel):
 		"""Called when the sound volume follow checkbox is checked or unchecked."""
 		self.soundVolSlider.Enable(not self.soundVolFollowCheckBox.IsChecked())
 
+
+class SoundThemesPanel(SettingsPanel):
+	# Translators: This is the label for the sound themes settings panel.
+	title = _("Sound Themes")
+
+	def makeSettings(self, settingsSizer: wx.BoxSizer) -> None:
+		self._soundThemes = soundThemesGui.SoundThemesControls(self, settingsSizer)
+
 	def isValid(self) -> bool:
-		enabledSoundSplitModes = self.soundSplitModesList.CheckedItems
-		if len(enabledSoundSplitModes) < 1:
-			log.debugWarning("No sound split modes enabled.")
-			self._validationErrorMessageBox(
-				# Translators: Message shown when no sound split modes are enabled.
-				message=_("At least one sound split mode has to be checked."),
-				# Translators: Same as the label for the list of checkboxes controlling which sound split modes will be
-				# available. in Audio Settings, but without keyboard accelerator (& character) nor final colon.
-				option=_("Modes available in the 'Cycle sound split mode' command"),
-			)
+		if not self._soundThemes.isValid():
 			return False
 		return super().isValid()
 
-
-if sys.platform != "win32":
-
-	class SoundThemesPanel(SettingsPanel):
-		# Translators: This is the label for the sound themes settings panel.
-		title = _("Sound Themes")
-
-		def makeSettings(self, settingsSizer: wx.BoxSizer) -> None:
-			self._soundThemes = soundThemesGui.SoundThemesControls(self, settingsSizer)
-
-		def isValid(self) -> bool:
-			if not self._soundThemes.isValid():
-				return False
-			return super().isValid()
-
-		def onSave(self) -> None:
-			self._soundThemes.save()
+	def onSave(self) -> None:
+		self._soundThemes.save()
 
 
 class AddonStorePanel(SettingsPanel):
 	# Translators: This is the label for the addon navigation settings panel.
-	title = _("Add-on Store")
-	if sys.platform != "win32":
-		title = nvdaAddonStore.storeName()
+	title = nvdaAddonStore.storeName()
 	helpId = "AddonStoreSettings"
 
 	def makeSettings(self, settingsSizer: wx.BoxSizer) -> None:
 		sHelper = guiHelper.BoxSizerHelper(self, sizer=settingsSizer)
-		if sys.platform != "win32":
-			self._storeSwitch = nvdaAddonStore.StoreSwitch(self, sHelper)
+		self._storeSwitch = nvdaAddonStore.StoreSwitch(self, sHelper)
 		# Translators: This is a label for the automatic updates combo box in the Add-on Store Settings dialog.
 		automaticUpdatesLabelText = _("Automatic &updates:")
 		self.automaticUpdatesComboBox = sHelper.addLabeledControl(
@@ -3954,13 +3512,12 @@ class AddonStorePanel(SettingsPanel):
 		self.bindHelpEvent("AddonStoreMetadataMirror", mirrorBox)
 		self.mirrorURLTextBox.Bind(wx.EVT_CHAR_HOOK, self._enterTriggersOnChangeMirrorURL)
 		changeMirrorBtn.Bind(wx.EVT_BUTTON, self.onChangeMirrorURL)
-		if sys.platform != "win32":
-			self._storeSwitch.governs(
-				self.automaticUpdatesComboBox,
-				self.defaultUpdateChannelComboBox,
-				self.allowIncompatibleUpdates,
-				mirrorBox,
-			)
+		self._storeSwitch.governs(
+			self.automaticUpdatesComboBox,
+			self.defaultUpdateChannelComboBox,
+			self.allowIncompatibleUpdates,
+			mirrorBox,
+		)
 
 	def onChangeMirrorURL(self, evt: wx.CommandEvent | wx.KeyEvent):
 		"""Show the dialog to change the Add-on Store mirror URL, and refresh the dialog in response to the URL being changed."""
@@ -4010,8 +3567,7 @@ class AddonStorePanel(SettingsPanel):
 		config.conf["addonStore"]["automaticUpdates"] = [x.value for x in AddonsAutomaticUpdate][index]
 		config.conf["addonStore"]["allowIncompatibleUpdates"] = self.allowIncompatibleUpdates.IsChecked()
 		config.conf["addonStore"]["defaultUpdateChannel"] = self.defaultUpdateChannelComboBox.GetSelection()
-		if sys.platform != "win32":
-			self._storeSwitch.save()
+		self._storeSwitch.save()
 
 
 class RemoteSettingsPanel(SettingsPanel):
@@ -4285,90 +3841,6 @@ class RemoteSettingsPanel(SettingsPanel):
 				_remoteClient.terminate()
 
 
-class TouchInteractionPanel(SettingsPanel):
-	# Translators: This is the label for the touch interaction settings panel.
-	title = _("Touch Interaction")
-	helpId = "TouchInteraction"
-
-	def makeSettings(self, settingsSizer):
-		sHelper = guiHelper.BoxSizerHelper(self, sizer=settingsSizer)
-		# Translators: This is the label for a checkbox in the
-		# touch interaction settings panel.
-		touchSupportEnableLabel = _("Enable touch interaction support")
-		self.enableTouchSupportCheckBox = sHelper.addItem(wx.CheckBox(self, label=touchSupportEnableLabel))
-		self.bindHelpEvent("TouchSupportEnable", self.enableTouchSupportCheckBox)
-		self.enableTouchSupportCheckBox.SetValue(config.conf["touch"]["enabled"])
-		# Translators: This is the label for a checkbox in the
-		# touch interaction settings panel.
-		self.touchTypingCheckBox = sHelper.addItem(wx.CheckBox(self, label=_("&Touch typing mode")))
-		self.bindHelpEvent("TouchTypingMode", self.touchTypingCheckBox)
-		self.touchTypingCheckBox.SetValue(config.conf["touch"]["touchTyping"])
-		# Translators: This is the label for a checkbox in the touch interaction settings panel.
-		self.edgeGesturesCheckBox = sHelper.addItem(wx.CheckBox(self, label=_("Enable &edge gestures")))
-		self.bindHelpEvent("TouchEdgeGestures", self.edgeGesturesCheckBox)
-		self.edgeGesturesCheckBox.SetValue(config.conf["touch"]["edgeGestures"])
-		self.edgeGesturesCheckBox.Enable(touchHandler.touchSupported())
-
-	def onSave(self):
-		config.conf["touch"]["enabled"] = self.enableTouchSupportCheckBox.IsChecked()
-		config.conf["touch"]["touchTyping"] = self.touchTypingCheckBox.IsChecked()
-		config.conf["touch"]["edgeGestures"] = self.edgeGesturesCheckBox.IsChecked()
-		touchHandler.setTouchSupport(config.conf["touch"]["enabled"])
-
-
-class UwpOcrPanel(SettingsPanel):
-	# Translators: The title of the Windows OCR panel.
-	title = _("Windows OCR")
-	helpId = "Win10OcrSettings"
-
-	def makeSettings(self, settingsSizer):
-		sHelper = guiHelper.BoxSizerHelper(self, sizer=settingsSizer)
-		# Lazily import this.
-		from contentRecog import uwpOcr
-
-		self.languageCodes = uwpOcr.getLanguages()
-		languageChoices = []
-		for lang in self.languageCodes:
-			normLang = languageHandler.normalizeLanguage(lang)
-			desc = languageHandler.getLanguageDescription(normLang)
-			if not desc:
-				# Raise an error in the hope that people be more likely to report the issue
-				log.error(f"No description for language: {lang}. Using language code instead.")
-				desc = lang
-			languageChoices.append(desc)
-		# Translators: Label for an option in the Windows OCR dialog.
-		languageLabel = _("Recognition &language:")
-		self.languageChoice = sHelper.addLabeledControl(languageLabel, wx.Choice, choices=languageChoices)
-		self.bindHelpEvent("Win10OcrSettingsRecognitionLanguage", self.languageChoice)
-		try:
-			langIndex = self.languageCodes.index(config.conf["uwpOcr"]["language"])
-			self.languageChoice.Selection = langIndex
-		except ValueError:
-			self.languageChoice.Selection = 0
-
-		# Translators: Label for an option in the Windows OCR settings panel.
-		autoRefreshText = _("Periodically &refresh recognized content")
-		self.autoRefreshCheckbox = sHelper.addItem(
-			wx.CheckBox(self, label=autoRefreshText),
-		)
-		self.bindHelpEvent("Win10OcrSettingsAutoRefresh", self.autoRefreshCheckbox)
-		self.autoRefreshCheckbox.SetValue(config.conf["uwpOcr"]["autoRefresh"])
-
-		# Translators: The label for a setting in OCR settings to automatically say all on result.
-		autoSayAllText = _("Automatically say all on result")
-		self.autoSayAllOnResultCheckbox = sHelper.addItem(
-			wx.CheckBox(self, label=autoSayAllText),
-		)
-		self.bindHelpEvent("Win10OcrSettingsAutoSayAllOnResult", self.autoSayAllOnResultCheckbox)
-		self.autoSayAllOnResultCheckbox.SetValue(config.conf["uwpOcr"]["autoSayAllOnResult"])
-
-	def onSave(self):
-		lang = self.languageCodes[self.languageChoice.Selection]
-		config.conf["uwpOcr"]["language"] = lang
-		config.conf["uwpOcr"]["autoRefresh"] = self.autoRefreshCheckbox.IsChecked()
-		config.conf["uwpOcr"]["autoSayAllOnResult"] = self.autoSayAllOnResultCheckbox.IsChecked()
-
-
 class AdvancedPanelControls(
 	gui.contextHelp.ContextHelpMixin,
 	wx.Panel,  # wxPython does not seem to call base class initializer, put last in MRO
@@ -4404,8 +3876,6 @@ class AdvancedPanelControls(
 			wx.EVT_CHECKBOX,
 			lambda evt: self.openScratchpadButton.Enable(evt.IsChecked()),
 		)
-		if config.isAppX:
-			self.scratchpadCheckBox.Disable()
 
 		# Translators: the label for a button in the Advanced settings category
 		label = _("Open developer scratchpad directory")
@@ -4413,155 +3883,6 @@ class AdvancedPanelControls(
 		self.bindHelpEvent("AdvancedSettingsOpenScratchpadDir", self.openScratchpadButton)
 		self.openScratchpadButton.Enable(config.conf["development"]["enableScratchpadDir"])
 		self.openScratchpadButton.Bind(wx.EVT_BUTTON, self.onOpenScratchpadDir)
-		if config.isAppX:
-			self.openScratchpadButton.Disable()
-
-		# Translators: This is the label for a group of advanced options in the
-		#  Advanced settings panel
-		label = _("Microsoft UI Automation")
-		UIASizer = wx.StaticBoxSizer(wx.VERTICAL, self, label=label)
-		UIABox = UIASizer.GetStaticBox()
-		UIAGroup = guiHelper.BoxSizerHelper(self, sizer=UIASizer)
-		sHelper.addItem(UIAGroup)
-
-		selectiveUIAEventRegistrationComboText = _(
-			# Translators: This is the label for a combo box for selecting the
-			# means of registering for UI Automation events in the advanced settings panel.
-			# Choices are automatic, selective, and global.
-			"Regi&stration for UI Automation events and property changes:",
-		)
-		selectiveUIAEventRegistrationChoices = [
-			# Translators: A choice in a combo box in the advanced settings
-			# panel to have NVDA decide whether to register
-			# selectively or globally for UI Automation events.
-			_("Automatic (prefer selective)"),
-			# Translators: A choice in a combo box in the advanced settings
-			# panel to have NVDA register selectively for UI Automation events
-			# (i.e. not to request events for objects outside immediate focus).
-			_("Selective"),
-			# Translators: A choice in a combo box in the advanced settings
-			# panel to have NVDA register for all UI Automation events
-			# in all cases.
-			_("Global"),
-		]
-		#: The possible event registration config values, in the order they appear
-		#: in the combo box.
-		self.selectiveUIAEventRegistrationVals = (
-			"auto",
-			"selective",
-			"global",
-		)
-		self.selectiveUIAEventRegistrationCombo = UIAGroup.addLabeledControl(
-			selectiveUIAEventRegistrationComboText,
-			wx.Choice,
-			choices=selectiveUIAEventRegistrationChoices,
-		)
-		self.bindHelpEvent(
-			"AdvancedSettingsSelectiveUIAEventRegistration",
-			self.selectiveUIAEventRegistrationCombo,
-		)
-		curChoice = self.selectiveUIAEventRegistrationVals.index(
-			config.conf["UIA"]["eventRegistration"],
-		)
-		self.selectiveUIAEventRegistrationCombo.SetSelection(curChoice)
-		self.selectiveUIAEventRegistrationCombo.defaultValue = self.selectiveUIAEventRegistrationVals.index(
-			self._getDefaultValue(["UIA", "eventRegistration"]),
-		)
-
-		label = pgettext(
-			"advanced.uiaWithMSWord",
-			# Translators: Label for the Use UIA with MS Word combobox, in the Advanced settings panel.
-			"Use UI Automation to access Microsoft &Word document controls",
-		)
-		wordChoices = (
-			# Translators: Label for the default value of the Use UIA with MS Word combobox,
-			# in the Advanced settings panel.
-			pgettext("advanced.uiaWithMSWord", "Default (Where suitable)"),
-			# Translators: Label for a value in the Use UIA with MS Word combobox, in the Advanced settings panel.
-			pgettext("advanced.uiaWithMSWord", "Only when necessary"),
-			# Translators: Label for a value in the Use UIA with MS Word combobox, in the Advanced settings panel.
-			pgettext("advanced.uiaWithMSWord", "Where suitable"),
-			# Translators: Label for a value in the Use UIA with MS Word combobox, in the Advanced settings panel.
-			pgettext("advanced.uiaWithMSWord", "Always"),
-		)
-		self.UIAInMSWordCombo = UIAGroup.addLabeledControl(label, wx.Choice, choices=wordChoices)
-		self.bindHelpEvent("MSWordUIA", self.UIAInMSWordCombo)
-		self.UIAInMSWordCombo.SetSelection(config.conf["UIA"]["allowInMSWord"])
-		self.UIAInMSWordCombo.defaultValue = self._getDefaultValue(["UIA", "allowInMSWord"])
-
-		# Translators: This is the label for a checkbox in the
-		#  Advanced settings panel.
-		label = _("Use UI Automation to access Microsoft &Excel spreadsheet controls when available")
-		self.UIAInMSExcelCheckBox = UIAGroup.addItem(wx.CheckBox(UIABox, label=label))
-		self.bindHelpEvent("UseUiaForExcel", self.UIAInMSExcelCheckBox)
-		self.UIAInMSExcelCheckBox.SetValue(config.conf["UIA"]["useInMSExcelWhenAvailable"])
-		self.UIAInMSExcelCheckBox.defaultValue = self._getDefaultValue(["UIA", "useInMSExcelWhenAvailable"])
-		# Translators: This is the label for a combo box for selecting the
-		# active console implementation in the advanced settings panel.
-		# Choices are automatic, UIA when available, and legacy.
-		consoleComboText = _("Windows C&onsole support:")
-		consoleChoices = [
-			# Translators: A choice in a combo box in the advanced settings
-			# panel to have NVDA determine its Windows Console implementation
-			# automatically.
-			_("Automatic (prefer UIA)"),
-			# Translators: A choice in a combo box in the advanced settings
-			# panel to have NVDA use UIA in the Windows Console when available.
-			_("UIA when available"),
-			# Translators: A choice in a combo box in the advanced settings
-			# panel to have NVDA use its legacy Windows Console support
-			# in all cases.
-			_("Legacy"),
-		]
-		#: The possible console config values, in the order they appear
-		#: in the combo box.
-		self.consoleVals = (
-			"auto",
-			"UIA",
-			"legacy",
-		)
-		self.consoleCombo = UIAGroup.addLabeledControl(consoleComboText, wx.Choice, choices=consoleChoices)
-		self.bindHelpEvent("AdvancedSettingsConsoleUIA", self.consoleCombo)
-		curChoice = self.consoleVals.index(
-			config.conf["UIA"]["winConsoleImplementation"],
-		)
-		self.consoleCombo.SetSelection(curChoice)
-		self.consoleCombo.defaultValue = self.consoleVals.index(
-			self._getDefaultValue(["UIA", "winConsoleImplementation"]),
-		)
-
-		label = pgettext(
-			"advanced.uiaWithChromium",
-			# Translators: Label for the Use UIA with Chromium combobox, in the Advanced settings panel.
-			# Note the '\n' is used to split this long label approximately in half.
-			"Use UIA with Microsoft Edge and other \n&Chromium based browsers when available:",
-		)
-		chromiumChoices = (
-			# Translators: Label for the default value of the Use UIA with Chromium combobox,
-			# in the Advanced settings panel.
-			pgettext("advanced.uiaWithChromium", "Default (Only when necessary)"),
-			# Translators: Label for a value in the Use UIA with Chromium combobox, in the Advanced settings panel.
-			pgettext("advanced.uiaWithChromium", "Only when necessary"),
-			# Translators: Label for a value in the Use UIA with Chromium combobox, in the Advanced settings panel.
-			pgettext("advanced.uiaWithChromium", "Yes"),
-			# Translators: Label for a value in the Use UIA with Chromium combobox, in the Advanced settings panel.
-			pgettext("advanced.uiaWithChromium", "No"),
-		)
-		self.UIAInChromiumCombo = UIAGroup.addLabeledControl(label, wx.Choice, choices=chromiumChoices)
-		self.bindHelpEvent("ChromiumUIA", self.UIAInChromiumCombo)
-		self.UIAInChromiumCombo.SetSelection(config.conf["UIA"]["allowInChromium"])
-		self.UIAInChromiumCombo.defaultValue = self._getDefaultValue(["UIA", "allowInChromium"])
-
-		# Translators: This is the label for a COMBOBOX in the Advanced settings panel.
-		label = _("Use en&hanced event processing (requires restart)")
-		self.enhancedEventProcessingComboBox = UIAGroup.addLabeledControl(
-			labelText=label,
-			wxCtrlClass=nvdaControls.FeatureFlagCombo,
-			keyPath=["UIA", "enhancedEventProcessing"],
-			conf=config.conf,
-		)
-		self.bindHelpEvent("UIAEnhancedEventProcessing", self.enhancedEventProcessingComboBox)
-		_hideUnsupported(Feature.UI_AUTOMATION, UIASizer)
 
 		# Translators: This is the label for a group of advanced options in the
 		#  Advanced settings panel
@@ -4620,16 +3941,6 @@ class AdvancedPanelControls(
 		self.winConsoleSpeakPasswordsCheckBox.defaultValue = self._getDefaultValue(
 			["terminals", "speakPasswords"],
 		)
-		# Translators: This is the label for a checkbox in the
-		#  Advanced settings panel.
-		label = _("Use enhanced t&yped character support in legacy Windows Console when available")
-		self.keyboardSupportInLegacyCheckBox = terminalsGroup.addItem(wx.CheckBox(terminalsBox, label=label))
-		self.bindHelpEvent("AdvancedSettingsKeyboardSupportInLegacy", self.keyboardSupportInLegacyCheckBox)
-		self.keyboardSupportInLegacyCheckBox.SetValue(config.conf["terminals"]["keyboardSupportInLegacy"])
-		self.keyboardSupportInLegacyCheckBox.defaultValue = self._getDefaultValue(
-			["terminals", "keyboardSupportInLegacy"],
-		)
-		self.keyboardSupportInLegacyCheckBox.Enable(winVersion.getWinVer() >= winVersion.WIN10_1607)
 
 		# Translators: This is the label for a combo box for selecting a
 		# method of detecting changed content in terminals in the advanced
@@ -4669,22 +3980,6 @@ class AdvancedPanelControls(
 		self.diffAlgoCombo.SetSelection(curChoice)
 		self.diffAlgoCombo.defaultValue = self.diffAlgoVals.index(
 			self._getDefaultValue(["terminals", "diffAlgo"]),
-		)
-
-		self.wtStrategyCombo: nvdaControls.FeatureFlagCombo = terminalsGroup.addLabeledControl(
-			labelText=_(
-				# Translators: This is the label for a combo-box in the Advanced settings panel.
-				"Speak new text in Windows Terminal via:",
-			),
-			wxCtrlClass=nvdaControls.FeatureFlagCombo,
-			keyPath=["terminals", "wtStrategy"],
-			conf=config.conf,
-		)
-		self.bindHelpEvent("WtStrategy", self.wtStrategyCombo)
-		_hideUnsupported(
-			Feature.WINDOWS_CONSOLE,
-			self.keyboardSupportInLegacyCheckBox,
-			self.wtStrategyCombo.GetContainingSizer(),
 		)
 
 		# Translators: This is the label for a group of advanced options in the
@@ -4731,18 +4026,6 @@ class AdvancedPanelControls(
 		self.trimLeadingSilenceCheckBox.defaultValue = self._getDefaultValue(["speech", "trimLeadingSilence"])
 
 		# Translators: This is the label for a combo-box control in the
-		#  Advanced settings panel.
-		label = _("Use WASAPI for SAPI 4 audio output:")
-		self.useWASAPIForSAPI4Combo = speechGroup.addLabeledControl(
-			labelText=label,
-			wxCtrlClass=nvdaControls.FeatureFlagCombo,
-			keyPath=["speech", "useWASAPIForSAPI4"],
-			conf=config.conf,
-		)
-		self.bindHelpEvent("UseWASAPIForSAPI4", self.useWASAPIForSAPI4Combo)
-		_hideUnsupported(Feature.SAPI4, self.useWASAPIForSAPI4Combo.GetContainingSizer())
-
-		# Translators: This is the label for a combo-box control in the
 		# Advanced settings panel.
 		label = _("Use modern regular expression engine for speech dictionary entries:")
 		self.speechDictsUseModernRegexCombo: nvdaControls.FeatureFlagCombo = speechGroup.addLabeledControl(
@@ -4752,24 +4035,6 @@ class AdvancedPanelControls(
 			conf=config.conf,
 		)
 		self.bindHelpEvent("SpeechDictsUseModernRegex", self.speechDictsUseModernRegexCombo)
-
-		# Translators: This is the label for a group of advanced options in the
-		#  Advanced settings panel
-		label = _("Virtual Buffers")
-		vBufSizer = wx.StaticBoxSizer(wx.VERTICAL, self, label=label)
-		vBufGroup = guiHelper.BoxSizerHelper(vBufSizer, sizer=vBufSizer)
-		sHelper.addItem(vBufGroup)
-
-		self.loadChromeVBufWhenBusyCombo: nvdaControls.FeatureFlagCombo = vBufGroup.addLabeledControl(
-			labelText=_(
-				# Translators: This is the label for a combo-box in the Advanced settings panel.
-				"Load Chromium virtual buffer when document busy.",
-			),
-			wxCtrlClass=nvdaControls.FeatureFlagCombo,
-			keyPath=["virtualBuffers", "loadChromiumVBufOnBusyState"],
-			conf=config.conf,
-		)
-		_hideUnsupported(Feature.IACCESSIBLE, vBufSizer)
 
 		# Translators: This is the label for a group of advanced options in the
 		#  Advanced settings panel
@@ -4824,9 +4089,6 @@ class AdvancedPanelControls(
 
 		self.logCategories = [
 			"hwIo",
-			"MSAA",
-			"UIA",
-			"audioDucking",
 			"gui",
 			"louis",
 			"timeSinceInput",
@@ -4841,7 +4103,6 @@ class AdvancedPanelControls(
 			"remoteClient",
 			"externalPythonDependencies",
 			"bdDetect",
-			"magnifier",
 		]
 		# Translators: This is the label for a list in the
 		#  Advanced settings panel
@@ -4876,8 +4137,7 @@ class AdvancedPanelControls(
 		self.playErrorSoundCombo.SetSelection(config.conf["featureFlag"]["playErrorSound"])
 		self.playErrorSoundCombo.defaultValue = self._getDefaultValue(["featureFlag", "playErrorSound"])
 
-		if sys.platform != "win32":
-			self._keyRoute = keyRouteChoice.KeyRouteChoice(self, sHelper)
+		self._keyRoute = keyRouteChoice.KeyRouteChoice(self, sHelper)
 
 		# Translators: This is the label for a textfield in the
 		# advanced settings panel.
@@ -4920,69 +4180,42 @@ class AdvancedPanelControls(
 		return (
 			self._defaultsRestored
 			and self.scratchpadCheckBox.IsChecked() == self.scratchpadCheckBox.defaultValue
-			and (
-				self.selectiveUIAEventRegistrationCombo.GetSelection()
-				== self.selectiveUIAEventRegistrationCombo.defaultValue
-			)
-			and self.UIAInMSWordCombo.GetSelection() == self.UIAInMSWordCombo.defaultValue
-			and self.UIAInMSExcelCheckBox.IsChecked() == self.UIAInMSExcelCheckBox.defaultValue
-			and self.consoleCombo.GetSelection() == self.consoleCombo.defaultValue
-			and self.UIAInChromiumCombo.GetSelection() == self.UIAInChromiumCombo.defaultValue
-			and self.enhancedEventProcessingComboBox.isValueConfigSpecDefault()
 			and self.annotationsDetailsCheckBox.IsChecked() == self.annotationsDetailsCheckBox.defaultValue
 			and self.ariaDescCheckBox.IsChecked() == self.ariaDescCheckBox.defaultValue
 			and self.brailleLiveRegionsCombo.isValueConfigSpecDefault()
-			and self.keyboardSupportInLegacyCheckBox.IsChecked()
-			== self.keyboardSupportInLegacyCheckBox.defaultValue
 			and self.winConsoleSpeakPasswordsCheckBox.IsChecked()
 			== self.winConsoleSpeakPasswordsCheckBox.defaultValue
 			and self.diffAlgoCombo.GetSelection() == self.diffAlgoCombo.defaultValue
-			and self.wtStrategyCombo.isValueConfigSpecDefault()
 			and self.cancelExpiredFocusSpeechCombo.GetSelection()
 			== self.cancelExpiredFocusSpeechCombo.defaultValue
 			and self.trimLeadingSilenceCheckBox.IsChecked() == self.trimLeadingSilenceCheckBox.defaultValue
-			and self.useWASAPIForSAPI4Combo.isValueConfigSpecDefault()
 			and self.speechDictsUseModernRegexCombo.isValueConfigSpecDefault()
-			and self.loadChromeVBufWhenBusyCombo.isValueConfigSpecDefault()
 			and self.caretMoveTimeoutSpinControl.GetValue() == self.caretMoveTimeoutSpinControl.defaultValue
 			and self.reportTransparentColorCheckBox.GetValue()
 			== self.reportTransparentColorCheckBox.defaultValue
 			and set(self.logCategoriesList.CheckedItems) == set(self.logCategoriesList.defaultCheckedItems)
 			and self.playErrorSoundCombo.GetSelection() == self.playErrorSoundCombo.defaultValue
 			and self.textParagraphRegexEdit.GetValue() == self.textParagraphRegexEdit.defaultValue
-			and (sys.platform == "win32" or self._keyRoute.isDefault())
+			and self._keyRoute.isDefault()
 			and True  # reduce noise in diff when the list is extended.
 		)
 
 	def restoreToDefaults(self):
 		self.scratchpadCheckBox.SetValue(self.scratchpadCheckBox.defaultValue)
-		self.selectiveUIAEventRegistrationCombo.SetSelection(
-			self.selectiveUIAEventRegistrationCombo.defaultValue,
-		)
-		self.UIAInMSWordCombo.SetSelection(self.UIAInMSWordCombo.defaultValue)
-		self.UIAInMSExcelCheckBox.SetValue(self.UIAInMSExcelCheckBox.defaultValue)
-		self.consoleCombo.SetSelection(self.consoleCombo.defaultValue)
-		self.UIAInChromiumCombo.SetSelection(self.UIAInChromiumCombo.defaultValue)
-		self.enhancedEventProcessingComboBox.resetToConfigSpecDefault()
 		self.annotationsDetailsCheckBox.SetValue(self.annotationsDetailsCheckBox.defaultValue)
 		self.ariaDescCheckBox.SetValue(self.ariaDescCheckBox.defaultValue)
 		self.brailleLiveRegionsCombo.resetToConfigSpecDefault()
 		self.winConsoleSpeakPasswordsCheckBox.SetValue(self.winConsoleSpeakPasswordsCheckBox.defaultValue)
-		self.keyboardSupportInLegacyCheckBox.SetValue(self.keyboardSupportInLegacyCheckBox.defaultValue)
 		self.diffAlgoCombo.SetSelection(self.diffAlgoCombo.defaultValue)
-		self.wtStrategyCombo.resetToConfigSpecDefault()
 		self.cancelExpiredFocusSpeechCombo.SetSelection(self.cancelExpiredFocusSpeechCombo.defaultValue)
 		self.trimLeadingSilenceCheckBox.SetValue(self.trimLeadingSilenceCheckBox.defaultValue)
-		self.useWASAPIForSAPI4Combo.resetToConfigSpecDefault()
 		self.speechDictsUseModernRegexCombo.resetToConfigSpecDefault()
-		self.loadChromeVBufWhenBusyCombo.resetToConfigSpecDefault()
 		self.caretMoveTimeoutSpinControl.SetValue(self.caretMoveTimeoutSpinControl.defaultValue)
 		self.reportTransparentColorCheckBox.SetValue(self.reportTransparentColorCheckBox.defaultValue)
 		self.logCategoriesList.CheckedItems = self.logCategoriesList.defaultCheckedItems
 		self.playErrorSoundCombo.SetSelection(self.playErrorSoundCombo.defaultValue)
 		self.textParagraphRegexEdit.SetValue(self.textParagraphRegexEdit.defaultValue)
-		if sys.platform != "win32":
-			self._keyRoute.restoreToDefault()
+		self._keyRoute.restoreToDefault()
 		self._defaultsRestored = True
 
 	def onSave(self):
@@ -4990,32 +4223,17 @@ class AdvancedPanelControls(
 
 		shouldResetSynth = (
 			config.conf["speech"]["trimLeadingSilence"] != self.trimLeadingSilenceCheckBox.IsChecked()
-			or config.conf["speech"]["useWASAPIForSAPI4"]
-			!= self.useWASAPIForSAPI4Combo._getControlCurrentFlag()
 		)
 
 		config.conf["development"]["enableScratchpadDir"] = self.scratchpadCheckBox.IsChecked()
-		selectiveUIAEventRegistrationChoice = self.selectiveUIAEventRegistrationCombo.GetSelection()
-		config.conf["UIA"]["eventRegistration"] = self.selectiveUIAEventRegistrationVals[
-			selectiveUIAEventRegistrationChoice
-		]
-		config.conf["UIA"]["allowInMSWord"] = self.UIAInMSWordCombo.GetSelection()
-		config.conf["UIA"]["useInMSExcelWhenAvailable"] = self.UIAInMSExcelCheckBox.IsChecked()
-		consoleChoice = self.consoleCombo.GetSelection()
-		config.conf["UIA"]["winConsoleImplementation"] = self.consoleVals[consoleChoice]
 		config.conf["featureFlag"]["cancelExpiredFocusSpeech"] = (
 			self.cancelExpiredFocusSpeechCombo.GetSelection()
 		)
 		config.conf["speech"]["trimLeadingSilence"] = self.trimLeadingSilenceCheckBox.IsChecked()
-		self.useWASAPIForSAPI4Combo.saveCurrentValueToConf()
 		self.speechDictsUseModernRegexCombo.saveCurrentValueToConf()
-		config.conf["UIA"]["allowInChromium"] = self.UIAInChromiumCombo.GetSelection()
-		self.enhancedEventProcessingComboBox.saveCurrentValueToConf()
 		config.conf["terminals"]["speakPasswords"] = self.winConsoleSpeakPasswordsCheckBox.IsChecked()
-		config.conf["terminals"]["keyboardSupportInLegacy"] = self.keyboardSupportInLegacyCheckBox.IsChecked()
 		diffAlgoChoice = self.diffAlgoCombo.GetSelection()
 		config.conf["terminals"]["diffAlgo"] = self.diffAlgoVals[diffAlgoChoice]
-		self.wtStrategyCombo.saveCurrentValueToConf()
 		config.conf["editableText"]["caretMoveTimeoutMs"] = self.caretMoveTimeoutSpinControl.GetValue()
 		config.conf["documentFormatting"]["reportTransparentColor"] = (
 			self.reportTransparentColorCheckBox.IsChecked()
@@ -5023,14 +4241,12 @@ class AdvancedPanelControls(
 		config.conf["annotations"]["reportDetails"] = self.annotationsDetailsCheckBox.IsChecked()
 		config.conf["annotations"]["reportAriaDescription"] = self.ariaDescCheckBox.IsChecked()
 		self.brailleLiveRegionsCombo.saveCurrentValueToConf()
-		self.loadChromeVBufWhenBusyCombo.saveCurrentValueToConf()
 
 		for index, key in enumerate(self.logCategories):
 			config.conf["debugLog"][key] = self.logCategoriesList.IsChecked(index)
 		config.conf["featureFlag"]["playErrorSound"] = self.playErrorSoundCombo.GetSelection()
 		config.conf["virtualBuffers"]["textParagraphRegex"] = self.textParagraphRegexEdit.GetValue()
-		if sys.platform != "win32":
-			self._keyRoute.save()
+		self._keyRoute.save()
 
 		if shouldResetSynth:
 			currentSynth = getSynth()
@@ -5227,8 +4443,8 @@ class BrailleDisplaySelectionDialog(SettingsDialog):
 			choices=[],
 		)
 		self.bindHelpEvent("SelectBrailleDisplayAutoDetect", self.autoDetectList)
-		# Every driver it names reaches its display through a port.
-		_hideUnsupported(Feature.BRAILLE_PORTS, self.autoDetectList.GetContainingSizer())
+		# Port-based braille display detection is not yet wired to Linux serial/hidraw/BLE.
+		self.autoDetectList.GetContainingSizer().ShowItems(False)
 
 		# Translators: The label for a setting in braille settings to choose the connection port (if the selected braille display supports port selection).
 		portsLabelText = _("&Port:")
@@ -5255,9 +4471,7 @@ class BrailleDisplaySelectionDialog(SettingsDialog):
 	def updateBrailleDisplayLists(self):
 		driverList = [(braille.constants.AUTO_DISPLAY_NAME, self.getCurrentAutoDisplayDescription())]
 		driverList.extend(
-			driver
-			for driver in braille.display.getDisplayList()
-			if platformFeatures.isSupported(Feature.BRAILLE_PORTS) or driver[0] in _PORTLESS_DISPLAY_DRIVERS
+			driver for driver in braille.display.getDisplayList() if driver[0] in _PORTLESS_DISPLAY_DRIVERS
 		)
 		self.displayNames = [driver[0] for driver in driverList]
 		displayChoices = [driver[1] for driver in driverList]
@@ -6258,247 +5472,6 @@ class VisionProviderSubPanel_Wrapper(
 			self._providerSettings.onSave()
 
 
-class MagnifierPanel(SettingsPanel):
-	# Translators: This is the label for the magnifier settings panel.
-	title = _("Magnifier")
-	helpId = "MagnifierSettingsCategory"
-
-	def _applyCurrentSettingsToConfigAndRuntime(self):
-		"""Apply current control values to config and to the active magnifier instance."""
-		selectedZoom = self.zoomCtrl.GetValue()
-		selectedPanStep = self.panSpinCtrl.GetValue()
-		selectedFilter = list(Filter)[self.filterList.GetSelection()]
-		selectedMode = list(FullScreenMode)[self.trackingModeList.GetSelection()]
-
-		roundedZoom = magnifierConfig.roundZoomLevel(selectedZoom)
-		magnifierConfig.setZoomLevel(roundedZoom)
-		self.zoomCtrl.SetValue(roundedZoom)
-		magnifierConfig.setPanStep(selectedPanStep)
-		magnifierConfig.setFilter(selectedFilter)
-		magnifierConfig.setFullscreenMode(selectedMode)
-
-		for trackingType, checkBox in self._trackingTypeCheckBoxes.items():
-			magnifierConfig.setFollowState(trackingType, checkBox.GetValue())
-
-		magnifier = getMagnifier()
-		if magnifier:
-			magnifier.zoomLevel = roundedZoom
-			magnifier._panStep = selectedPanStep
-			magnifier.filterType = selectedFilter
-			if isinstance(magnifier, FullScreenMagnifier):
-				magnifier._fullscreenMode = selectedMode
-
-	def _onImmediateSettingChange(self, evt: wx.CommandEvent):
-		"""Handle immediate updates for non-enable magnifier settings."""
-		self._applyCurrentSettingsToConfigAndRuntime()
-		evt.Skip()
-
-	def makeSettings(
-		self,
-		settingsSizer: wx.BoxSizer,
-	):
-		sHelper = guiHelper.BoxSizerHelper(
-			self,
-			sizer=settingsSizer,
-		)
-
-		# General GROUP
-		# Translators: This is the label for a group of general magnifier options in the
-		# magnifier settings panel
-		generalGroupText = _("General")
-		generalGroupSizer = wx.StaticBoxSizer(wx.VERTICAL, self, label=generalGroupText)
-		generalGroupBox = generalGroupSizer.GetStaticBox()
-		generalGroup = guiHelper.BoxSizerHelper(generalGroupBox, sizer=generalGroupSizer)
-		sHelper.addItem(generalGroup)
-
-		# Enable the magnifier
-		# Translators: The label for a setting in magnifier settings to enable or disable the magnifier.
-		enableMagnifierText = _("&Enable magnifier (immediate effect)")
-		self._magnifierEnabledInitially = magnifierConfig.getEnabled()
-		self.enableMagnifierCheckBox = generalGroup.addItem(
-			wx.CheckBox(generalGroupBox, label=enableMagnifierText),
-		)
-		self.bindHelpEvent(
-			"MagnifierEnable",
-			self.enableMagnifierCheckBox,
-		)
-		self.enableMagnifierCheckBox.Bind(wx.EVT_CHECKBOX, self.onEnableMagnifierChange)
-		self.enableMagnifierCheckBox.SetValue(self._magnifierEnabledInitially)
-
-		# Zoom SETTINGS
-		# Translators: The label for a setting in magnifier settings to select the zoom level.
-		zoomLabelText = _("&Zoom (%):")
-
-		self.zoomCtrl = generalGroup.addLabeledControl(
-			zoomLabelText,
-			wx.SpinCtrl,
-			min=magnifierConfig.ZoomLevel.MIN_ZOOM,
-			max=magnifierConfig.ZoomLevel.MAX_ZOOM,
-		)
-		self.zoomCtrl.SetIncrement(magnifierConfig.ZoomLevel.STEP_FACTOR)
-		self.bindHelpEvent(
-			"MagnifierZoom",
-			self.zoomCtrl,
-		)
-
-		# Set value from config
-		zoomLevel = magnifierConfig.getZoomLevel()
-		self._zoomInitially = zoomLevel
-		self.zoomCtrl.SetValue(zoomLevel)
-		self.zoomCtrl.Bind(wx.EVT_SPINCTRL, self._onImmediateSettingChange)
-
-		# Filter SETTINGS
-		# Translators: The label for a setting in magnifier settings to select the filter
-		filterLabelText = _("Color f&ilter:")
-		filterChoices = [f.displayString for f in Filter]
-		self.filterList = generalGroup.addLabeledControl(
-			filterLabelText,
-			wx.Choice,
-			choices=filterChoices,
-		)
-		self.bindHelpEvent("MagnifierFilter", self.filterList)
-
-		# Set value from config
-		filterValue = magnifierConfig.getFilter()
-		self._filterInitially = filterValue
-		self.filterList.SetSelection(list(Filter).index(filterValue))
-		self.filterList.Bind(wx.EVT_CHOICE, self._onImmediateSettingChange)
-
-		# Panning SETTINGS
-		# Translators: The label for a setting in magnifier settings to select the pan step size (in percentage).
-		panStepSizeLabelText = _("&Panning step size (%):")
-
-		self.panSpinCtrl = generalGroup.addLabeledControl(
-			panStepSizeLabelText,
-			wx.SpinCtrl,
-			min=1,
-			max=100,
-		)
-		self.bindHelpEvent(
-			"MagnifierPanningStepSize",
-			self.panSpinCtrl,
-		)
-
-		# Set value from config
-		panStep = magnifierConfig.getPanStep()
-		self._panStepInitially = panStep
-		self.panSpinCtrl.SetValue(panStep)
-		self.panSpinCtrl.Bind(wx.EVT_SPINCTRL, self._onImmediateSettingChange)
-		self.panSpinCtrl.Bind(wx.EVT_TEXT, self._onImmediateSettingChange)
-
-		# Tracking GROUP
-		# Translators: This is the label for a group of tracking options in the magnifier settings panel
-		trackingGroupText = _("Tracking")
-		trackingGroupSizer = wx.StaticBoxSizer(wx.VERTICAL, self, label=trackingGroupText)
-		trackingGroupBox = trackingGroupSizer.GetStaticBox()
-		trackingGroup = guiHelper.BoxSizerHelper(trackingGroupBox, sizer=trackingGroupSizer)
-		sHelper.addItem(trackingGroup)
-
-		_trackingTypeLabels: dict[MagnifierTrackingType, tuple[str, str]] = {
-			# Translators: The label for a setting in magnifier settings to select whether the magnifier view should follow the mouse
-			MagnifierTrackingType.MOUSE: (_("Follow &mouse"), "MagnifierFollowMouse"),
-			# Translators: The label for a setting in magnifier settings to select whether the magnifier view should follow the system focus
-			MagnifierTrackingType.SYSTEM_FOCUS: (_("Follow &system focus"), "MagnifierFollowSystemFocus"),
-			# Translators: The label for a setting in magnifier settings to select whether the magnifier view should follow the review cursor
-			MagnifierTrackingType.REVIEW: (_("Follow &review cursor"), "MagnifierFollowReviewCursor"),
-			MagnifierTrackingType.NAVIGATOR_OBJECT: (
-				# Translators: The label for a setting in magnifier settings to select whether the magnifier view should follow the navigator object
-				_("Follow &navigator object"),
-				"MagnifierFollowNavigatorObject",
-			),
-		}
-		self._trackingTypeCheckBoxes: dict[MagnifierTrackingType, wx.CheckBox] = {}
-		self._trackingTypeInitially: dict[MagnifierTrackingType, bool] = {}
-		for trackingType, (label, helpId) in _trackingTypeLabels.items():
-			checkBox = trackingGroup.addItem(wx.CheckBox(trackingGroupBox, label=label))
-			self.bindHelpEvent(helpId, checkBox)
-			followState = magnifierConfig.getFollowState(trackingType)
-			self._trackingTypeInitially[trackingType] = followState
-			checkBox.SetValue(followState)
-			checkBox.Bind(wx.EVT_CHECKBOX, self._onImmediateSettingChange)
-			self._trackingTypeCheckBoxes[trackingType] = checkBox
-
-		# Tracking MODE SETTINGS
-		# Translators: The label for a setting in magnifier settings to select the tracking mode
-		trackingModeLabelText = _("&Tracking mode:")
-		trackingModeChoices = [mode.displayString for mode in FullScreenMode]
-		self.trackingModeList = trackingGroup.addLabeledControl(
-			trackingModeLabelText,
-			wx.Choice,
-			choices=trackingModeChoices,
-		)
-		self.bindHelpEvent(
-			"MagnifierTrackingModeSetting",
-			self.trackingModeList,
-		)
-
-		# Set value from config
-		trackingMode = magnifierConfig.getFullscreenMode()
-		self._trackingModeInitially = trackingMode
-		self.trackingModeList.SetSelection(list(FullScreenMode).index(trackingMode))
-		self.trackingModeList.Bind(wx.EVT_CHOICE, self._onImmediateSettingChange)
-
-	def onSave(self):
-		"""Save the current selections to config."""
-		magnifierConfig.setEnabled(self.enableMagnifierCheckBox.GetValue())
-		self._magnifierEnabledInitially = self.enableMagnifierCheckBox.GetValue()
-		self._applyCurrentSettingsToConfigAndRuntime()
-
-		selectedZoom = self.zoomCtrl.GetValue()
-		selectedPanStep = self.panSpinCtrl.GetValue()
-		selectedFilter = list(Filter)[self.filterList.GetSelection()]
-		selectedMode = list(FullScreenMode)[self.trackingModeList.GetSelection()]
-
-		roundedZoom = magnifierConfig.roundZoomLevel(selectedZoom)
-		self._zoomInitially = roundedZoom
-		self._panStepInitially = selectedPanStep
-		self._filterInitially = selectedFilter
-		self._trackingModeInitially = selectedMode
-		for trackingType, checkBox in self._trackingTypeCheckBoxes.items():
-			shouldFollow = checkBox.GetValue()
-			self._trackingTypeInitially[trackingType] = shouldFollow
-
-	def onDiscard(self):
-		"""Restore magnifier state from original settings from config."""
-		magnifierConfig.setZoomLevel(self._zoomInitially)
-		magnifierConfig.setPanStep(self._panStepInitially)
-		magnifierConfig.setFilter(self._filterInitially)
-		magnifierConfig.setFullscreenMode(self._trackingModeInitially)
-		for trackingType, state in self._trackingTypeInitially.items():
-			magnifierConfig.setFollowState(trackingType, state)
-
-		magnifier = getMagnifier()
-		if magnifier:
-			magnifier.zoomLevel = self._zoomInitially
-			magnifier._panStep = self._panStepInitially
-			magnifier.filterType = self._filterInitially
-			if isinstance(magnifier, FullScreenMagnifier):
-				magnifier._fullscreenMode = self._trackingModeInitially
-
-		if self._magnifierEnabledInitially != magnifierConfig.getEnabled():
-			toggleMagnifier()
-			self.enableMagnifierCheckBox.SetValue(self._magnifierEnabledInitially)
-
-	def onEnableMagnifierChange(self, evt: wx.CommandEvent):
-		"""Enable magnifier immediately when the checkbox is toggled, and update the checkbox state if there is an error enabling the magnifier."""
-		requestedEnabled = evt.IsChecked()
-		currentEnabled = magnifierConfig.getEnabled()
-		if requestedEnabled != currentEnabled:
-			# Enabling from settings is a GUI action, so present start failures in a message box.
-			toggleMagnifier(onStartError=self._showMagnifierStartError)
-			self.enableMagnifierCheckBox.SetValue(magnifierConfig.getEnabled())
-
-	def _showMagnifierStartError(self, message: str):
-		"""Show a magnifier start failure in a message box, since enabling from settings is a GUI action."""
-		gui.messageBox(
-			message,
-			# Translators: The title of an error message box shown when the magnifier fails to start.
-			_("Magnifier"),
-			wx.OK | wx.ICON_ERROR,
-			self,
-		)
-
-
 class PrivacyAndSecuritySettingsPanel(SettingsPanel):
 	# Translators: The title of the privacy and security category in NVDA's settings.
 	title = _("Privacy and Security")
@@ -6599,7 +5572,6 @@ class PrivacyAndSecuritySettingsPanel(SettingsPanel):
 		# Translators: name of a grouping in Privacy and Security settings
 		# which contains miscellaneous settings.
 		generalSizer = wx.StaticBoxSizer(wx.VERTICAL, self, label=_("General"))
-		generalBox = generalSizer.GetStaticBox()
 		generalGroup = guiHelper.BoxSizerHelper(self, sizer=generalSizer)
 		sHelper.addItem(generalGroup)
 
@@ -6625,17 +5597,6 @@ class PrivacyAndSecuritySettingsPanel(SettingsPanel):
 		except StopIteration:
 			log.debugWarning("Could not set log level list to current log level")
 		self._savedLogLevel = self._getSelectedLogLevel()
-
-		self._allowUsageStatsCheckBox: wx.CheckBox = generalGroup.addItem(
-			# Translators: The label of a checkbox in privacy and security settings to toggle allowing of usage stats gathering
-			wx.CheckBox(generalBox, label=_("Allow NV Access to gather NVDA usage statistics")),
-		)
-		self.bindHelpEvent("GeneralSettingsGatherUsageStats", self._allowUsageStatsCheckBox)
-		self._allowUsageStatsCheckBox.Value = config.conf["update"]["allowUsageStats"]
-		if not updateCheck:
-			self._allowUsageStatsCheckBox.Value = False
-			self._allowUsageStatsCheckBox.Disable()
-		_hideUnsupported(Feature.UPDATE_CHECK, self._allowUsageStatsCheckBox)
 
 	def onDiscard(self):
 		# Restore screen curtain state and setting to the most recently saved baseline,
@@ -6670,10 +5631,6 @@ class PrivacyAndSecuritySettingsPanel(SettingsPanel):
 				config.conf["general"]["loggingLevel"] = logging.getLevelName(selectedLogLevel)
 				logHandler.setLogLevelFromConfig()
 				self._savedLogLevel = selectedLogLevel
-
-		if updateCheck:
-			config.conf["update"]["allowUsageStats"] = self._allowUsageStatsCheckBox.IsChecked()
-			# updateCheck queries this value whenever checking for updates, so there's no need to restart it
 
 		if screenCurtain.screenCurtain is not None:
 			self._cachedScreenCurtainConfigEnabled = screenCurtain.screenCurtain.settings["enabled"]
@@ -6745,7 +5702,6 @@ This is set when the currently edited configuration profile is determined and re
 This can be used by an AppModule for NVDA to identify and announce
 changes in the name of the edited configuration profile when categories are changed"""
 NvdaSettingsDialogActiveConfigProfile = None
-NvdaSettingsDialogWindowHandle = None
 
 
 class NVDASettingsDialog(MultiCategorySettingsDialog):
@@ -6756,45 +5712,27 @@ class NVDASettingsDialog(MultiCategorySettingsDialog):
 		SpeechSettingsPanel,
 		BrailleSettingsPanel,
 		AudioPanel,
+		SoundThemesPanel,
 		PrivacyAndSecuritySettingsPanel,
 		VisionSettingsPanel,
-		MagnifierPanel,
 		KeyboardSettingsPanel,
 		MouseSettingsPanel,
 		ReviewCursorPanel,
-		InputCompositionPanel,
 		ObjectPresentationPanel,
 		BrowseModePanel,
 		DocumentFormattingPanel,
 		DocumentNavigationPanel,
 		RemoteSettingsPanel,
 	]
-	if sys.platform != "win32":
-		categoryClasses.insert(categoryClasses.index(AudioPanel) + 1, SoundThemesPanel)
-	# The whole of each of these panels is a feature some platforms lack. Visual Highlight is the only
-	# vision enhancement provider NVDA comes with.
-	for panel, feature in (
-		(VisionSettingsPanel, Feature.VISUAL_HIGHLIGHT),
-		(MagnifierPanel, Feature.MAGNIFIER),
-		(InputCompositionPanel, Feature.INPUT_COMPOSITION),
-	):
-		if not platformFeatures.isSupported(feature):
-			categoryClasses.remove(panel)
-	del panel, feature
-	# #19634: the desktop heap on the secure desktop is quite restrictive.
-	# The math settings panel contains many controls,
-	# none of which are particularly relevant when running on the secure desktop.
-	# Exclude this panel to try and avoid exhausting the desktop heap.
+	# Visual Highlight is the only vision enhancement provider Linda comes with.
+	if not platformFeatures.isSupported(Feature.VISUAL_HIGHLIGHT):
+		categoryClasses.remove(VisionSettingsPanel)
 	if not isRunningOnSecureDesktop():
 		categoryClasses.append(MathSettingsPanel)
 	# In secure mode, add-on update is disabled, so AddonStorePanel should not appear since it only contains
 	# add-on update related controls.
 	if not globalVars.appArgs.secure:
 		categoryClasses.append(AddonStorePanel)
-	if touchHandler.touchSupported():
-		categoryClasses.append(TouchInteractionPanel)
-	if winVersion.isUwpOcrAvailable():
-		categoryClasses.append(UwpOcrPanel)
 	# And finally the Advanced panel which should always be last.
 	if not globalVars.appArgs.secure:
 		categoryClasses.append(AdvancedPanel)
@@ -6803,8 +5741,6 @@ class NVDASettingsDialog(MultiCategorySettingsDialog):
 		# Ensure that after the settings dialog is created the name is set correctly
 		super().makeSettings(settingsSizer)
 		self._doOnCategoryChange()
-		global NvdaSettingsDialogWindowHandle
-		NvdaSettingsDialogWindowHandle = self.GetHandle()
 
 	def _doOnCategoryChange(self):
 		global NvdaSettingsDialogActiveConfigProfile
@@ -6835,9 +5771,8 @@ class NVDASettingsDialog(MultiCategorySettingsDialog):
 		self._doOnCategoryChange()
 
 	def Destroy(self):
-		global NvdaSettingsDialogActiveConfigProfile, NvdaSettingsDialogWindowHandle
+		global NvdaSettingsDialogActiveConfigProfile
 		NvdaSettingsDialogActiveConfigProfile = None
-		NvdaSettingsDialogWindowHandle = None
 		super().Destroy()
 
 
@@ -7172,11 +6107,3 @@ def _isResponseAddonStoreCacheHash(response: requests.Response) -> bool:
 	# While the NV Access Add-on Store cache hash is a git commit hash as a string, other implementations may use a different format.
 	# Therefore, we only check if the data is a non-empty string.
 	return isinstance(data, str) and bool(data)
-
-
-def _isResponseUpdateMetadata(response: requests.Response) -> bool:
-	try:
-		updateCheck.UpdateInfo.parseUpdateCheckResponse(response.text)
-	except Exception:  # noqa: BLE001
-		return False
-	return True

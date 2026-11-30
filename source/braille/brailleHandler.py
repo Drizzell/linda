@@ -6,9 +6,7 @@
 from __future__ import annotations
 
 import contextlib
-import ctypes.wintypes
 import itertools
-import sys
 import threading
 import time
 from typing import (
@@ -22,7 +20,6 @@ import brailleTables
 import brailleViewer
 import config
 import controlTypes
-import easeOfAccess
 import extensionPoints
 import gui
 import hwIo
@@ -30,8 +27,6 @@ import inputCore
 import keyboardHandler
 import louisHelper
 import queueHandler
-import winBindings.kernel32
-import winKernel
 import wx
 from config.configFlags import (
 	BrailleMode,
@@ -39,9 +34,9 @@ from config.configFlags import (
 	TetherTo,
 )
 from gui.guiHelper import wxCallOnMain
+from linuxPlatform.ioThread import WaitableTimer
 from logHandler import log
 from utils.security import objectBelowLockScreenAndWindowsIsLocked, post_sessionLockStateChanged
-from winAPI.secureDesktop import post_secureDesktopStateChange
 
 if TYPE_CHECKING:
 	from NVDAObjects import NVDAObject
@@ -78,9 +73,6 @@ from .regions.base import TextRegion
 from .regions.NVDAObject import NVDAObjectRegion
 from .regions.textInfo import TextInfoRegion
 from .regions.focus import getFocusContextRegions, getFocusRegions
-
-if sys.platform != "win32":
-	from linuxPlatform.ioThread import WaitableTimer
 
 FALLBACK_TABLE = config.conf.getConfigValidation(("braille", "translationTable")).default
 """Table to use if the output table configuration is invalid."""
@@ -157,13 +149,9 @@ class BrailleHandler(baseObject.AutoPropertyObject):
 		self._rawText = ""
 
 		self.queuedWriteLock = threading.Lock()
-		if sys.platform == "win32":
-			self.ackTimerHandle = winKernel.createWaitableTimer()
-		else:
-			self.ackTimerHandle = WaitableTimer()
+		self.ackTimerHandle = WaitableTimer()
 
 		post_sessionLockStateChanged.register(self._onSessionLockStateChanged)
-		post_secureDesktopStateChange.register(self._onSecureDesktopStateChanged)
 		brailleViewer.postBrailleViewerToolToggledAction.register(self._onBrailleViewerChangedState)
 
 		# between speech and braille
@@ -188,19 +176,12 @@ class BrailleHandler(baseObject.AutoPropertyObject):
 			self._cursorBlinkTimer = None
 		self.autoScroll(enable=False)
 		config.post_configProfileSwitch.unregister(self.handlePostConfigProfileSwitch)
-		post_secureDesktopStateChange.unregister(self._onSecureDesktopStateChanged)
 		post_sessionLockStateChanged.unregister(self._onSessionLockStateChanged)
 		if self.display:
 			self.display.terminate()
 			self.display = None
-		if self.ackTimerHandle and sys.platform != "win32":
-			# A Linux timer is a Python object, with no kernel handle to close.
-			self.ackTimerHandle.close()
-			self.ackTimerHandle = None
 		if self.ackTimerHandle:
-			if not winBindings.kernel32.CancelWaitableTimer(self.ackTimerHandle):
-				raise ctypes.WinError()
-			winKernel.closeHandle(self.ackTimerHandle)
+			self.ackTimerHandle.close()
 			self.ackTimerHandle = None
 		louisHelper.terminate()
 
@@ -208,46 +189,10 @@ class BrailleHandler(baseObject.AutoPropertyObject):
 		"""Clear the braille buffers and update the braille display."""
 		self.autoScroll(enable=False)
 		self.mainBuffer.clear()
-		if sys.platform != "win32":
-			self._regionsPendingUpdate.clear()
+		self._regionsPendingUpdate.clear()
 		if self.buffer is self.messageBuffer:
 			self._dismissMessage(False)
 		self.update()
-
-	def _onSecureDesktopStateChanged(self, isSecureDesktop: bool):
-		self.autoScroll(enable=False)
-		self.mainBuffer.clear()
-		if not easeOfAccess.isRegistered():
-			if isSecureDesktop:
-				log.warning("Not disabling braille because not registered in ease of access")
-			return
-		if isSecureDesktop:
-			self._disableDetection()  # Does nothing when detection inactive
-			if self.display:
-				# Suppress setting the display with empty cells when terminating it.
-				self.display._suppressDisplayClear = True
-			self.update()
-			self.setDisplayByName(NO_BRAILLE_DISPLAY_NAME, isFallback=True)
-		else:
-			# An ordinary desktop switch (e.g. in a Remote Desktop session) is also reported here.
-			# Only restore braille if the display differs from the last requested one, i.e. it was
-			# replaced by the secure desktop fallback.
-			currentDisplayName = self.display.name if self.display is not None else None
-			if currentDisplayName == self._lastRequestedDisplayName:
-				return
-			configured = config.conf["braille"]["display"]
-			if configured == AUTO_DISPLAY_NAME:
-				lastRequested = (self._lastRequestedDisplayName, self._lastRequestedDeviceMatch)
-				preferredDevice: bdDetect.DriverAndDeviceMatch | None = (
-					lastRequested if all(lastRequested) else None
-				)
-				self._enableDetection(preferredDevice=preferredDevice)
-			else:
-				# Note, this is executed on the main thread and can take some time for slower drivers.
-				self.setDisplayByName(
-					configured,
-					isFallback=True,  # Don't write to config
-				)
 
 	def _onSessionLockStateChanged(self, isNowLocked: bool):
 		"""Clear the braille buffers and update the braille display to prevent leaking potentially sensitive information from a locked session.
@@ -321,8 +266,7 @@ class BrailleHandler(baseObject.AutoPropertyObject):
 			return
 		self._tether = tether
 		self.mainBuffer.clear()
-		if sys.platform != "win32":
-			self._regionsPendingUpdate.clear()
+		self._regionsPendingUpdate.clear()
 
 	def _get_shouldAutoTether(self) -> bool:
 		return self.enabled and config.conf["braille"]["tetherTo"] == TetherTo.AUTO.value
@@ -820,8 +764,7 @@ class BrailleHandler(baseObject.AutoPropertyObject):
 	def _doNewObject(self, regions):
 		self.autoScroll(enable=False)
 		self.mainBuffer.clear()
-		if sys.platform != "win32":
-			self._regionsPendingUpdate.clear()
+		self._regionsPendingUpdate.clear()
 		focusToHardLeftSet = False
 		for region in regions:
 			if (

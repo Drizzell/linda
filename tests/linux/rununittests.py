@@ -236,20 +236,6 @@ def candidateModules(top: Path, directory: Path) -> Iterator[str]:
 			yield ".".join((*parts, entry[:-3]))
 
 
-def _oneCoreStandIn() -> types.ModuleType:
-	module = types.ModuleType("synthDrivers.oneCore")
-
-	class SynthDriver:
-		name = "oneCore"
-
-		@classmethod
-		def check(cls) -> bool:
-			return False
-
-	module.SynthDriver = SynthDriver
-	return module
-
-
 @dataclass(frozen=True)
 class StandIn:
 	"""Takes the place of a module of NVDA's that cannot be imported on Linux, while a test module that
@@ -262,17 +248,7 @@ class StandIn:
 	reason: str
 
 
-STAND_INS: dict[str, StandIn] = {
-	"tests.unit.test_synthDriverHandler": StandIn(
-		"synthDrivers.oneCore",
-		Expectation("ModuleNotFoundError", "winreg"),
-		_oneCoreStandIn,
-		"The OneCore driver imports winreg, which Linux never provides. The test module imports its "
-		"SynthDriver at module level, and uses it only in the two tests that skip unless "
-		"SynthDriver.check() is true; the stand-in's check() answers False, as there is no OneCore "
-		"speech on Linux.",
-	),
-}
+STAND_INS: dict[str, StandIn] = {}
 
 
 @contextlib.contextmanager

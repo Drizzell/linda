@@ -34,3 +34,12 @@ def replaceDurably(source: str, target: str) -> None:
 			raise
 	finally:
 		os.close(directory)
+
+
+def startfile(filepath: str | os.PathLike[str], operation: str | None = None) -> None:
+	"""Open filepath or URL with the desktop's default application, without waiting."""
+	from linuxPlatform import NoLinuxImplementation, xdg
+
+	if operation not in (None, "open"):
+		raise NoLinuxImplementation(f"startfile(operation={operation!r})")
+	xdg.openWithDefaultApplication(os.fspath(filepath))

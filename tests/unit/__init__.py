@@ -21,44 +21,24 @@ UNIT_DIR = os.path.dirname(os.path.abspath(__file__))
 TOP_DIR = os.path.dirname(os.path.dirname(UNIT_DIR))
 # The path to the NVDA "source" directory.
 SOURCE_DIR = os.path.join(TOP_DIR, "source")
-import sys
+import shutil
+import tempfile
 
-if sys.platform != "win32":
-	from linuxPlatform import bootstrap
+from linuxPlatform import bootstrap
 
-	bootstrap.install()
+bootstrap.install()
 
-# Apply several monkey patches to comtypes to make sure that it would search for generated interfaces
-# rather than creating them on the fly. Also stop module being never than typelib error, seen when
-# virtual environment has been created under different version of Windows than the one used for unit tests.
-# Suppress Flake8 warning E402 (module import not at top of file) as this cannot be imported until source
-# directory is appended to python path.
-import monkeyPatches.comtypesMonkeyPatches
-
-if sys.platform == "win32":
-	monkeyPatches.comtypesMonkeyPatches.replace_check_version()
-	monkeyPatches.comtypesMonkeyPatches.appendComInterfacesToGenSearchPath()
 import globalVars  # noqa: I001
 
 
 # Tell NvDA where its application directory is
 globalVars.appDir = SOURCE_DIR
 
-# Set options normally taken from the command line.
-# The path from which to load a configuration file.
-# Ideally, this would be an in-memory, default configuration.
-# However, config currently requires a path.
-# We use the unit test directory, since we want a clean config.
-globalVars.appArgs.configPath = UNIT_DIR
-if sys.platform != "win32":
-	import shutil
-	import tempfile
-
-	# Nothing may be written under tests/unit at run time: runs share the checkout, which may be read-only.
-	_configDir = tempfile.TemporaryDirectory(prefix="nvda-unit-config-")
-	globalVars.appArgs.configPath = _configDir.name
-	# test_louisHelper reads its custom tables from the configuration directory.
-	shutil.copytree(os.path.join(UNIT_DIR, "brailleTables"), os.path.join(_configDir.name, "brailleTables"))
+# Nothing may be written under tests/unit at run time: runs share the checkout, which may be read-only.
+_configDir = tempfile.TemporaryDirectory(prefix="nvda-unit-config-")
+globalVars.appArgs.configPath = _configDir.name
+# test_louisHelper reads its custom tables from the configuration directory.
+shutil.copytree(os.path.join(UNIT_DIR, "brailleTables"), os.path.join(_configDir.name, "brailleTables"))
 globalVars.appArgs.disableAddons = True
 
 
@@ -149,13 +129,6 @@ braille.input.initialize()
 # Make sure there's no blinking cursor as that relies on wx
 config.conf["braille"]["cursorBlink"] = False
 
-# textutils tests need uniscribe in NVDAHelper local lib
-import ctypes  # noqa: I001
-import NVDAHelper
-import NVDAState
-
-if sys.platform == "win32":
-	NVDAHelper.localLib = ctypes.cdll.LoadLibrary(NVDAState.ReadPaths.nvdaHelperLocalDll)
 # The focus and navigator objects need to be initialized to something.
 from .objectProvider import PlaceholderNVDAObject, NVDAObjectWithRole  # noqa: F401, I001
 

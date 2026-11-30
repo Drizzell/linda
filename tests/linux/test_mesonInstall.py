@@ -198,7 +198,7 @@ def test_everyModuleIsCompiledForTheInstalledPath(installed: Installed):
 	"""The program runs with -B from a directory it cannot write, so a module without its compiled
 	file would be compiled on every start. Each is checked by hash alone and names its installed path."""
 	modules = sorted(installed.appDir.rglob("*.py"))
-	assert len(modules) > 600
+	assert len(modules) > 400
 	uncompiled = [
 		str(module.relative_to(installed.appDir))
 		for module in modules

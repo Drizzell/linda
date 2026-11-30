@@ -1,8 +1,7 @@
-"""The Linux platform layer under NVDA's upstream code.
+"""The Linux platform layer under Linda.
 
 Nothing in this package may be imported before linuxPlatform.bootstrap.install() has run,
-apart from bootstrap itself, what is defined here, and windowsOnly, which upstream modules import on
-every platform and which on Windows imports nothing else from this package.
+apart from bootstrap itself and what is defined here.
 """
 
 import sys

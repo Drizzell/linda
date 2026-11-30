@@ -297,7 +297,7 @@ def workloadScript(iterations: int) -> str:
 
 def buildLibrary(out: Path, mode: str = "release") -> Path:
 	done = subprocess.run(
-		["bash", str(BUILD), str(harness.ROOT / "nvdaHelper"), str(out), mode],
+		["bash", str(BUILD), str(out), mode],
 		capture_output=True,
 		text=True,
 		timeout=BUILD_BOUND,

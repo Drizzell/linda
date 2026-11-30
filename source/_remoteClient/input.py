@@ -4,8 +4,6 @@
 # This file may be used under the terms of the GNU General Public License, version 2 or later, as modified by the NVDA license.
 # For full terms and any additional permissions, see the NVDA license file: https://github.com/nvaccess/nvda/blob/master/copying.txt
 
-import ctypes
-import sys
 from enum import IntEnum
 
 import api
@@ -16,7 +14,6 @@ import braille.input.gesture
 import globalPluginHandler
 import scriptHandler
 import vision
-from winBindings import user32
 
 
 class VKMapType(IntEnum):
@@ -136,20 +133,6 @@ def sendKey(vk: int | None = None, scan: int | None = None, extended: bool = Fal
 	:param extended: Whether this is an extended key, defaults to False
 	:param pressed: ``True`` if key pressed; ``False`` if released, defaults to True
 	"""
-	if sys.platform != "win32":
-		from linuxPlatform import inputHook
+	from linuxPlatform import inputHook
 
-		inputHook.typeKey(vk, bool(extended), not pressed, scan)
-		return
-	input = user32.INPUT()
-	input.ii.ki.wVk = vk
-	if scan:
-		input.ii.ki.wScan = scan
-	else:  # No scancode provided, try to get one
-		input.ii.ki.wScan = user32.MapVirtualKey(vk, VKMapType.VK_TO_VSC)
-	if not pressed:
-		input.ii.ki.dwFlags |= user32.KEYEVENTF.KEYUP
-	if extended:
-		input.ii.ki.dwFlags |= user32.KEYEVENTF.EXTENDEDKEY
-	input.type = user32.INPUT_TYPE.KEYBOARD
-	user32.SendInput(1, ctypes.byref(input), ctypes.sizeof(user32.INPUT))
+	inputHook.typeKey(vk, bool(extended), not pressed, scan)

@@ -7,18 +7,14 @@
 """Utilities and classes to manage logging in NVDA"""
 
 import os  # noqa: I001
-import ctypes
 import sys
 import threading
 import warnings
 import logging
 import inspect
-import winsound
 import traceback
 from types import FunctionType, TracebackType
 import globalVars
-import winBindings.kernel32
-import winKernel
 import buildVersion
 from typing import (
 	Any,
@@ -28,25 +24,15 @@ from typing import (
 	TYPE_CHECKING,
 )
 import exceptions
-import RPCConstants
 import NVDAState
 from NVDAState import WritePaths
-
-if sys.platform != "win32":
-	from linuxPlatform import logSupport
+from linuxPlatform import logSupport
 
 
 if TYPE_CHECKING:
 	import extensionPoints
 
 
-ERROR_INVALID_WINDOW_HANDLE = 1400
-ERROR_TIMEOUT = 1460
-EPT_S_NOT_REGISTERED = 1753
-E_ACCESSDENIED = -2147024891
-CO_E_OBJNOTCONNECTED = -2147220995
-EVENT_E_ALL_SUBSCRIBERS_FAILED = -2147220991
-LOAD_WITH_ALTERED_SEARCH_PATH = 0x8
 _NVDA_CODE_PATH = os.path.dirname(__file__)
 """Store path in which NVDA code is placed.
 We cannot use `globalVars.appDir`, since for binary builds it points to the directory with NVDA binaries,
@@ -338,8 +324,6 @@ class Logger(logging.Logger):
 		Normally, it will be logged at level "ERROR".
 		However, certain exceptions which aren't considered errors (or aren't errors that we can fix) are expected and will therefore be logged at a lower level.
 		"""
-		import comtypes
-
 		if exc_info is True:
 			exc_info = sys.exc_info()
 		if isinstance(exc_info, tuple):
@@ -347,36 +331,7 @@ class Logger(logging.Logger):
 		else:
 			exc = exc_info
 
-		if (
-			(
-				isinstance(exc, WindowsError)
-				and exc.winerror
-				in (
-					ERROR_INVALID_WINDOW_HANDLE,
-					ERROR_TIMEOUT,
-					RPCConstants.RPC.S_SERVER_UNAVAILABLE,
-					RPCConstants.RPC.S_CALL_FAILED_DNE,
-					EPT_S_NOT_REGISTERED,
-					RPCConstants.RPC.E_CALL_CANCELED,
-				)
-			)
-			or (
-				isinstance(exc, comtypes.COMError)
-				and (
-					exc.hresult
-					in (
-						E_ACCESSDENIED,
-						CO_E_OBJNOTCONNECTED,
-						EVENT_E_ALL_SUBSCRIBERS_FAILED,
-						RPCConstants.RPC.E_CALL_REJECTED,
-						RPCConstants.RPC.E_CALL_CANCELED,
-						RPCConstants.RPC.E_DISCONNECTED,
-					)
-					or exc.hresult & 0xFFFF == RPCConstants.RPC.S_SERVER_UNAVAILABLE
-				)
-			)
-			or isinstance(exc, exceptions.CallCancelled)
-		):
+		if isinstance(exc, exceptions.CallCancelled):
 			level = self.DEBUGWARNING
 		else:
 			level = self.ERROR
@@ -426,51 +381,16 @@ class Logger(logging.Logger):
 			return fragment
 
 
-class RemoteHandler(logging.Handler):
-	def __init__(self):
-		import winBindings.kernel32
-
-		h = winBindings.kernel32.LoadLibraryEx(
-			NVDAState.ReadPaths.nvdaHelperRemoteDll,
-			0,
-			# Using an altered search path is necessary here
-			# As NVDAHelperRemote needs to locate dependent dlls in the same directory
-			# such as IAccessible2proxy.dll.
-			winKernel.LOAD_WITH_ALTERED_SEARCH_PATH,
-		)
-		self._remoteLib = ctypes.CDLL("nvdaHelperRemote", handle=h)
-		logging.Handler.__init__(self)
-
-	def emit(self, record):
-		msg = self.format(record)
-		try:
-			self._remoteLib.nvdaControllerInternal_logMessage(record.levelno, globalVars.appPid, msg)
-		except OSError:
-			pass
-
-
 class FileHandler(logging.FileHandler):
 	def handle(self, record):
-		if sys.platform != "win32":
-			# CRITICAL's sound on Windows is the system's own beep, a second route to the speakers
-			# that Linux does not take, so on Linux it has none.
-			if logging.ERROR <= record.levelno < logging.CRITICAL and shouldPlayErrorSound():
-				logSupport.requestErrorSound()
-			return super().handle(record)
-		if record.levelno >= logging.CRITICAL:
-			winsound.MessageBeep(winsound.MB_ICONHAND)
-		elif record.levelno >= logging.ERROR and shouldPlayErrorSound():
-			getOnErrorSoundRequested().notify()
+		if logging.ERROR <= record.levelno < logging.CRITICAL and shouldPlayErrorSound():
+			logSupport.requestErrorSound()
 		return super().handle(record)
 
 	def handleError(self, record: logging.LogRecord) -> None:
-		if sys.platform == "win32":
-			return super().handleError(record)
 		logSupport.reportUnwritableRecord(record)
 
 	def _open(self):
-		if sys.platform == "win32":
-			return super()._open()
 		return logSupport.openPrivately(self.baseFilename, self.mode, self.encoding, self.errors)
 
 
@@ -491,22 +411,6 @@ class Formatter(logging.Formatter):
 			# So make up a simple one from standard record attributes we know will exist.
 			record.codepath = "{name}.{funcName}".format(**record.__dict__)
 		return super().format(record)
-
-	def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
-		"""Custom implementation of `formatTime` which avoids `time.localtime`
-		since it causes a crash under some versions of Universal CRT when Python locale
-		is set to a Unicode one (#12160, Python issue 36792)
-		"""
-		if sys.platform != "win32":
-			# The crash is in Windows' C runtime; glibc's localtime is safe.
-			return super().formatTime(record, datefmt)
-		timeAsFileTime = winKernel.time_tToFileTime(record.created)
-		timeAsSystemTime = winBindings.kernel32.SYSTEMTIME()
-		winKernel.FileTimeToSystemTime(timeAsFileTime, timeAsSystemTime)
-		timeAsLocalTime = winBindings.kernel32.SYSTEMTIME()
-		winKernel.SystemTimeToTzSpecificLocalTime(None, timeAsSystemTime, timeAsLocalTime)
-		res = f"{timeAsLocalTime.wHour:02d}:{timeAsLocalTime.wMinute:02d}:{timeAsLocalTime.wSecond:02d}"
-		return self.default_msec_format % (res, record.msecs)
 
 
 class StreamRedirector:
@@ -553,14 +457,7 @@ logHandler: logging.Handler | None = None
 
 
 def _getDefaultLogFilePath():
-	if sys.platform != "win32":
-		return os.path.join(logSupport.stateDirectory(), "nvda.log")
-	if NVDAState.isRunningAsSource():
-		return os.path.join(globalVars.appDir, "nvda.log")
-	else:
-		import tempfile
-
-		return os.path.join(tempfile.gettempdir(), "nvda.log")
+	return os.path.join(logSupport.stateDirectory(), "nvda.log")
 
 
 def _excepthook(*exc_info):
@@ -640,62 +537,50 @@ def initialize(shouldDoRemoteLogging=False):
 	"""Initialize logging.
 	This must be called before any logging can occur.
 	@precondition: The command line arguments have been parsed into L{globalVars.appArgs}.
-	@var shouldDoRemoteLogging: True if all logging should go to the real NVDA via rpc (for slave)
-	@type shouldDoRemoteLogging: bool
 	"""
 	global log, logHandler  # noqa: PLW0602
 	logging.addLevelName(Logger.DEBUG_UNREDACTED, "DEBUG_UNREDACTED")
 	logging.addLevelName(Logger.DEBUGWARNING, "DEBUGWARNING")
 	logging.addLevelName(Logger.IO, "IO")
 	logging.addLevelName(Logger.OFF, "OFF")
-	if not shouldDoRemoteLogging:
-		# This produces log entries such as the following:
-		# IO - inputCore.InputManager.executeGesture (09:17:40.724) - Thread-5 (13576):
-		# Input: kb(desktop):v
-		logFormatter = Formatter(
-			fmt="{levelname!s} - {codepath!s} ({asctime}) - {threadName} ({thread}):\n{message}",
-			style="{",
-		)
-		if _shouldDisableLogging():
-			logHandler = logging.NullHandler()
-			# There's no point in logging anything at all, since it'll go nowhere.
-			log.root.setLevel(Logger.OFF)
-		else:
-			if not globalVars.appArgs.logFileName:
-				globalVars.appArgs.logFileName = _getDefaultLogFilePath()
-			# Keep a backup of the previous log file so we can access it even if NVDA crashes or restarts.
-			oldLogFileName = os.path.join(os.path.dirname(globalVars.appArgs.logFileName), "nvda-old.log")
-			try:
-				# We must remove the old log file first as os.rename does replace it.
-				if os.path.exists(oldLogFileName):
-					os.unlink(oldLogFileName)
-				os.rename(globalVars.appArgs.logFileName, oldLogFileName)
-			except OSError:
-				pass  # Probably log does not exist, don't care.
-			try:
-				logHandler = FileHandler(globalVars.appArgs.logFileName, mode="w", encoding="utf-8")
-			except OSError:
-				# if log cannot be opened, we use NullHandler to avoid logging preserving logger behaviour
-				# and set log filename to None to inform logViewer about it
-				globalVars.appArgs.logFileName = None
-				logHandler = logging.NullHandler()
-				log.error("Faile to open log file, redirecting to standard output")
-			logLevel = globalVars.appArgs.logLevel
-			if globalVars.appArgs.debugLogging:
-				logLevel = Logger.DEBUG
-			elif logLevel <= 0:
-				logLevel = Logger.INFO
-			log.root.setLevel(logLevel)
+	logFormatter = Formatter(
+		fmt="{levelname!s} - {codepath!s} ({asctime}) - {threadName} ({thread}):\n{message}",
+		style="{",
+	)
+	if _shouldDisableLogging():
+		logHandler = logging.NullHandler()
+		# There's no point in logging anything at all, since it'll go nowhere.
+		log.root.setLevel(Logger.OFF)
 	else:
-		logHandler = RemoteHandler()
-		logFormatter = Formatter(
-			fmt="{codepath!s}:\n{message}",
-			style="{",
-		)
+		if not globalVars.appArgs.logFileName:
+			globalVars.appArgs.logFileName = _getDefaultLogFilePath()
+		# Keep a backup of the previous log file so we can access it even if NVDA crashes or restarts.
+		oldLogFileName = os.path.join(os.path.dirname(globalVars.appArgs.logFileName), "nvda-old.log")
+		try:
+			# We must remove the old log file first as os.rename does replace it.
+			if os.path.exists(oldLogFileName):
+				os.unlink(oldLogFileName)
+			os.rename(globalVars.appArgs.logFileName, oldLogFileName)
+		except OSError:
+			pass  # Probably log does not exist, don't care.
+		try:
+			logHandler = FileHandler(globalVars.appArgs.logFileName, mode="w", encoding="utf-8")
+		except OSError:
+			# if log cannot be opened, we use NullHandler to avoid logging preserving logger behaviour
+			# and set log filename to None to inform logViewer about it
+			globalVars.appArgs.logFileName = None
+			logHandler = logging.NullHandler()
+			log.error("Faile to open log file, redirecting to standard output")
+		logLevel = globalVars.appArgs.logLevel
+		if globalVars.appArgs.debugLogging:
+			logLevel = Logger.DEBUG
+		elif logLevel <= 0:
+			logLevel = Logger.INFO
+		log.root.setLevel(logLevel)
 	logHandler.setFormatter(logFormatter)
 	logHandler.addFilter(filterExternalDependencyLogging)
 	log.root.addHandler(logHandler)
-	if sys.platform != "win32" and not shouldDoRemoteLogging and not _shouldDisableLogging():
+	if not _shouldDisableLogging():
 		logSupport.enableCrashDump(globalVars.appArgs.logFileName)
 	redirectStdout(log)
 	sys.excepthook = _excepthook

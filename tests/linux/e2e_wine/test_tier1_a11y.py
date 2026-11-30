@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -1044,17 +1043,6 @@ def test_compositorWindowSwitchBetweenTwoWineWindowsUpdatesFocus(
 	_close_and_check(wine_desktop, launch)
 
 
-def test_checkUpstreamEditsAndRuffClean() -> None:
-	"""T1-F11-05: tools/check-upstream-edits and ruff lint/format checks pass cleanly."""
-	upstream_check = subprocess.run(
-		[sys.executable, str(harness.ROOT / "tools" / "check-upstream-edits")],
-		cwd=harness.ROOT,
-		capture_output=True,
-		text=True,
-		check=False,
-	)
-	assert upstream_check.returncode == 0, upstream_check.stdout + upstream_check.stderr
-
+def test_ruffClean() -> None:
+	"""T1-F11-05: ruff lint/format checks pass cleanly."""
 	test_ruff.test_ourPythonPassesRuff()
-	test_ruff.test_upstreamEditsAddNoRuffFindings()
-	test_ruff.test_upstreamEditsKeepFormatting()

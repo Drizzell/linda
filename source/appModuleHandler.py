@@ -4,60 +4,32 @@
 # This file is covered by the GNU General Public License.
 # See the file COPYING for more details.
 
-"""Manages appModules.
-@var runningTable: a dictionary of the currently running appModules, using their application's main window handle as a key.
-"""
+"""Manages appModules."""
 
 from __future__ import annotations  # noqa: I001
-import itertools
 import ctypes
-import ctypes.wintypes
-import os
-import sys
-from types import ModuleType
-
-import winBindings.kernel32
-import winVersion
 import importlib
 import importlib.util
+import itertools
+import os
+import sys
 import threading
-import tempfile
-import comtypes.client
-import baseObject
-from logHandler import log
-import NVDAHelper
-import winKernel
-import config
-import NVDAObjects  # Catches errors before loading default appModule
+from types import ModuleType
+
 import api
 import appModules
+import baseObject
+import config
 import exceptions
 import extensionPoints
-from fileUtils import getFileVersionInfo
 import globalVars
-from systemUtils import getCurrentProcessLogonSessionId, getProcessLogonSessionId
-from oleacc import GetProcessHandleFromHwnd as _getProcessHandleFromHwnd
-from winUser import (
-	findTopLevelWindow as _findTopLevelWindow,
-	getWindowThreadProcessID as _getWindowThreadProcessID,
-)
-from comInterfaces import UIAutomationClient as UIA
-import winBindings.rpcrt4
+import NVDAObjects  # Catches errors before loading default appModule
+from linuxPlatform import processes as _linuxProcesses
+from logHandler import log
 from utils import _deprecate
-
-if sys.platform != "win32":
-	from linuxPlatform import processes as _linuxProcesses
 
 
 __getattr__ = _deprecate.handleDeprecations(
-	_deprecate.MovedSymbol(
-		"processEntry32W",
-		"winBindings.kernel32",
-	),
-	_deprecate.MovedSymbol(
-		"_PROCESS_MACHINE_INFORMATION",
-		"winBindings.kernel32",
-	),
 	_deprecate.MovedSymbol(
 		"NVDAProcessID",
 		"globalVars",
@@ -76,7 +48,7 @@ _getAppModuleLock = threading.RLock()
 post_appSwitch = extensionPoints.Action()
 
 
-_executableNamesToAppModsAddons: dict[str, str] = dict()  # noqa: C408
+_executableNamesToAppModsAddons: dict[str, str] = {}
 """AppModules registered with a given binary by add-ons are placed here.
 We cannot use l{appModules.EXECUTABLE_NAMES_TO_APP_MODS} for modules included in add-ons,
 since appModules in add-ons should take precedence over the one bundled in NVDA.
@@ -107,11 +79,6 @@ def _getPossibleAppModuleNamesForExecutable(executableName: str) -> tuple[str, .
 		aliasName
 		for aliasName in (
 			_executableNamesToAppModsAddons.get(executableName),
-			# #5323: Certain executables contain dots as part of their file names.
-			# Since Python treats dot as a package separator we replace it with an underscore
-			# in the name of the Python module.
-			# For new App Modules consider adding an alias to `appModule.EXECUTABLE_NAMES_TO_APP_MODS`
-			# rather than rely on the fact that dots are replaced.
 			executableName.replace(".", "_"),
 			appModules.EXECUTABLE_NAMES_TO_APP_MODS.get(executableName),
 		)
@@ -125,15 +92,9 @@ def doesAppModuleExist(name: str) -> bool:
 		modSpec = importlib.util.find_spec(f"appModules.{name}", package=appModules)
 	except ImportError:
 		modSpec = None
-	if (
-		sys.platform != "win32"
-		and modSpec is not None
-		and not _linuxProcesses.isAppModuleUsable(name, modSpec.origin, os.path.dirname(appModules.__file__))
-	):
+	if modSpec is None:
 		return False
-	if modSpec is None:  # noqa: SIM103
-		return False
-	return True
+	return _linuxProcesses.isAppModuleUsable(name, modSpec.origin, os.path.dirname(appModules.__file__))
 
 
 def _importAppModuleForExecutable(executableName: str) -> ModuleType | None:
@@ -153,119 +114,40 @@ def _importAppModuleForExecutable(executableName: str) -> ModuleType | None:
 
 def getAppNameFromProcessID(processID: int, includeExt: bool = False) -> str:
 	"""Finds out the application name of the given process.
-	@param processID: the ID of the process handle of the application you wish to get the name of.
+	@param processID: the ID of the process of the application you wish to get the name of.
 	@param includeExt: C{True} to include the extension of the application's executable filename,
 	C{False} to exclude it.
 	@returns: application name
 	"""
-	if sys.platform != "win32":
-		# A Linux executable's name is kept whole: a dot in it is part of the name, not an extension, so
-		# LibreOffice is soffice.bin and its app module would be soffice_bin, not Windows' soffice.
-		if processID == globalVars.appPid:
-			return "nvda"
-		appName = _linuxProcesses.getAppName(processID, includeExt=includeExt)
-		if not appName:
-			return appName
-		modKey = _linuxProcesses.getAppName(processID) if includeExt else appName
-		# An add-on's app module can fail to import here; fetchAppModule imports it again straight after
-		# and reports the failure there.
-		try:
-			return _importAppModuleForExecutable(modKey).getAppNameFromHost(processID)
-		except (AttributeError, LookupError, ImportError):
-			pass
-		return appName
+	# A Linux executable's name is kept whole: a dot in it is part of the name, not an extension, so
+	# LibreOffice is soffice.bin and its app module would be soffice_bin, not Windows' soffice.
 	if processID == globalVars.appPid:
-		return "nvda.exe" if includeExt else "nvda"
-	FSnapshotHandle = winBindings.kernel32.CreateToolhelp32Snapshot(2, 0)
-	FProcessEntry32 = winBindings.kernel32.PROCESSENTRY32W()
-	FProcessEntry32.dwSize = ctypes.sizeof(FProcessEntry32)
-	ContinueLoop = winBindings.kernel32.Process32First(FSnapshotHandle, ctypes.byref(FProcessEntry32))
-	appName = ""
-	while ContinueLoop:
-		if FProcessEntry32.th32ProcessID == processID:
-			appName = FProcessEntry32.szExeFile
-			break
-		ContinueLoop = winBindings.kernel32.Process32Next(FSnapshotHandle, ctypes.byref(FProcessEntry32))
-	winBindings.kernel32.CloseHandle(FSnapshotHandle)
-	if not includeExt:
-		appName = os.path.splitext(appName)[0].lower()
+		return "nvda"
+	appName = _linuxProcesses.getAppName(processID, includeExt=includeExt)
 	if not appName:
 		return appName
-
-	# This might be an executable which hosts multiple apps.
-	# Try querying the app module for the name of the app being hosted.
+	modKey = _linuxProcesses.getAppName(processID) if includeExt else appName
+	# An add-on's app module can fail to import here; fetchAppModule imports it again straight after
+	# and reports the failure there.
 	try:
-		return _importAppModuleForExecutable(appName).getAppNameFromHost(processID)
-	except (AttributeError, LookupError):
+		return _importAppModuleForExecutable(modKey).getAppNameFromHost(processID)
+	except (AttributeError, LookupError, ImportError):
 		pass
 	return appName
 
 
-def getProcessHandleFromProcessId(processId: int, fallBackToTopLevelWindowEnumeration: bool = True) -> int:
-	"""
-	Get a process handle for the given process ID.
-
-	This function attempts to open a process handle using the Windows API. If the direct
-	approach fails and fallback is enabled, it will attempt to find a top-level window
-	belonging to the process and derive the process handle from that window.
-
-	:param processId: The ID of the process for which to obtain a handle
-	:param fallBackToTopLevelWindowEnumeration: Whether to attempt window enumeration
-		as a fallback method if direct process opening fails. Defaults to True
-	:return: A handle to the process, or 0 if no handle could be obtained
-	"""
-	if sys.platform != "win32":
-		# Linux has no process handles; AppModule watches the process through a pidfd instead. None
-		# rather than 0, which would make getAppModuleForNVDAObject ask a window for a handle on
-		# every lookup.
-		return None
-	processHandle: int = 0
-	try:
-		if not (
-			processHandle := winKernel.openProcess(
-				winKernel.SYNCHRONIZE | winKernel.PROCESS_QUERY_INFORMATION,
-				False,
-				processId,
-			)
-		):
-			raise ctypes.WinError()
-	except OSError:
-		log.debugWarning(f"Unable to open process for processId {processId}", exc_info=True)
-	else:
-		return processHandle
-
-	if fallBackToTopLevelWindowEnumeration:
-		try:
-			if not (
-				foundWindowHandle := _findTopLevelWindow(
-					lambda hwnd: _getWindowThreadProcessID(hwnd)[0] == processId,
-				)
-			):
-				raise RuntimeError(f"No window handle found for process {processId} to create process handle")
-			if not (processHandle := _getProcessHandleFromHwnd(foundWindowHandle)):
-				raise ctypes.WinError()
-		except (OSError, RuntimeError):
-			log.debugWarning(
-				f"Unable to get process handle for process {processId} using window enumeration "
-				"and subsequently getting process handle from that window",
-				exc_info=True,
-			)
-
-	return processHandle
+def getProcessHandleFromProcessId(
+	processId: int,
+	fallBackToTopLevelWindowEnumeration: bool = True,
+) -> int | None:
+	"""Linux has no process handles; AppModule watches the process through a pidfd instead."""
+	return None
 
 
 def getAppModuleForNVDAObject(obj: NVDAObjects.NVDAObject) -> AppModule:
 	if not isinstance(obj, NVDAObjects.NVDAObject):
 		return
-	mod = getAppModuleFromProcessID(obj.processID)
-	# #14403: For some apps it is not possible to get a process handle,
-	# causing process information and other functions to fail.
-	if mod.processHandle == 0:
-		try:
-			mod.processHandle = _getProcessHandleFromHwnd(obj.windowHandle)
-		except AttributeError:
-			pass
-	return mod
+	return getAppModuleFromProcessID(obj.processID)
 
 
 def getAppModuleFromProcessID(processID: int) -> AppModule:
@@ -285,13 +167,7 @@ def getAppModuleFromProcessID(processID: int) -> AppModule:
 
 
 def update(processID, helperLocalBindingHandle=None, inprocRegistrationHandle=None):
-	"""Tries to load a new appModule for the given process ID if need be.
-	@param processID: the ID of the process.
-	@type processID: int
-	@param helperLocalBindingHandle: an optional RPC binding handle pointing to the RPC server for this process
-	@param inprocRegistrationHandle: an optional rpc context handle representing successful registration with the rpc server for this process
-	"""
-	# This creates a new app module if necessary.
+	"""Tries to load a new appModule for the given process ID if need be."""
 	mod = getAppModuleFromProcessID(processID)
 	if helperLocalBindingHandle:
 		mod.helperLocalBindingHandle = helperLocalBindingHandle
@@ -361,9 +237,6 @@ def reloadAppModules():
 				key: getattr(mod, key)
 				for key in (
 					"processID",
-					# #2892: We must save nvdaHelperRemote handles, as we can't reinitialize without a foreground/focus event.
-					# Also, if there is an active context handle such as a loaded buffer,
-					# nvdaHelperRemote can't reinit until that handle dies.
 					"helperLocalBindingHandle",
 					"_inprocRegistrationHandle",
 					# #5380: We must save config profile triggers so they can be cleaned up correctly.
@@ -373,8 +246,6 @@ def reloadAppModules():
 				if hasattr(mod, key)
 			},
 		)
-		# #2892: Don't disconnect from nvdaHelperRemote during termination.
-		mod._helperPreventDisconnect = True
 	terminate()
 	del appModules
 	mods = [k for k, v in sys.modules.items() if k.startswith("appModules") and v is not None]
@@ -492,12 +363,7 @@ class AppModule(baseObject.ScriptableObject):
 	"""Base app module.
 	App modules provide specific support for a single application.
 	Each app module should be a Python module or a package in the appModules package
-	named according to the executable it supports;
-	e.g. explorer.py for the explorer.exe application or firefox/__init__.py for firefox.exe.
-	If the name of the executable is not compatible with the Python's import system
-	i.e. contains some special characters such as "." or "+" you can name the module however you like
-	and then map the executable name to the module name
-	by adding an entry to `appModules.EXECUTABLE_NAMES_TO_APP_MODS` dictionary.
+	named according to the executable it supports.
 	It should contain a C{AppModule} class which inherits from this base class.
 	App modules can implement and bind gestures to scripts.
 	These bindings will only take effect while an object in the associated application has focus.
@@ -507,19 +373,10 @@ class AppModule(baseObject.ScriptableObject):
 	where C{eventName} is the name of the event; e.g. C{event_gainFocus}.
 	These event methods take two arguments: the NVDAObject on which the event was fired
 	and a callable taking no arguments which calls the next event handler.
-
-	Some executables host many different applications; e.g. javaw.exe.
-	In this case, it is desirable that a specific app module be loaded for each
-	actual application, rather than the one for the hosting executable.
-	To support this, the module for the hosting executable
-	(not the C{AppModule} class within it) can implement the function
-	C{getAppNameFromHost(processId)}, where C{processId} is the id of the host process.
-	It should return a unicode string specifying the name that should be used.
-	Alternatively, it can raise C{LookupError} if a name couldn't be determined.
 	"""
 
 	#: Whether NVDA should sleep while in this application (e.g. the application is self-voicing).
-	#: If C{True}, all  events and script requests inside this application are silently dropped.
+	#: If C{True}, all events and script requests inside this application are silently dropped.
 	#: @type: bool
 	sleepMode = False
 
@@ -535,88 +392,20 @@ class AppModule(baseObject.ScriptableObject):
 		if appName is None:
 			appName = getAppNameFromProcessID(processID)
 		self.appName = appName
-		self.processHandle = getProcessHandleFromProcessId(processID)
-		if sys.platform != "win32":
-			self._processWatch = _linuxProcesses.ProcessWatch(processID)
+		self.processHandle = None
+		self._processWatch = _linuxProcesses.ProcessWatch(processID)
 		self.helperLocalBindingHandle: ctypes.c_long | None = None
-		"""RPC binding handle pointing to the RPC server for this process"""
-
 		self._inprocRegistrationHandle = None
 
 	processExecutablePath: str
 	"""The path to the executable of the current process."""
 
 	def _get_processExecutablePath(self) -> str:
-		if sys.platform != "win32":
-			return _linuxProcesses.getExecutablePath(self.processID)
-		# Create the buffer to get the executable name
-		exeFileName = ctypes.create_unicode_buffer(ctypes.wintypes.MAX_PATH)
-		length = ctypes.wintypes.DWORD(ctypes.wintypes.MAX_PATH)
-		if not winBindings.kernel32.QueryFullProcessImageName(
-			self.processHandle,
-			0,
-			exeFileName,
-			ctypes.byref(length),
-		):
-			raise ctypes.WinError()
-		return exeFileName.value
-
-	def _getExecutableFileInfo(self):
-		# Used for obtaining file name and version for the executable.
-		# This is needed in case immersive app package returns an error,
-		# dealing with a native app, or a converted desktop app.
-		fileinfo = getFileVersionInfo(self.processExecutablePath, "ProductName", "ProductVersion")
-		return (fileinfo["ProductName"], fileinfo["ProductVersion"])
-
-	def _getImmersivePackageInfo(self):
-		# Used to obtain full package structure for a hosted app.
-		# The package structure consists of product name, version, architecture, language, and app ID.
-		# This is useful for confirming whether an app is hosted or not despite an app reporting otherwise.
-		# Some apps such as File Explorer says it is an immersive process but error 15700 is shown.
-		# Others such as Store version of Office are not truly hosted apps but are distributed via Store.
-		length = ctypes.c_uint()
-		winBindings.kernel32.GetPackageFullName(self.processHandle, ctypes.byref(length), None)
-		packageFullName = ctypes.create_unicode_buffer(length.value)
-		if (
-			winBindings.kernel32.GetPackageFullName(
-				self.processHandle,
-				ctypes.byref(length),
-				packageFullName,
-			)
-			== 0
-		):
-			return packageFullName.value
-		else:
-			return None
+		return _linuxProcesses.getExecutablePath(self.processID)
 
 	def _setProductInfo(self):
-		"""Set productName and productVersion attributes.
-		There are at least two ways of obtaining product info for an app:
-		* Package info for hosted apps
-		* File version info for other apps and for some hosted apps
-		"""
-		if sys.platform != "win32":
-			self.productName, self.productVersion = _linuxProcesses.getProductInfo(self.processID)
-			return
-		# Sometimes (I.E. when NVDA starts) handle is 0, so stop if it is the case
-		if not self.processHandle:
-			raise RuntimeError("processHandle is 0")
-		# Some apps such as File Explorer says it is an immersive process but error 15700 is shown.
-		# Therefore resort to file version info behavior because it is not a hosted app.
-		# Others such as Store version of Office are not truly hosted apps,
-		# yet returns an internal version anyway because they are converted desktop apps.
-		# For immersive apps, default implementation is generic - returns Windows version information.
-		# Thus probe package full name and parse the serialized representation of package info structure.
-		packageInfo = self._getImmersivePackageInfo()
-		if packageInfo is not None:
-			# Product name is of the form publisher.name for a hosted app.
-			productInfo = packageInfo.split("_")
-		else:
-			# File Explorer and friends which are really native aps.
-			# Also includes converted desktop apps such as Office.
-			productInfo = self._getExecutableFileInfo()
-		self.productName = productInfo[0]
-		self.productVersion = productInfo[1]
+		"""Set productName and productVersion attributes."""
+		self.productName, self.productVersion = _linuxProcesses.getProductInfo(self.processID)
 
 	def _get_productName(self):
 		self._setProductInfo()
@@ -636,300 +425,57 @@ class AppModule(baseObject.ScriptableObject):
 		return self.__class__.__module__.split(".")[-1]
 
 	_liveForEver: bool = False
-	"""
-	Set to true when NVDA cannot get enough permissions to successfully verify if the process is dead.
-	E.g. Security software such as 1Password which blocks the SYNCHRONIZE access right.
-	"""
-
 	isAlive: bool
 
 	def _get_isAlive(self) -> bool:
 		if self._liveForEver:
 			return True
-		if sys.platform != "win32":
-			return self._processWatch.isAlive
-		try:
-			return bool(winKernel.waitForSingleObject(self.processHandle, 0))
-		except OSError as e:
-			if e.winerror == winKernel.ERROR_INVALID_HANDLE:
-				# The process handle is invalid, so the process is dead.
-				log.debugWarning(
-					f"Process handle {self.processHandle} for {self} is invalid, assuming process is dead.",
-				)
-				return False
-			elif e.winerror == winKernel.ERROR_ACCESS_DENIED:
-				# Although we opened the process asking for the SYNCHRONIZE access right,
-				# The process is refusing us the permission when waiting on the handle.
-				# This may be a protected process like 1Password.
-				# Currently there is no alternative way to check if the process is dead, so we must assume it stays alive for ever.
-				log.debugWarning(
-					f"Access denied waiting on Process handle {self.processHandle} for {self}, cannot verify dead, marking as living for ever.",
-				)
-				self._liveForEver = True
-				return True
-			raise
+		return self._processWatch.isAlive
 
 	def terminate(self):
 		"""Terminate this app module.
 		This is called to perform any clean up when this app module is being destroyed.
 		Subclasses should call the superclass method first.
 		"""
-		if sys.platform != "win32":
-			# Linux has no process handle to close and no nvdaHelperRemote RPC context to free.
-			self._processWatch.close()
-			return
-		winKernel.closeHandle(self.processHandle)
-		if getattr(self, "_helperPreventDisconnect", False):
-			return
-		if self._inprocRegistrationHandle:
-			winBindings.rpcrt4.RpcSsDestroyClientContext(ctypes.byref(self._inprocRegistrationHandle))
-		if self.helperLocalBindingHandle:
-			winBindings.rpcrt4.RpcBindingFree(ctypes.byref(self.helperLocalBindingHandle))
+		self._processWatch.close()
 
 	def chooseNVDAObjectOverlayClasses(self, obj, clsList):
 		"""Choose NVDAObject overlay classes for a given NVDAObject.
 		This is called when an NVDAObject is being instantiated after L{NVDAObjects.NVDAObject.findOverlayClasses} has been called on the API-level class.
 		This allows an AppModule to add or remove overlay classes.
-		See L{NVDAObjects.NVDAObject.findOverlayClasses} for details about overlay classes.
-		@param obj: The object being created.
-		@type obj: L{NVDAObjects.NVDAObject}
-		@param clsList: The list of classes, which will be modified by this method if appropriate.
-		@type clsList: list of L{NVDAObjects.NVDAObject}
 		"""
 
 	# optimisation: Make it easy to detect that this hasn't been overridden.
 	chooseNVDAObjectOverlayClasses._isBase = True
 
 	def _get_appPath(self):
-		"""Returns the full path for the executable e.g. 'C:\\Windows\\explorer.exe' for Explorer.
-		@rtype: str
-		"""
-		if sys.platform != "win32":
-			self.appPath = _linuxProcesses.findExecutablePath(self.processID)
-			return self.appPath
-		size = ctypes.wintypes.DWORD(ctypes.wintypes.MAX_PATH)
-		path = ctypes.create_unicode_buffer(size.value)
-		winBindings.kernel32.QueryFullProcessImageName(self.processHandle, 0, path, ctypes.byref(size))
-		self.appPath = path.value if path else None
+		"""Returns the full path for the executable."""
+		self.appPath = _linuxProcesses.findExecutablePath(self.processID)
 		return self.appPath
 
 	def _get_is64BitProcess(self) -> bool:
-		"""Whether the underlying process is a 64 bit process.
-		@rtype: bool
-		"""
-		if sys.platform != "win32":
-			self.is64BitProcess = _linuxProcesses.is64Bit(self.processID)
-			return self.is64BitProcess
-		if winVersion.getWinVer().processorArchitecture not in ("AMD64", "ARM64"):
-			# This is 32 bit Windows.
-			self.is64BitProcess = False
-			return False
-		try:
-			# We need IsWow64Process2 to detect WOW64 on ARM64.
-			processMachine = ctypes.wintypes.USHORT()
-			if (
-				winBindings.kernel32.IsWow64Process2(
-					self.processHandle,
-					ctypes.byref(processMachine),
-					None,
-				)
-				== 0
-			):
-				self.is64BitProcess = False
-				return False
-			# IMAGE_FILE_MACHINE_UNKNOWN if not a WOW64 process.
-			self.is64BitProcess = processMachine.value == winKernel.IMAGE_FILE_MACHINE_UNKNOWN
-		except AttributeError:
-			# IsWow64Process2 is only supported on Windows 10 version 1511 and later.
-			# Fall back to IsWow64Process.
-			res = ctypes.wintypes.BOOL()
-			if winBindings.kernel32.IsWow64Process(self.processHandle, ctypes.byref(res)) == 0:
-				self.is64BitProcess = False
-				return False
-			self.is64BitProcess = not res
+		"""Whether the underlying process is a 64 bit process."""
+		self.is64BitProcess = _linuxProcesses.is64Bit(self.processID)
 		return self.is64BitProcess
 
-	def _get_isWindowsStoreApp(self):
-		"""Whether this process is a Windows Store (immersive) process.
-		An immersive process is a Windows app that runs inside a Windows Runtime (WinRT) container.
-		These include Windows store apps on Windows 8.1,
-		and Universal Windows Platform (UWP) apps on Windows 10 and later.
-		A special case is a converted desktop app distributed on Microsoft Store.
-		Not all immersive apps are packaged as a true Store app with a package info
-		e.g. File Explorer reports itself as immersive when it is not.
-		@rtype: bool
-		"""
-		if sys.platform != "win32":
-			# Store apps exist only on Windows; Flatpak and Snap sandboxes are not packaged apps in this sense.
-			return False
-		# Package info is much more accurate than IsImmersiveProcess
-		# because IsImmersive Process returns nonzero for File Explorer
-		# and zero for Store version of Office.
-		if self._getImmersivePackageInfo() is not None:
-			self.isWindowsStoreApp = True
-			return True
-		self.isWindowsStoreApp = False
-		return self.isWindowsStoreApp
+	def _get_isWindowsStoreApp(self) -> bool:
+		return False
 
 	def _get_isRunningUnderDifferentLogonSession(self) -> bool:
-		"""Returns whether the application for this appModule was started under a different logon session.
-		This applies to applications started with the Windows runas command
-		or when choosing "run as a different user" from an application's (shortcut) context menu.
-		"""
-		if sys.platform != "win32":
-			self.isRunningUnderDifferentLogonSession = _linuxProcesses.isOtherUser(self.processID)
-			return self.isRunningUnderDifferentLogonSession
-		try:
-			self.isRunningUnderDifferentLogonSession = (
-				getCurrentProcessLogonSessionId() != getProcessLogonSessionId(self.processHandle)
-			)
-		except OSError:
-			log.error(f"Couldn't compare logon session ID for {self}", exc_info=True)  # noqa: G201
-			self.isRunningUnderDifferentLogonSession = False
+		"""Returns whether the application for this appModule was started under a different user."""
+		self.isRunningUnderDifferentLogonSession = _linuxProcesses.isOtherUser(self.processID)
 		return self.isRunningUnderDifferentLogonSession
 
 	def _get_appArchitecture(self) -> str:
-		"""Returns the target architecture for the specified app.
-		This is useful for detecting X86/X64 apps running on ARM64 releases of Windows 10.
-		The following strings are returned:
-		* x86: 32-bit x86 app on 32-bit or 64-bit Windows.
-		* AMD64: x64 app on x64 or ARM64 Windows.
-		* ARM: 32-bit ARM app on ARM64 Windows.
-		* ARM64: 64-bit ARM app on ARM64 Windows.
-		@rtype: str
-		"""
-		if sys.platform != "win32":
-			self.appArchitecture = _linuxProcesses.getArchitecture(self.processID)
-			return self.appArchitecture
-		# Details: https://docs.microsoft.com/en-us/windows/desktop/SysInfo/image-file-machine-constants
-		archValues2ArchNames = {
-			0x014C: "x86",  # I386-32
-			0x8664: "AMD64",  # X86-64
-			0x01C0: "ARM",  # 32-bit ARM
-			0xAA64: "ARM64",  # 64-bit ARM
-		}
-		# #14403: GetProcessInformation can be called from Windows 11 and later to obtain process machine.
-		if winVersion.getWinVer() >= winVersion.WIN11:
-			processMachineInfo = winBindings.kernel32._PROCESS_MACHINE_INFORMATION()
-			# Constant comes from PROCESS_INFORMATION_CLASS enumeration.
-			ProcessMachineTypeInfo = 9
-			# Sometimes getProcessInformation may fail, so say "unknown".
-			if not winBindings.kernel32.GetProcessInformation(
-				self.processHandle,
-				ProcessMachineTypeInfo,
-				ctypes.byref(processMachineInfo),
-				ctypes.sizeof(processMachineInfo),
-			):
-				self.appArchitecture = "unknown"
-			else:
-				self.appArchitecture = archValues2ArchNames.get(processMachineInfo.ProcessMachine, "unknown")
-		else:
-			# IsWow64Process2 can be used on Windows 10 Version 1511 (build 10586) and later.
-			# Just assume this is an x64 (AMD64) app.
-			# if this is a64-bit app running on 7 through 10 Version 1507 (build 10240).
-			try:
-				# If a native app is running (such as x64 app on x64 machines), app architecture value is not set.
-				processMachine = ctypes.wintypes.USHORT()
-				winBindings.kernel32.IsWow64Process2(self.processHandle, ctypes.byref(processMachine), None)
-				if not processMachine.value:
-					self.appArchitecture = winVersion.getWinVer().processorArchitecture
-				else:
-					# On ARM64, two 32-bit architectures are supported: x86 (via emulation) and ARM (natively).
-					self.appArchitecture = archValues2ArchNames[processMachine.value]
-			except AttributeError:
-				# Windows 10 Version 1507 (build 10240) and earlier.
-				self.appArchitecture = "AMD64" if self.is64BitProcess else "x86"
+		"""Returns the target architecture for the specified app."""
+		self.appArchitecture = _linuxProcesses.getArchitecture(self.processID)
 		return self.appArchitecture
 
-	def isGoodUIAWindow(self, hwnd):
-		"""
-		returns C{True} if the UIA implementation of the given window must be used, regardless whether native or not.
-		This function is the counterpart of and takes precedence over L{isBadUIAWindow}.
-		If both functions return C{False}, the decision of whether to use UIA for the window is left to core.
-		Warning: this may be called outside of NVDA's main thread, therefore do not try accessing NVDAObjects and such, rather just check window  class names.
-		"""
-		return False
-
-	def isBadUIAWindow(self, hwnd):
-		"""
-		returns C{True} if the UIA implementation of the given window must be ignored due to it being broken in some way.
-		This function is the counterpart of L{isGoodUIAWindow}.
-		When both functions return C{True}, L{isGoodUIAWindow} takes precedence.
-		If both functions return C{False}, the decision of whether to use UIA for the window is left to core.
-		Warning: this may be called outside of NVDA's main thread, therefore do not try accessing NVDAObjects and such, rather just check window  class names.
-		"""
-		return False
-
-	def shouldProcessUIAPropertyChangedEvent(self, sender, propertyId):
-		"""
-		Determines whether NVDA should process a UIA property changed event.
-		Returning False will cause the event to be dropped completely. This can be
-		used to work around UIA implementations which flood events and cause poor
-		performance.
-		Returning True means that the event will be processed, but it might still
-		be rejected later; e.g. because it isn't native UIA, because
-		shouldAcceptEvent returns False, etc.
-		"""
-		return True
-
-	def shouldProcessUIANotificationEvent(
-		self,
-		sender: UIA.IUIAutomationElement,
-		notificationKind: int | None = None,
-		notificationProcessing: int | None = None,
-		displayString: str = "",
-		activityId: str = "",
-	) -> bool:
-		"""
-		Determines whether NVDA should process a UIA notification event.
-
-		By default, events from elements with window handle value set
-		and traversable back to the desktop will be accepted.
-		Returning ``False`` will cause the event to be dropped completely.
-		Returning ``True`` means that the event will be processed, but it might still
-		be rejected later; e.g. because it isn't native UIA, because
-		shouldAcceptEvent returns False, etc.
-
-		:param sender: UIA element raising the notification event.
-		:param notificationKind: notification kind such as activity completion.
-		:param notificationProcessing: how NVDA should process notifications such as canceling speech.
-		:param displayString: notification content/text.
-		:param activityId: notification description.
-		:return: Whether NVDA components including ap modules and NVDA objects should process notification events.
-		"""
-		import UIAHandler
-
-		# By default, see if UIA tree can be traversed to arrive at the desktop element.
-		return bool(UIAHandler.handler.getNearestWindowHandle(sender))
-
-	def dumpOnCrash(self):
-		"""Request that this process writes a minidump when it crashes for debugging.
-		This should only be called if instructed by a developer.
-		"""
-		path = os.path.join(
-			tempfile.gettempdir(),
-			"nvda_crash_%s_%d.dmp" % (self.appName, self.processID),  # noqa: UP031
-		)
-		NVDAHelper.localLib.nvdaInProcUtils_dumpOnCrash(
-			self.helperLocalBindingHandle,
-			path,
-		)
-		print("Dump path: %s" % path)  # noqa: UP031
-
 	def _get_statusBar(self):
-		"""Retrieve the status bar object of the application.
-		If C{NotImplementedError} is raised, L{api.getStatusBar} will resort to
-		perform a lookup by position.
-		If C{None} is returned, L{GlobalCommands.script_reportStatusLine} will
-		in turn resort to reading the bottom line of text written to the
-		display.
-		@rtype: NVDAObject
-		"""
-		if sys.platform != "win32":
-			# AT-SPI finds it by role, where a lookup by position finds whatever lies at the corner.
-			findStatusBar = getattr(api.getForegroundObject(), "findStatusBar", None)
-			return findStatusBar() if findStatusBar is not None else None
-		raise NotImplementedError()
+		"""Retrieve the status bar object of the application."""
+		# AT-SPI finds it by role, where a lookup by position finds whatever lies at the corner.
+		findStatusBar = getattr(api.getForegroundObject(), "findStatusBar", None)
+		return findStatusBar() if findStatusBar is not None else None
 
 	def getStatusBarText(self, obj: NVDAObjects.NVDAObject) -> str:
 		"""Get the text from the given status bar.
@@ -939,13 +485,7 @@ class AppModule(baseObject.ScriptableObject):
 		raise NotImplementedError()
 
 	def _get_statusBarTextInfo(self):
-		"""Retrieve a L{TextInfo} positioned at the status bar of the application.
-		This is used by L{GlobalCommands.script_reportStatusLine} in cases where
-		L{api.getStatusBar} could not locate a proper L{NVDAObject} for the
-		status bar.
-		For this method to get called, L{_get_statusBar} must return C{None}.
-		@rtype: TextInfo
-		"""
+		"""Retrieve a L{TextInfo} positioned at the status bar of the application."""
 		raise NotImplementedError()
 
 	devInfo: list[str]
@@ -991,24 +531,3 @@ class AppProfileTrigger(config.ProfileTrigger):
 
 	def __init__(self, appName):
 		self.spec = "app:%s" % appName  # noqa: UP031
-
-
-def getWmiProcessInfo(processId):
-	"""Retrieve the WMI Win32_Process class instance for a given process.
-	For details about the available properties, see
-	http://msdn.microsoft.com/en-us/library/aa394372%28v=vs.85%29.aspx
-	@param processId: The id of the process in question.
-	@type processId: int
-	@return: The WMI Win32_Process class instance.
-	@raise LookupError: If there was an error retrieving the instance.
-	"""
-	try:
-		wmi = comtypes.client.CoGetObject(r"winmgmts:root\cimv2", dynamic=True)
-		results = wmi.ExecQuery(
-			"select * from Win32_Process where ProcessId = %d" % processId,  # noqa: UP031
-		)
-		for result in results:
-			return result
-	except:  # noqa: E722
-		raise LookupError("Couldn't get process information using WMI")
-	raise LookupError("No such process")

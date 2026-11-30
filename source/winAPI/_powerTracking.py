@@ -12,7 +12,6 @@ The power status can also be reported using script_say_battery_status.
 """
 
 from __future__ import annotations  # noqa: I001
-import ctypes
 from enum import (
 	Enum,
 	IntEnum,
@@ -23,9 +22,8 @@ from enum import (
 
 from logHandler import log
 import ui
-import winBindings.kernel32
-from winBindings.kernel32 import SYSTEM_POWER_STATUS as SystemPowerStatus
 import winKernel
+from winKernel import SYSTEM_POWER_STATUS as SystemPowerStatus
 
 
 BATTERY_LIFE_TIME_UNKNOWN = 0xFFFFFFFF
@@ -99,7 +97,7 @@ def initialize():
 	we fetch the initial power state manually.
 	"""
 	global _powerState
-	systemPowerStatus = winBindings.kernel32.SYSTEM_POWER_STATUS()
+	systemPowerStatus = SystemPowerStatus()
 	if (
 		not winKernel.GetSystemPowerStatus(systemPowerStatus)
 		or systemPowerStatus.BatteryFlag == BatteryFlag.UNKNOWN
@@ -154,7 +152,7 @@ def _getPowerStatus() -> SystemPowerStatus | None:
 	sps = SystemPowerStatus()
 	systemPowerStatusUpdateResult = winKernel.GetSystemPowerStatus(sps)
 	if not systemPowerStatusUpdateResult:
-		log.error(f"Error retrieving power status: {ctypes.GetLastError()}")
+		log.error("Error retrieving power status")
 		return None
 	return sps
 

@@ -11,18 +11,11 @@ Requires Windows 10 version 1703 (Creators Update) or later.
 import ctypes  # noqa: I001
 from collections.abc import Callable
 from contextlib import contextmanager
-import sys
 
 import textUtils
-from winBindings import icu
+from linuxPlatform.utf16 import Utf16Buffer as _createUtf16Buffer
 from logHandler import log
-
-# ICU's offsets and this module's slices count UTF-16 code units; a c_wchar buffer counts them only
-# on Windows.
-if sys.platform == "win32":
-	_createUtf16Buffer = ctypes.create_unicode_buffer
-else:
-	from linuxPlatform.utf16 import Utf16Buffer as _createUtf16Buffer
+from winBindings import icu
 
 _ROOT_LOCALE: bytes = b""
 """ICU root locale.

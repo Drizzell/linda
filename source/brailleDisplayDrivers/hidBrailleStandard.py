@@ -6,6 +6,7 @@
 from dataclasses import dataclass  # noqa: I001
 import enum
 import itertools
+from typing import Any
 import braille
 import braille.display.driver
 import braille.display.gesture
@@ -13,7 +14,6 @@ import inputCore
 from logHandler import log
 import braille.input.gesture
 import bdDetect
-import hidpi
 import hwIo.hid
 from hwIo import intToByte
 
@@ -73,13 +73,13 @@ class BraillePageUsageID(enum.IntEnum):
 
 @dataclass
 class ButtonCapsInfo:
-	buttonCaps: hidpi.HIDP_VALUE_CAPS
+	buttonCaps: Any
 	relativeIndexInCollection: int = 0
 
 
 class HidBrailleDriver(braille.display.driver.BrailleDisplayDriver):
 	_dev: hwIo.hid.Hid
-	_numberOfCellsValueCaps: hidpi.HIDP_VALUE_CAPS | None = None
+	_numberOfCellsValueCaps: Any | None = None
 	name = "hidBrailleStandard"
 	# Translators: The name of a series of braille displays.
 	description = _("Standard HID Braille Display")
@@ -136,7 +136,7 @@ class HidBrailleDriver(braille.display.driver.BrailleDisplayDriver):
 		self._keysDown = set()
 		self._ignoreKeyReleases = False
 
-	def _findCellValueCaps(self) -> list[hidpi.HIDP_VALUE_CAPS]:
+	def _findCellValueCaps(self) -> list[Any]:
 		return [
 			valueCaps
 			for valueCaps in self._dev.outputValueCaps
@@ -152,7 +152,7 @@ class HidBrailleDriver(braille.display.driver.BrailleDisplayDriver):
 			)
 		]
 
-	def _findNumberOfCellsValueCaps(self) -> hidpi.HIDP_VALUE_CAPS | None:
+	def _findNumberOfCellsValueCaps(self) -> Any | None:
 		for valueCaps in self._dev.inputValueCaps:
 			if (
 				valueCaps.LinkUsagePage == HID_USAGE_PAGE_BRAILLE

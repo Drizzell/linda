@@ -107,11 +107,6 @@ let
     ../engine/Cargo.lock
     ../engine/crates
     ../engine/vbuf
-    ../nvdaHelper/vbufBase/storage.cpp
-    ../nvdaHelper/vbufBase/storage.h
-    ../nvdaHelper/vbufBase/utils.cpp
-    ../nvdaHelper/vbufBase/utils.h
-    ../nvdaHelper/common
     ../tools/cargo-libraries
   ];
   programSources = [

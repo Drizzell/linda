@@ -141,23 +141,23 @@ class Test_MessageDialog_Icons(MDTestBase):
 		mocked_GetIconBundle.assert_not_called()
 
 
-@patch("winsound.MessageBeep")
+@patch("linuxPlatform.messageSounds.play")
 class Test_MessageDialog_Sounds(MDTestBase):
 	"""Test that message dialog sounds are set and played correctly."""
 
 	@parameterized.expand(((DialogType.ERROR,), (DialogType.WARNING,)))
-	def test_playSoundWithTypeWithSound(self, mocked_MessageBeep: MagicMock, type: DialogType):
+	def test_playSoundWithTypeWithSound(self, mocked_play: MagicMock, type: DialogType):
 		"""Test that sounds are played for message dialogs whose type has an associated sound."""
 		self.dialog._setSound(type)
 		self.dialog._playSound()
-		mocked_MessageBeep.assert_called_once()
+		mocked_play.assert_called_once()
 
 	@parameterized.expand(((DialogType.STANDARD,),))
-	def test_playSoundWithTypeWithoutSound(self, mocked_MessageBeep: MagicMock, type: DialogType):
+	def test_playSoundWithTypeWithoutSound(self, mocked_play: MagicMock, type: DialogType):
 		"""Test that no sounds are played for message dialogs whose type has an associated sound."""
 		self.dialog._setSound(type)
 		self.dialog._playSound()
-		mocked_MessageBeep.assert_not_called()
+		mocked_play.assert_not_called()
 
 
 class Test_MessageDialog_Buttons(MDTestBase):

@@ -6,7 +6,7 @@
 from os import (  # noqa: I001
 	PathLike,
 )
-from linuxPlatform.windowsOnly import startfile
+from linuxPlatform.files import startfile
 import os
 from typing import (
 	TYPE_CHECKING,

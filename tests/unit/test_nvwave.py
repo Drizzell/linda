@@ -7,6 +7,7 @@
 
 import unittest  # noqa: I001
 import nvwave
+from linuxPlatform import soundThemes
 from .extensionPointTestHelpers import deciderTester
 import os.path
 import globalVars
@@ -21,10 +22,14 @@ class TestNVWaveExtensionPoints(unittest.TestCase):
 			"asynchronous": False,
 			"isSpeechWaveFileCommand": False,
 		}
+		expectedKwargs = {
+			**kwargs,
+			"fileName": soundThemes.resolveWaveFile(kwargs["fileName"]),
+		}
 		with deciderTester(
 			self,
 			nvwave.decide_playWaveFile,
 			expectedDecision=False,
-			**kwargs,
+			**expectedKwargs,
 		):
 			nvwave.playWaveFile(**kwargs)

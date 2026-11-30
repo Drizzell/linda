@@ -9,12 +9,10 @@ from collections.abc import Callable, Generator
 import os
 import itertools
 import collections
-import sys
-import winsound
 import time
 import weakref
 import re
-from comtypes import COMError
+from linuxPlatform import messageSounds
 
 import wx
 import core
@@ -78,12 +76,11 @@ def reportPassThrough(treeInterceptor, onlyIfChanged=True):
 
 reportPassThrough.last = False
 
-if sys.platform != "win32":
 
-	def _sayCannotClick() -> None:
-		# Translators: Said on Linux when activating an element in browse mode needs a click, which NVDA
-		# cannot make in this session, as in a Wayland session, where it has no pointer.
-		ui.message(_("NVDA cannot click here"))
+def _sayCannotClick() -> None:
+	# Translators: Said on Linux when activating an element in browse mode needs a click, which NVDA
+	# cannot make in this session, as in a Wayland session, where it has no pointer.
+	ui.message(_("NVDA cannot click here"))
 
 
 def mergeQuickNavItemIterators(iterators, direction="next"):
@@ -447,7 +444,7 @@ class BrowseModeTreeInterceptor(treeInterceptorHandler.TreeInterceptor):
 		return config.conf["virtualBuffers"]["trapNonCommandGestures"]
 
 	def script_trapNonCommandGesture(self, gesture):
-		winsound.MessageBeep()
+		messageSounds.beep()
 
 	singleLetterNavEnabled = True  #: Whether single letter navigation scripts should be active (true) or if these letters should fall to the application.
 
@@ -683,18 +680,14 @@ class BrowseModeTreeInterceptor(treeInterceptorHandler.TreeInterceptor):
 			gui.mainFrame.prePopup()
 			d = self.ElementsListDialog(self)
 			d.ShowModal()
-			if sys.platform != "win32":
-				pendingActivate = getattr(d, "_pendingActivate", None)
-				pendingMove = getattr(d, "_pendingMove", None)
-				d.Destroy()
-				gui.mainFrame.postPopup()
-				if pendingActivate is not None:
-					pendingActivate()
-				if pendingMove is not None:
-					core.callLater(100, pendingMove)
-				return
+			pendingActivate = getattr(d, "_pendingActivate", None)
+			pendingMove = getattr(d, "_pendingMove", None)
 			d.Destroy()
 			gui.mainFrame.postPopup()
+			if pendingActivate is not None:
+				pendingActivate()
+			if pendingMove is not None:
+				core.callLater(100, pendingMove)
 
 		wx.CallAfter(run)
 
@@ -708,13 +701,12 @@ class BrowseModeTreeInterceptor(treeInterceptorHandler.TreeInterceptor):
 		@param obj: The object to activate.
 		@type obj: L{NVDAObjects.NVDAObject}
 		"""
-		if sys.platform != "win32":
-			from linuxPlatform import pointer
+		from linuxPlatform import pointer
 
-			canClick = pointer.isAvailable()
-			# A walk that reaches the root has had every action fail, and under a compositor no element has
-			# a location to climb out at, so without the pointer that is where it ends.
-			tried = obj and obj != self.rootNVDAObject
+		canClick = pointer.isAvailable()
+		# A walk that reaches the root has had every action fail, and under a compositor no element has
+		# a location to climb out at, so without the pointer that is where it ends.
+		tried = obj and obj != self.rootNVDAObject
 		while obj and obj != self.rootNVDAObject:
 			try:
 				obj.doAction()
@@ -730,7 +722,7 @@ class BrowseModeTreeInterceptor(treeInterceptorHandler.TreeInterceptor):
 			if not location.width or not location.height:
 				obj = obj.parent
 				continue
-			if sys.platform != "win32" and not canClick:
+			if not canClick:
 				_sayCannotClick()
 				break
 			log.debugWarning("Clicking with mouse")
@@ -740,7 +732,7 @@ class BrowseModeTreeInterceptor(treeInterceptorHandler.TreeInterceptor):
 			winUser.setCursorPos(oldX, oldY)
 			break
 		else:
-			if sys.platform != "win32" and tried and not canClick:
+			if tried and not canClick:
 				_sayCannotClick()
 
 	def _activatePosition(self, obj=None):
@@ -1728,7 +1720,7 @@ class ElementsListDialog(
 			self._searchText = ""
 			evt.Skip()
 
-		elif sys.platform == "linux" and (key == wx.WXK_TAB or evt.AltDown() or evt.ControlDown()):
+		elif key == wx.WXK_TAB or evt.AltDown() or evt.ControlDown():
 			# wx on GTK gives the tree the keys Windows keeps for moving between controls and their
 			# Alt shortcuts.
 			self._searchText = ""
@@ -1813,59 +1805,26 @@ class ElementsListDialog(
 		evt.Skip()
 
 	def onAction(self, activate):
-		if sys.platform != "win32":
-			prevFocus = gui.mainFrame.prevFocus
-			document = self.document
-			item = self.tree.GetSelection()
-			item = self.tree.GetItemData(item).item
-			# Save off the last selected element type on to the class so its used in initialization next time.
-			self.__class__.lastSelectedElementType = self.lastSelectedElementType
-			if activate:
-				if self.IsModal():
-					self._pendingActivate = item.activate
-					self.EndModal(wx.ID_OK)
-				else:
-					self.Close()
-					item.activate()
-			else:
-
-				def move():
-					speech.cancelSpeech()
-					# Avoid double announce if item.obj is about to gain focus.
-					if not (
-						document.passThrough
-						and getattr(item, "obj", False)
-						and item.obj != prevFocus
-						and controlTypes.State.FOCUSABLE in item.obj.states
-					):
-						# #8831: Report before moving because moving might change the focus, which
-						# might mutate the document, potentially invalidating info if it is
-						# offset-based.
-						item.report()
-					item.moveTo()
-
-				if self.IsModal():
-					self._pendingMove = move
-					self.EndModal(wx.ID_OK)
-				else:
-					self.Close()
-					core.callLater(100, move)
-			return
 		prevFocus = gui.mainFrame.prevFocus
-		self.Close()
-		# Save off the last selected element type on to the class so its used in initialization next time.
-		self.__class__.lastSelectedElementType = self.lastSelectedElementType
+		document = self.document
 		item = self.tree.GetSelection()
 		item = self.tree.GetItemData(item).item
+		# Save off the last selected element type on to the class so its used in initialization next time.
+		self.__class__.lastSelectedElementType = self.lastSelectedElementType
 		if activate:
-			item.activate()
+			if self.IsModal():
+				self._pendingActivate = item.activate
+				self.EndModal(wx.ID_OK)
+			else:
+				self.Close()
+				item.activate()
 		else:
 
 			def move():
 				speech.cancelSpeech()
 				# Avoid double announce if item.obj is about to gain focus.
 				if not (
-					self.document.passThrough
+					document.passThrough
 					and getattr(item, "obj", False)
 					and item.obj != prevFocus
 					and controlTypes.State.FOCUSABLE in item.obj.states
@@ -1876,9 +1835,12 @@ class ElementsListDialog(
 					item.report()
 				item.moveTo()
 
-			# We must use core.callLater rather than wx.CallLater to ensure that the callback runs within NVDA's core pump.
-			# If it didn't, and it directly or indirectly called wx.Yield, it could start executing NVDA's core pump from within the yield, causing recursion.
-			core.callLater(100, move)
+			if self.IsModal():
+				self._pendingMove = move
+				self.EndModal(wx.ID_OK)
+			else:
+				self.Close()
+				core.callLater(100, move)
 
 
 class BrowseModeDocumentTextInfo(textInfos.TextInfo):
@@ -2704,14 +2666,6 @@ class BrowseModeDocumentTreeInterceptor(
 		2. Then we drop all control fields, leaving only formatChange fields and text.
 		@raise RuntimeError: found unknown command in getTextWithFields()
 		"""
-		if sys.platform == "win32":
-			from NVDAObjects.UIA.wordDocument import WordBrowseModeDocument
-		else:
-			# Linux has no UI Automation; isinstance against an empty tuple is always False.
-			WordBrowseModeDocument = ()
-		from NVDAObjects.window.winword import WordDocumentTreeInterceptor
-
-		microsoftWordMode: bool = isinstance(self, (WordBrowseModeDocument, WordDocumentTreeInterceptor))
 		stack: list[textInfos.FormatField] = [{}]
 		result: textInfos.TextInfo.TextWithFieldsT = []
 		reportFormattingOptions = (
@@ -2736,9 +2690,6 @@ class BrowseModeDocumentTreeInterceptor(
 					role = field.field.get("role")
 					if role == controlTypes.Role.MARKED_CONTENT:
 						style["marked"] = True
-					elif role == controlTypes.Role.LINK and microsoftWordMode:
-						# Due to #16196 and #11427, ignoring color of links in MSWord, since it is reported incorrectly.
-						style["color"] = "MSWordLinkColor"
 					stack.append(style)
 				elif field.command == "controlEnd":
 					del stack[-1]
@@ -3016,7 +2967,7 @@ class BrowseModeDocumentTreeInterceptor(
 		if syncAppSelection:
 			try:
 				self.updateAppSelection()
-			except (NotImplementedError, COMError):
+			except NotImplementedError:
 				log.debugWarning("Synchronising the native selection with focus mode failed", exc_info=True)
 
 	@script(
@@ -3040,7 +2991,7 @@ class BrowseModeDocumentTreeInterceptor(
 				# as the app must be able to support clearing / setting empty selections.
 				self.clearAppSelection()
 				self.updateAppSelection()
-			except (NotImplementedError, COMError):
+			except NotImplementedError:
 				log.debugWarning("updateAppSelection failed", exc_info=True)
 				# Translators: the message when native selection mode is not available in this browse mode document.
 				ui.message(_("Native selection mode unsupported in this document"))
@@ -3051,7 +3002,7 @@ class BrowseModeDocumentTreeInterceptor(
 		else:
 			try:
 				self.collapseAppSelection()
-			except (NotImplementedError, COMError):
+			except NotImplementedError:
 				log.debugWarning("collapseAppSelection failed", exc_info=True)
 			self._nativeAppSelectionMode = False
 			# Translators: reported when native selection mode is toggled off.

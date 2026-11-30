@@ -14,14 +14,11 @@ from typing import (
 	Literal,
 	Optional,
 )
-import comtypes
 import sys
-import winVersion
 import threading
 import os
 import time
 from enum import Enum
-import winBindings.kernel32
 import logHandler
 import languageHandler
 import globalVars
@@ -194,24 +191,6 @@ def doStartupDialogs():
 			_("gesture map File Error"),
 			wx.OK | wx.ICON_EXCLAMATION,
 		)
-	try:
-		import updateCheck
-	except RuntimeError:
-		updateCheck = None
-	if not globalVars.appArgs.secure and not config.isAppX and not globalVars.appArgs.launcher:  # noqa: SIM102
-		if updateCheck and not config.conf["update"]["askedAllowUsageStats"]:
-			# a callback to save config after the usage stats question dialog has been answered.
-			def onResult(ID):
-				import wx
-
-				if ID in (wx.ID_YES, wx.ID_NO):
-					try:
-						config.conf.save()
-					except:  # noqa: E722, S110
-						pass
-
-			# Ask the user if usage stats can be collected.
-			gui.runScriptModalDialog(gui.startupDialogs.AskAllowUsageStatsDialog(None), onResult)
 	_showAddonsErrors()
 
 
@@ -327,13 +306,10 @@ def resetConfiguration(factoryDefaults=False):
 	import bdDetect
 	import hwIo
 	import tones
-	import audio
 	import screenCurtain
 	import mathPres
 	import textUtils._wordSeg
-	import _magnifier as magnifier
 
-	magnifier.terminate()
 	log.debug("Terminating vision")
 	vision.terminate()
 	log.debug("Terminating Screen Curtain")
@@ -352,8 +328,6 @@ def resetConfiguration(factoryDefaults=False):
 	characterProcessing.terminate()
 	log.debug("terminating tones")
 	tones.terminate()
-	log.debug("terminating sound split")
-	audio.soundSplit.terminate()
 	log.debug("Terminating background braille display detection")
 	bdDetect.terminate()
 	log.debug("Terminating background i/o")
@@ -384,9 +358,6 @@ def resetConfiguration(factoryDefaults=False):
 	bdDetect.initialize()
 	# Tones
 	tones.initialize()
-	# Sound split
-	log.debug("initializing sound split")
-	audio.soundSplit.initialize()
 	# Character processing
 	log.debug("initializing character processing")
 	characterProcessing.initialize()
@@ -410,14 +381,9 @@ def resetConfiguration(factoryDefaults=False):
 	vision.initialize()
 	log.debug("initializing Screen Curtain")
 	screenCurtain.initialize()
-	magnifier.initialize()
 	log.debug("Reloading user and locale input gesture maps")
 	inputCore.manager.loadUserGestureMap()
 	inputCore.manager.loadLocaleGestureMap()
-	import audioDucking
-
-	if audioDucking.isAudioDuckingSupported():
-		audioDucking.handlePostConfigProfileSwitch()
 	log.info("Reverted to saved configuration")
 
 
@@ -459,28 +425,14 @@ def getWxLangOrNone() -> Optional["wx.LanguageInfo"]:
 
 def _startNewInstance(newNVDA: NewNVDAInstance):
 	"""
-	If something (eg the installer or exit dialog) has requested a new NVDA instance to start, start it.
+	If something (eg the exit dialog) has requested a new NVDA instance to start, start it.
 	Should only be used by calling triggerNVDAExit and after handleNVDAModuleCleanupBeforeGUIExit and
 	_closeAllWindows.
 	"""
-	import shellapi
-	from winUser import SW_SHOWNORMAL
+	from linuxPlatform import exitGuard
 
 	log.debug(f"Starting new NVDA instance: {newNVDA}")
-	if sys.platform != "win32":
-		from linuxPlatform import exitGuard
-
-		exitGuard.startNewInstance(newNVDA)
-		return
-	shellapi.ShellExecute(
-		hwnd=None,
-		operation=None,
-		file=newNVDA.filePath,
-		parameters=newNVDA.parameters,
-		directory=newNVDA.directory,
-		# #4475: ensure that the first window of the new process is not hidden by providing SW_SHOWNORMAL
-		showCmd=SW_SHOWNORMAL,
-	)
+	exitGuard.startNewInstance(newNVDA)
 
 
 def _doShutdown(newNVDA: NewNVDAInstance | None):
@@ -509,7 +461,7 @@ def triggerNVDAExit(newNVDA: NewNVDAInstance | None = None) -> bool:
 			log.debug("NVDA has already been triggered to exit safely.")
 			return False
 		else:
-			if sys.platform != "win32" and newNVDA is not None:
+			if newNVDA is not None:
 				from linuxPlatform import exitGuard
 
 				exitGuard.expectNewInstance(newNVDA)
@@ -526,23 +478,21 @@ def _closeAllWindows():
 	Ensures the wx mainloop is exited by all the top windows being destroyed.
 	wx objects that don't inherit from wx.Window (eg sysTrayIcon, Menu) need to be manually destroyed.
 	"""
-	if sys.platform != "win32":
-		import wx
-		from linuxPlatform import modalDialogs
-
-		if not modalDialogs.areNoneOpen():
-			# wxGTK cannot end a modal dialog while another runs inside it, nor see those it shows with GTK's
-			# own widgets. So they are ended first, innermost first, and this runs again from the main loop
-			# once they are.
-			modalDialogs.endModalDialogs(
-				wx.ID_CLOSE_ALL,
-				then=_closeAllWindows,
-				until=modalDialogs.areNoneOpen,
-			)
-			return
-	import gui  # noqa: I001
-	from gui.settingsDialogs import SettingsDialog
 	import wx
+	from linuxPlatform import modalDialogs
+
+	if not modalDialogs.areNoneOpen():
+		# wxGTK cannot end a modal dialog while another runs inside it, nor see those it shows with GTK's
+		# own widgets. So they are ended first, innermost first, and this runs again from the main loop
+		# once they are.
+		modalDialogs.endModalDialogs(
+			wx.ID_CLOSE_ALL,
+			then=_closeAllWindows,
+			until=modalDialogs.areNoneOpen,
+		)
+		return
+	import gui
+	from gui.settingsDialogs import SettingsDialog
 
 	app = wx.GetApp()
 
@@ -596,14 +546,6 @@ def _handleNVDAModuleCleanupBeforeGUIExit():
 	import watchdog
 	import _remoteClient
 
-	try:
-		import updateCheck
-
-		# before the GUI is terminated we must terminate the update checker
-		_terminate(updateCheck)
-	except RuntimeError:
-		pass
-
 	# The core is expected to terminate, so we should not treat this as a crash
 	_terminate(watchdog)
 	# plugins must be allowed to close safely before we terminate the GUI as dialogs may be unsaved
@@ -617,25 +559,12 @@ def _handleNVDAModuleCleanupBeforeGUIExit():
 def _initializeObjectCaches():
 	"""
 	Caches the desktop object.
-	This may make information from the desktop window available on the lock screen,
-	however no known exploit is known for this.
-
-	The desktop object must be used, as setting the object caches has side effects,
-	such as focus events.
-	Side effects from events generated while setting these objects may require NVDA to be finished initializing.
-	E.G. An app module for a lockScreen window.
 	The desktop object is an NVDA object without event handlers associated with it.
 	"""
 	import api
-	import NVDAObjects
-	import winUser
+	from linuxPlatform.desktop import Desktop
 
-	if sys.platform == "win32":
-		desktopObject = NVDAObjects.window.Window(windowHandle=winUser.getDesktopWindow())
-	else:
-		from linuxPlatform.desktop import Desktop
-
-		desktopObject = Desktop()
+	desktopObject = Desktop()
 	api.setDesktopObject(desktopObject)
 	api.setForegroundObject(desktopObject)
 	api.setFocusObject(desktopObject)
@@ -685,18 +614,9 @@ def _setUpWxApp() -> "wx.App":
 			"""
 
 	# wxPython puts SIGINT back to its default action, which ends the process at once, unless told not to.
-	# On Linux linuxPlatform.quitSignals has already given it to GLib to exit NVDA properly, or left it
+	# linuxPlatform.quitSignals has already given it to GLib to exit NVDA properly, or left it
 	# ignored where NVDA was started with it ignored.
-	app = App(redirect=False, clearSigInt=sys.platform == "win32")
-
-	# We support queryEndSession events, but in general don't do anything for them.
-	# However, when running as a Windows Store application, we do want to request to be restarted for updates
-	def onQueryEndSession(evt):
-		if config.isAppX:
-			# Automatically restart NVDA on Windows Store update
-			winBindings.kernel32.RegisterApplicationRestart(None, 0)
-
-	app.Bind(wx.EVT_QUERY_END_SESSION, onQueryEndSession)
+	app = App(redirect=False, clearSigInt=False)
 
 	def returnFalse() -> Literal[False]:
 		return False
@@ -716,7 +636,7 @@ def _setUpWxApp() -> "wx.App":
 				)
 			except Exception:
 				log.exception("Error playing exit sound")
-		log.info("Windows session ending")
+		log.info("Session ending")
 
 	app.Bind(wx.EVT_END_SESSION, onEndSession)
 
@@ -725,17 +645,12 @@ def _setUpWxApp() -> "wx.App":
 
 def main():
 	"""NVDA's core main loop.
-	This initializes all modules such as audio, IAccessible, keyboard, mouse, and GUI.
+	This initializes all modules such as audio, AT-SPI accessibility, keyboard, mouse, and GUI.
 	Then it initialises the wx application object and sets up the core pump,
 	which checks the queues and executes functions when requested.
 	Finally, it starts the wx main loop.
 	"""
 	log.debug("Core starting")
-	if NVDAState.isRunningAsSource():
-		# When running as packaged version, DPI awareness is set via the app manifest.
-		from winAPI.dpiAwareness import setDPIAwareness
-
-		setDPIAwareness()
 
 	import config
 	from utils.security import isRunningOnSecureDesktop
@@ -782,9 +697,7 @@ def main():
 		except Exception:  # noqa: BLE001, S110
 			pass
 	logHandler.setLogLevelFromConfig()
-	log.info(f"Windows version: {winVersion.getWinVer()}")
 	log.info("Using Python version %s" % sys.version)  # noqa: UP031
-	log.info("Using comtypes version %s" % comtypes.__version__)  # noqa: UP031
 	from utils import schedule
 
 	schedule.initialize()
@@ -828,10 +741,6 @@ def main():
 	import tones
 
 	tones.initialize()
-	log.debug("Initializing sound split")
-	import audio
-
-	audio.soundSplit.initialize()
 	import speechDictHandler
 
 	log.debug("Speech Dictionary processing")
@@ -879,19 +788,10 @@ def main():
 
 	log.debug("Initializing vision")
 	vision.initialize()
-	import displayModel
-
-	log.debug("Initializing displayModel")
-	displayModel.initialize()
 	log.debug("Initializing GUI")
 	import gui
 
 	gui.initialize()
-	import audioDucking
-
-	if audioDucking.isAudioDuckingSupported():
-		# the GUI mainloop must be running for this to work so delay it
-		wx.CallAfter(audioDucking.initialize)
 
 	from winAPI.messageWindow import _MessageWindow  # noqa: I001
 	import buildVersion
@@ -917,38 +817,10 @@ def main():
 
 	_initializeObjectCaches()
 
-	import JABHandler
+	from linuxPlatform import accessibility
 
-	# Linux has no Access Bridge to miss: Java applications are reached there through AT-SPI, so its
-	# absence is no warning. Empty, and so catching nothing, on Windows.
-	bridgeAbsentOnLinux = (NotImplementedError,) if sys.platform != "win32" else ()
-	log.debug("initializing Java Access Bridge support")
-	try:
-		JABHandler.initialize()
-		log.info("Java Access Bridge support initialized")
-	except bridgeAbsentOnLinux:
-		log.debug("No Java Access Bridge on Linux; Java applications are reached through AT-SPI")
-	except NotImplementedError:
-		log.warning("Java Access Bridge not available")
-	except:  # noqa: E722
-		log.error("Error initializing Java Access Bridge support", exc_info=True)  # noqa: G201
-	import winConsoleHandler
-
-	log.debug("Initializing legacy winConsole support")
-	winConsoleHandler.initialize()
-	import UIAHandler
-
-	log.debug("Initializing UIA support")
-	try:
-		UIAHandler.initialize()
-	except RuntimeError:
-		log.warning("UIA disabled in configuration")
-	except:  # noqa: E722
-		log.error("Error initializing UIA support", exc_info=True)  # noqa: G201
-	import IAccessibleHandler
-
-	log.debug("Initializing IAccessible support")
-	IAccessibleHandler.initialize()
+	log.debug("Initializing Linux accessibility support")
+	accessibility.initialize()
 	log.debug("Initializing input core")
 	import inputCore
 
@@ -962,13 +834,6 @@ def main():
 
 	log.debug("initializing mouse handler")
 	mouseHandler.initialize()
-	import touchHandler
-
-	log.debug("Initializing touchHandler")
-	try:
-		touchHandler.initialize()
-	except NotImplementedError:
-		pass
 	import globalPluginHandler
 
 	log.debug("Initializing global plugin handler")
@@ -982,30 +847,7 @@ def main():
 
 	textUtils._wordSeg.initialize()
 
-	if globalVars.appArgs.install or globalVars.appArgs.installSilent:
-		import gui.installerGui
-
-		wx.CallAfter(
-			gui.installerGui.doSilentInstall,
-			copyPortableConfig=globalVars.appArgs.copyPortableConfig,
-			startAfterInstall=not globalVars.appArgs.installSilent,
-		)
-	elif globalVars.appArgs.portablePath and (
-		globalVars.appArgs.createPortable or globalVars.appArgs.createPortableSilent
-	):
-		import gui.installerGui
-
-		isUpdate = gui.installerGui._nvdaExistsInDir(globalVars.appArgs.portablePath)
-		# If we are updating, we don't want to warn for non-empty directory.
-		warnForNonEmptyDirectory = not isUpdate and not globalVars.appArgs.createPortableSilent
-		wx.CallAfter(
-			gui.installerGui.doCreatePortable,
-			portableDirectory=globalVars.appArgs.portablePath,
-			silent=globalVars.appArgs.createPortableSilent,
-			startAfterCreate=not globalVars.appArgs.createPortableSilent,
-			warnForNonEmptyDirectory=warnForNonEmptyDirectory,
-		)
-	elif not globalVars.appArgs.minimal:
+	if not globalVars.appArgs.minimal:
 		if screenCurtain.screenCurtain.enabled:
 			# Translators: This is shown on a braille display (if one is connected) when NVDA starts with the screen curtain enabled.
 			initialMessage = _("NVDA started with screen curtain enabled")
@@ -1016,13 +858,7 @@ def main():
 			braille.handler.message(initialMessage)
 		except:  # noqa: E722
 			log.error("", exc_info=True)  # noqa: G201
-		if globalVars.appArgs.launcher:
-			from gui.startupDialogs import LauncherDialog
-
-			LauncherDialog.run()
-			# LauncherDialog will call doStartupDialogs() afterwards if required.
-		else:
-			wx.CallAfter(doStartupDialogs)
+		wx.CallAfter(doStartupDialogs)
 	import queueHandler
 
 	# Queue the handling of initial focus,
@@ -1067,10 +903,7 @@ def main():
 			self.pending = _PumpPending.NONE
 			watchdog.alive()
 			try:
-				if touchHandler.handler:
-					touchHandler.handler.pump()
-				JABHandler.pumpAll()
-				IAccessibleHandler.pumpAll()
+				accessibility.pumpAll()
 				queueHandler.pumpAll()
 				mouseHandler.pumpAll()
 				braille.pumpAll()
@@ -1089,7 +922,7 @@ def main():
 			if self.pending == _PumpPending.IMMEDIATE:
 				# We don't call processRequest directly because we don't want this to
 				# recurse. Recursing can overflow the stack if there are a flood of
-				# immediate pumps; e.g. touch exploration.
+				# immediate pumps.
 				self.queueRequest()
 			elif self.pending == _PumpPending.DELAYED:
 				self.processRequest()
@@ -1097,34 +930,20 @@ def main():
 	global _pump
 	_pump = CorePump()
 	requestPump()
-	if sys.platform != "win32":
-		from linuxPlatform.wine import server as wineServer
+	from linuxPlatform.wine import server as wineServer
 
-		log.debug("Starting Wine bridge server")
-		try:
-			wineServer.start()
-		except Exception:
-			log.error("Failed to start Wine bridge server", exc_info=True)  # noqa: G201
+	log.debug("Starting Wine bridge server")
+	try:
+		wineServer.start()
+	except Exception:
+		log.error("Failed to start Wine bridge server", exc_info=True)  # noqa: G201
 
 	log.debug("Initializing watchdog")
 	watchdog.initialize()
-	try:
-		import updateCheck
-	except RuntimeError:
-		updateCheck = None
-		log.debug("Update checking not supported")
-	else:
-		log.debug("initializing updateCheck")
-		updateCheck.initialize()
-		log.debug(f"NVDA user ID {updateCheck.state['id']}")
 
 	from winAPI import sessionTracking
 
 	sessionTracking.initialize()
-
-	import _magnifier as magnifier
-
-	magnifier.initialize()
 
 	NVDAState._TrackNVDAInitialization.markInitializationComplete()
 
@@ -1141,22 +960,15 @@ def main():
 
 	log.debug("entering wx application main loop")
 	app.MainLoop()
-	if sys.platform != "win32":
-		from linuxPlatform import quitSignals
+	from linuxPlatform import quitSignals
 
-		quitSignals.mainLoopReturned()
+	quitSignals.mainLoopReturned()
 
 	log.info("Exiting")
-	# If MainLoop is terminated through WM_QUIT, such as starting an NVDA instance older than 2021.1,
-	# triggerNVDAExit has not been called yet
 	if triggerNVDAExit():
-		log.debug(
-			"NVDA not already exiting, hit catch-all exit trigger."
-			" This likely indicates NVDA is exiting due to WM_QUIT.",
-		)
+		log.debug("NVDA not already exiting, hit catch-all exit trigger.")
 		queueHandler.pumpAll()
 	_terminate(gui)
-	_terminate(magnifier)
 	config.saveOnExit()
 
 	_doLoseFocus()
@@ -1169,17 +981,10 @@ def main():
 	import treeInterceptorHandler
 
 	_terminate(treeInterceptorHandler)
-	if sys.platform != "win32":
-		from linuxPlatform.wine import server as wineServer
-
-		_terminate(wineServer, name="Wine bridge server")
-	_terminate(IAccessibleHandler, name="IAccessible support")
-	_terminate(UIAHandler, name="UIA support")
-	_terminate(winConsoleHandler, name="Legacy winConsole support")
-	_terminate(JABHandler, name="Java Access Bridge support")
+	_terminate(wineServer, name="Wine bridge server")
+	_terminate(accessibility, name="Linux accessibility support")
 	_terminate(appModuleHandler, name="app module handler")
 	_terminate(tones)
-	_terminate(touchHandler)
 	_terminate(keyboardHandler, name="keyboard handler")
 	_terminate(mouseHandler)
 	_terminate(inputCore)
@@ -1197,11 +1002,10 @@ def main():
 	_terminate(dataManager, name="addon dataManager")
 	_terminate(garbageHandler)
 	_terminate(schedule, name="task scheduler")
-	if sys.platform != "win32":
-		# The error sound is asked for on a thread of its own, where it would play over the exit sound.
-		from linuxPlatform import logSupport
+	# The error sound is asked for on a thread of its own, where it would play over the exit sound.
+	from linuxPlatform import logSupport
 
-		logSupport.stopErrorSoundRequests()
+	logSupport.stopErrorSoundRequests()
 
 	if not globalVars.appArgs.minimal and config.conf["general"]["playStartAndExitSounds"]:
 		try:

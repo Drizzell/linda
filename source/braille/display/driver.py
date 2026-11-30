@@ -6,11 +6,9 @@
 from __future__ import annotations
 
 import collections
-import ctypes.wintypes
 import importlib
 import itertools
 import pkgutil
-import sys
 import typing
 from collections.abc import Iterable
 
@@ -20,7 +18,6 @@ import driverHandler
 import hwPortUtils
 import inputCore
 import keyboardHandler
-import winBindings.kernel32
 from autoSettingsUtils.driverSetting import BooleanDriverSetting, NumericDriverSetting
 from logHandler import log
 
@@ -350,10 +347,7 @@ class BrailleDisplayDriver(driverHandler.Driver):
 		"""Base implementation to handle acknowledgement packets."""
 		if not self.receivesAckPackets:
 			raise NotImplementedError("This display driver does not support ACK packet handling")
-		if sys.platform != "win32":
-			braille.handler.ackTimerHandle.cancel()
-		elif not winBindings.kernel32.CancelWaitableTimer(braille.handler.ackTimerHandle):
-			raise ctypes.WinError()
+		braille.handler.ackTimerHandle.cancel()
 		self._awaitingAck = False
 		braille.handler._writeCellsInBackground()
 

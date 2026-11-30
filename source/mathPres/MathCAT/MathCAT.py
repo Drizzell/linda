@@ -4,14 +4,7 @@
 # For full terms and any additional permissions, see the NVDA license file: https://github.com/nvaccess/nvda/blob/master/copying.txt
 
 import re  # noqa: I001
-import sys
 from collections.abc import Generator
-from ctypes import (
-	Array,
-	WinError,
-	c_wchar,
-	windll,
-)
 from os import path
 from typing import TYPE_CHECKING
 
@@ -19,14 +12,11 @@ import braille
 import braille.regions.base
 import braille.regions.NVDAObject
 import config
-import gui
 import libmathcat_py as libmathcat
 import speech
 import ui
 import vision
-import winKernel
-import winUser
-from api import getClipData
+from api import copyToClip
 from keyboardHandler import KeyboardInputGesture
 from globalCommands import SCRCAT_MATH_NAV
 from logHandler import log
@@ -43,13 +33,11 @@ from synthDriverHandler import (
 	SynthDriver,
 	getSynth,
 )
-from textUtils import WCHAR_ENCODING
 
 import mathPres
 from .localization import getLanguageToUse
 from .navCommands import NAV_COMMANDS
 from ._navNodeMapping import (
-	_NAV_NODE_ID_PREFIX,
 	prepareMathMlForNavigation,
 	removeSyntheticIdsFromMathMl,
 )
@@ -80,16 +68,6 @@ class MathCATInteraction(mathPres.MathInteractionNVDAObject):
 	"""An NVDA object used to interact with MathML."""
 
 	__gestures = {}  # noqa: RUF012
-
-	# Put MathML or other formats on the clipboard.
-	# MathML is put on the clipboard using the two formats below (defined by MathML spec)
-	# We use both formats because some apps may only use one or the other
-	# Note: filed https://github.com/nvaccess/nvda/issues/13240 to make this usable outside of MathCAT
-	if sys.platform == "win32":
-		CF_MathML: int = windll.user32.RegisterClipboardFormatW("MathML")
-		CF_MathML_Presentation: int = windll.user32.RegisterClipboardFormatW(
-			"MathML Presentation",
-		)
 
 	def __init__(
 		self,
@@ -137,30 +115,7 @@ class MathCATInteraction(mathPres.MathInteractionNVDAObject):
 
 	def _getHighlightRect(self) -> "RectLTRB | None":
 		"""Get the navigation rectangle for a supported web math source object."""
-		sourceObj = self.sourceObj
-		if sys.platform != "win32" or not sourceObj:
-			return None
-		# Avoid importing ia2Web at startup.
-		from NVDAObjects.IAccessible.ia2Web import Math as Ia2WebMath
-
-		if not isinstance(sourceObj, Ia2WebMath):
-			return None
-		try:
-			nodeId = libmathcat.GetNavigationMathMLId()[0]
-		except Exception:  # noqa: BLE001
-			log.debugWarning("Error getting MathCAT navigation node id", exc_info=True)
-			return None
-		if nodeId in self._mathNodeRectsById:
-			return self._mathNodeRectsById[nodeId]
-		if nodeId.startswith(_NAV_NODE_ID_PREFIX):
-			log.debug(
-				f"Math highlight found synthetic MathML id {nodeId!r}, but it has no mapped IA2 rectangle",
-			)
-		log.debug(f"Math highlight falling back to source rectangle for node id {nodeId!r}")
-		if sourceObj.hasIrrelevantLocation:
-			return None
-		location = sourceObj.location
-		return location.toLTRB() if location else None
+		return None
 
 	def _updateMathHighlight(self) -> None:
 		if vision.handler:
@@ -322,64 +277,13 @@ class MathCATInteraction(mathPres.MathInteractionNVDAObject):
 		isMathML: bool,
 		notify: bool | None = False,
 	) -> bool:
-		"""Copies the given text to the windows clipboard.
+		"""Copies the given text to the clipboard.
 
 		:param text: the text which will be copied to the clipboard.
 		:param notify: whether to emit a confirmation message.
 		:returns: True if it succeeds, False otherwise.
 		"""
-		if sys.platform != "win32":
-			from api import copyToClip
-
-			return copyToClip(text, notify)
-
-		# copied from api.py and modified to use CF_MathML_Presentation
-		if not isinstance(text, str) or len(text) == 0:
-			return False
-
-		try:
-			with winUser.openClipboard(gui.mainFrame.Handle):
-				winUser.emptyClipboard()
-				if isMathML:
-					self._setClipboardData(self.CF_MathML, '<?xml version="1.0"?>' + text)
-					self._setClipboardData(self.CF_MathML_Presentation, '<?xml version="1.0"?>' + text)
-				self._setClipboardData(winUser.CF_UNICODETEXT, text)
-			got: str = getClipData()
-		except OSError:
-			if notify:
-				ui.reportTextCopiedToClipboard()  # No argument reports a failure.
-			return False
-		if got == text:
-			if notify:
-				ui.reportTextCopiedToClipboard(text)
-			return True
-		if notify:
-			ui.reportTextCopiedToClipboard()  # No argument reports a failure.
-		return False
-
-	def _setClipboardData(self, format: int, data: str) -> None:
-		"""Sets the clipboard data to the given data with the specified format.
-
-		:param format: The format for the clipboard data.
-			This is an integer format code returned by windll.user32.RegisterClipboardFormatW.
-		:param data: The data to set on the clipboard.
-		"""
-		# Need to support MathML Presentation, so this is copied from winUser.py and the first two lines are removed
-		# For now only unicode is a supported format
-		text: str = data
-		bufLen: int = len(text.encode(WCHAR_ENCODING, errors="surrogatepass")) + 2
-		# Allocate global memory
-		h: winKernel.HGLOBAL = winKernel.HGLOBAL.alloc(winKernel.GMEM_MOVEABLE, bufLen)
-		# Acquire a lock to the global memory receiving a local memory address
-		with h.lock() as addr:
-			# Write the text into the allocated memory
-			buf: Array[c_wchar] = (c_wchar * bufLen).from_address(addr)
-			buf.value = text
-		# Set the clipboard data with the global memory
-		if not windll.user32.SetClipboardData(format, h):
-			raise WinError()
-		# NULL the global memory handle so that it is not freed at the end of scope as the clipboard now has it.
-		h.forget()
+		return copyToClip(text, notify)
 
 
 class MathCAT(mathPres.MathPresentationProvider):

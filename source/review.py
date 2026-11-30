@@ -6,12 +6,9 @@
 
 import api  # noqa: I001
 from baseObject import ScriptableObject
-import winUser
 from logHandler import log
 from NVDAObjects import NVDAObject, NVDAObjectTextInfo
-from NVDAObjects.window import Window
 from treeInterceptorHandler import DocumentTreeInterceptor
-from displayModel import DisplayModelTextInfo
 import textInfos
 import config
 
@@ -57,27 +54,8 @@ def getDocumentPosition(obj):
 
 
 def getScreenPosition(obj):
-	"""
-	Fetches a TextInfo instance suitable for reviewing the screen, positioned at the given object's coordinates.
-	@param obj: the NVDAObject to review
-	@type obj: L{NVDAObject}
-	@return: the TextInfo instance and the Scriptable object the TextInfo instance is referencing, or None on error.
-	@rtype: (L{TextInfo},L{ScriptableObject})
-	"""
-	focus = api.getFocusObject()
-	while focus and not isinstance(focus, Window):
-		focus = focus.parent
-	if not focus:
-		return None
-	w = winUser.getAncestor(focus.windowHandle, winUser.GA_ROOT) or focus.windowHandle
-	s = Window(windowHandle=w)
-	if s:
-		s.redraw()
-		try:
-			pos = DisplayModelTextInfo(s, obj)
-		except LookupError:
-			pos = DisplayModelTextInfo(s, textInfos.POSITION_FIRST)
-		return pos, pos.obj
+	"""Screen review requires a GDI display model and is not available on Linux."""
+	return
 
 
 modes = [
@@ -85,8 +63,6 @@ modes = [
 	("object", _("Object review"), getObjectPosition),
 	# Translators: One of the review modes.
 	("document", _("Document review"), getDocumentPosition),
-	# Translators: One of the review modes.
-	("screen", _("Screen review"), getScreenPosition),
 ]
 
 _currentMode = 0

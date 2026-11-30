@@ -1,6 +1,6 @@
 """One import-surface check, run in a fresh interpreter; test_importSurface.py starts it.
 
-usage: importSurfaceProbe.py RESULT_JSON core|sweep|hazard NAME|refuse|noLouis|refuseWhen CONDITION [ENTRY]
+usage: importSurfaceProbe.py RESULT_JSON core|sweep|hazard NAME|refuse|noLouis|refuseWhen CONDITION
 
 It writes its findings to RESULT_JSON and exits 0 whatever they are; deciding pass or fail is the
 test's job. The findings include what harness.Checks recorded in this process, so that the test can
@@ -29,11 +29,6 @@ workDir: str | None = None
 #: The standard library changes behaviour when any of these imports.
 neverImportable = frozenset({"winreg", "msvcrt", "_winapi"})
 
-#: Modules the sweep never imports, because importing them does something other than define them.
-notImported = {
-	"setup": "py2exe build script: importing it starts a build",
-}
-
 
 def _loadHarness() -> types.ModuleType:
 	# By its path, as this runs with -I and tests/linux stays off sys.path.
@@ -54,18 +49,13 @@ def _record(kind: str, **fields: object) -> None:
 	events.append({"kind": kind, "pid": os.getpid(), **fields})
 
 
-def auditedSince(start: int) -> list[str]:
-	"""What each NoLinuxImplementation made since events held start entries names, raised or not."""
-	return [event["what"] for event in events[start:] if event["kind"] == "noLinuxImplementation"]
-
-
 def writeViolations() -> list[str]:
 	"""Each write under source/ or tests/unit this process tried, which harness.Checks refused."""
 	return [f"{event['event']} {event['path']}" for event in events if event["kind"] == "write"]
 
 
 def prepare() -> None:
-	"""bootstrap.install() and the preconditions nvda.pyw and core.main establish before imports."""
+	"""bootstrap.install() and the preconditions linda.py and core.main establish before imports."""
 	global workDir
 	workDir = tempfile.mkdtemp(prefix="nvda-probe-")
 	harness.prepareChild("config", Path(workDir))
@@ -115,13 +105,9 @@ def coreMainImports() -> list[dict]:
 	return steps
 
 
-_finderFile = os.path.join(SOURCE, "linuxPlatform", "finder.py")
-
-
 def _failure(e: BaseException) -> dict:
 	frames = traceback.extract_tb(e.__traceback__)
-	# Where the failing import is written, not the finder that refused it.
-	inSource = [f for f in frames if f.filename.startswith(SOURCE) and f.filename != _finderFile]
+	inSource = [f for f in frames if f.filename.startswith(SOURCE)]
 	where = inSource[-1] if inSource else (frames[-1] if frames else None)
 	return {
 		"type": f"{type(e).__module__}.{type(e).__qualname__}",
@@ -169,16 +155,21 @@ def allSourceModules() -> list[str]:
 		dirNames[:] = sorted(d for d in dirNames if d != "__pycache__")
 		rel = os.path.relpath(dirPath, SOURCE)
 		parts = [] if rel == "." else rel.split(os.sep)
-		# Their files are imported under the names they replace or stand in for.
-		if parts[:2] in (["linuxPlatform", "replacements"], ["linuxPlatform", "standIns"]):
-			dirNames[:] = []
-			continue
 		for fileName in sorted(fileNames):
 			if not fileName.endswith(".py"):
 				continue
 			stem = fileName[:-3]
 			modules.append(".".join(parts if stem == "__init__" else [*parts, stem]))
 	return sorted(m for m in modules if m)
+
+
+def _isReferenceAppModule(module: str) -> bool:
+	if not module.startswith("appModules."):
+		return False
+	from linuxPlatform import processes
+
+	top = module.split(".")[1]
+	return top not in (processes.portedAppModules | processes.waylandAppModules)
 
 
 def _importInChild(module: str, timeout: int) -> dict:
@@ -191,7 +182,6 @@ def _importInChild(module: str, timeout: int) -> dict:
 		del events[:]
 		try:
 			imported = importlib.import_module(module)
-			# The file actually loaded, which for a replaced module is not upstream's.
 			result = {"status": "ok", "file": getattr(imported, "__file__", None)}
 		except BaseException as e:  # noqa: BLE001
 			result = {"status": "fail", **_failure(e)}
@@ -220,8 +210,11 @@ def runSweep() -> dict:
 	windowsModulesLoaded = {}
 	inChildren: list[str] = []
 	for module in allSourceModules():
-		if module in notImported:
-			results[module] = {"status": "notImported", "reason": notImported[module]}
+		if _isReferenceAppModule(module):
+			results[module] = {
+				"status": "notImported",
+				"reason": "unported Windows appModule kept as reference for Wine accessibility",
+			}
 			continue
 		result = results[module] = _importInChild(module, timeout=60)
 		inChildren.extend(result.pop("writeViolations", ()))
@@ -246,87 +239,6 @@ def _outcome(call: object) -> dict:
 	return {"raised": None, "returned": repr(value)}
 
 
-def _callWithNones(func: object) -> object:
-	"""Call func with None for each parameter it requires, as a caller that got that far would."""
-	import inspect
-
-	try:
-		parameters = inspect.signature(func).parameters.values()
-	except (TypeError, ValueError):
-		return func()
-	required = [
-		p
-		for p in parameters
-		if p.default is inspect.Parameter.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
-	]
-	return func(
-		*(None for p in required if p.kind is not p.KEYWORD_ONLY),
-		**{p.name: None for p in required if p.kind is p.KEYWORD_ONLY},
-	)
-
-
-def _standInSurface() -> dict:
-	"""What every public name each stand-in module defines does when used: called for a function,
-	constructed for a class, and every public method or property of a class that constructs."""
-	import ctypes
-	import enum
-	import inspect
-
-	from comtypes import IUnknown
-	from linuxPlatform import finder
-
-	def category(cls: type) -> str:
-		if issubclass(cls, BaseException):
-			return "exception"
-		if issubclass(cls, enum.Enum):
-			return "enum"
-		if issubclass(cls, IUnknown):
-			return "interface"
-		if issubclass(cls, (ctypes._SimpleCData, ctypes.Structure, ctypes.Union, ctypes._Pointer)):
-			return "ctypesType"
-		return "class"
-
-	surface: dict[str, dict] = {}
-	for moduleName in finder.standInModules:
-		module = importlib.import_module(moduleName)
-		for attr in sorted(vars(module)):
-			if attr.startswith("_"):
-				continue
-			obj = getattr(module, attr)
-			label = f"{moduleName}.{attr}"
-			if inspect.ismodule(obj):
-				continue
-			if not (inspect.isclass(obj) or callable(obj)):
-				surface[label] = {"kind": "value", "type": type(obj).__name__}
-				continue
-			if getattr(obj, "__module__", None) != moduleName:
-				# Imported, from another stand-in or from ctypes, and covered where it is defined.
-				continue
-			if not inspect.isclass(obj):
-				surface[label] = {"kind": "function", **_outcome(lambda obj=obj: _callWithNones(obj))}
-				continue
-			made: list[object] = []
-			outcome = _outcome(lambda obj=obj, made=made: made.append(_callWithNones(obj)))
-			surface[label] = {"kind": "class", "category": category(obj), **outcome}
-			for memberName, member in vars(obj).items():
-				if memberName.startswith("_"):
-					continue
-				memberLabel = f"{label}.{memberName}"
-				if isinstance(member, property):
-					if made:
-						surface[memberLabel] = {
-							"kind": "property",
-							**_outcome(lambda name=memberName, made=made: getattr(made[0], name)),
-						}
-				elif isinstance(member, (staticmethod, classmethod)):
-					bound = getattr(obj, memberName)
-					surface[memberLabel] = {"kind": "method", **_outcome(lambda f=bound: _callWithNones(f))}
-				elif inspect.isfunction(member) and made:
-					bound = getattr(made[0], memberName)
-					surface[memberLabel] = {"kind": "method", **_outcome(lambda f=bound: _callWithNones(f))}
-	return surface
-
-
 def runHazard(name: str) -> dict:
 	import ctypes
 
@@ -339,24 +251,6 @@ def runHazard(name: str) -> dict:
 				findable = False
 			found[module] = {"inSysModules": module in sys.modules, "findable": findable}
 		return {"found": found}
-	if name == "shadowsRefused":
-		# A file named after a module Linux never provides, anywhere on sys.path, must not import,
-		# and nor may a file added to a replaced package's search path.
-		shadowDir = tempfile.mkdtemp()
-		for fileName in ("winreg.py", "msvcrt.py", "injected.py"):
-			with open(os.path.join(shadowDir, fileName), "w", encoding="utf-8") as f:
-				f.write("")
-		sys.path.insert(0, shadowDir)
-		import comtypes.gen
-		import NVDAHelper
-
-		paths = {"NVDAHelper": list(NVDAHelper.__path__), "comtypes.gen": list(comtypes.gen.__path__)}
-		comtypes.gen.__path__.append(shadowDir)
-		outcomes = {
-			module: _outcome(lambda module=module: importlib.import_module(module))
-			for module in ("winreg", "msvcrt", "comtypes.gen.injected", "NVDAHelper.localWin10")
-		}
-		return {"paths": paths, "outcomes": outcomes}
 	if name == "mimetypes":
 		import mimetypes
 
@@ -380,115 +274,7 @@ def runHazard(name: str) -> dict:
 			"libraryType": type(louis.liblouis).__name__,
 			"version": louis.version(),
 		}
-	if name == "standInCalls":
-		import winsound
-
-		import comtypes
-		import comtypes.client
-		from pycaw.utils import AudioUtilities
-
-		start = len(events)
-		calls = {
-			"ctypes.windll.kernel32.GetTickCount()": lambda: ctypes.windll.kernel32.GetTickCount(),
-			"ctypes.oledll.ole32.CoInitialize(None)": lambda: ctypes.oledll.ole32.CoInitialize(None),
-			"ctypes.WinDLL('user32').MessageBeep(0)": lambda: ctypes.WinDLL("user32").MessageBeep(0),
-			"WINFUNCTYPE prototype bound to user32.GetForegroundWindow": lambda: ctypes.WINFUNCTYPE(
-				ctypes.c_void_p
-			)(
-				("GetForegroundWindow", ctypes.windll.user32),
-			)(),
-			"ctypes.GetLastError()": lambda: ctypes.GetLastError(),
-			"ctypes.FormatError(5)": lambda: ctypes.FormatError(5),
-			"ctypes.WinError()": lambda: ctypes.WinError(),
-			"winsound.MessageBeep()": lambda: winsound.MessageBeep(),
-			"comtypes.CoCreateInstance(GUID())": lambda: comtypes.CoCreateInstance(comtypes.GUID()),
-			"comtypes.client.CreateObject('SAPI.SpVoice')": lambda: comtypes.client.CreateObject(
-				"SAPI.SpVoice"
-			),
-			"comtypes.COMObject()": lambda: comtypes.COMObject(),
-			"pycaw AudioUtilities.GetAllSessions()": lambda: AudioUtilities.GetAllSessions(),
-			"WINFUNCTYPE COM method prototype": lambda: ctypes.WINFUNCTYPE(ctypes.HRESULT)(3, "Release")(),
-		}
-		outcomes = {label: _outcome(call) for label, call in calls.items()}
-		callback = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_int)(lambda x: x * 2)
-		found = {
-			"outcomes": outcomes,
-			"callbackIsCFuncPtr": isinstance(callback, ctypes._CFuncPtr),
-			"callbackResult": callback(21),
-			"truthiness": {
-				"ctypes.windll.user32": bool(ctypes.windll.user32),
-				"ctypes.WinDLL('user32')": bool(ctypes.WinDLL("user32")),
-				"ctypes.oledll.ole32": bool(ctypes.oledll.ole32),
-			},
-			"privateAttribute": _outcome(lambda: ctypes.windll.user32._funcptr),
-		}
-		return {**found, "audited": auditedSince(start)}
-	if name == "standInSurface":
-		return _standInSurface()
-	if name == "replacedNames":
-		import IAccessibleHandler
-		import UIAHandler
-
-		start = len(events)
-
-		def fromImport() -> None:
-			from UIAHandler import getUIAUnitFromNVDAUnit  # noqa: F401
-
-		outcomes = {
-			"IAccessibleHandler.NVDARoleFromAttr": _outcome(lambda: IAccessibleHandler.NVDARoleFromAttr),
-			"UIAHandler.UIA_NativeWindowHandlePropertyId": _outcome(
-				lambda: UIAHandler.UIA_NativeWindowHandlePropertyId,
-			),
-			"from UIAHandler import getUIAUnitFromNVDAUnit": _outcome(fromImport),
-			"UIAHandler.__wrapped__": _outcome(lambda: UIAHandler.__wrapped__),
-			"from IAccessibleHandler import *": _outcome(
-				lambda: __import__("IAccessibleHandler", fromlist=["*"]),
-			),
-			"IAccessibleHandler.RelationType": _outcome(lambda: IAccessibleHandler.RelationType.__name__),
-			"UIAHandler.handler": _outcome(lambda: UIAHandler.handler),
-			"hasattr(UIAHandler, 'UIA')": _outcome(lambda: hasattr(UIAHandler, "UIA")),
-			"getattr(IAccessibleHandler, 'IA2', None)": _outcome(
-				lambda: getattr(IAccessibleHandler, "IA2", None),
-			),
-		}
-		try:
-			IAccessibleHandler.accFocus  # noqa: B018
-		except BaseException as e:  # noqa: BLE001
-			caughtAs = [
-				base.__name__ for base in (AttributeError, NotImplementedError) if isinstance(e, base)
-			]
-		return {"outcomes": outcomes, "audited": auditedSince(start), "caughtAs": caughtAs}
-	if name == "addonAppModules":
-		# App modules outside NVDA's own, as add-ons install them, that use a name the replacements lack
-		# when they are imported.
-		import appModuleHandler
-		import appModules
-		from linuxPlatform import processes
-
-		addonDir = tempfile.mkdtemp(prefix="nvda-addon-")
-		sources = {
-			"addonfromimport": "from UIAHandler import UIA\n",
-			"addonattribute": "import IAccessibleHandler\nIA2 = IAccessibleHandler.IA2\n",
-		}
-		for moduleName, text in sources.items():
-			with open(os.path.join(addonDir, f"{moduleName}.py"), "w", encoding="utf-8") as f:
-				f.write(
-					f"import appModuleHandler\n{text}\nclass AppModule(appModuleHandler.AppModule):\n\tpass\n"
-				)
-		appModules.__path__.append(addonDir)
-		outcomes = {}
-		try:
-			for moduleName in sources:
-				processes.getAppName = lambda processID, moduleName=moduleName: moduleName
-				outcomes[moduleName] = _outcome(
-					lambda: appModuleHandler.getAppNameFromProcessID(os.getpid() + 1)
-				)
-		finally:
-			shutil.rmtree(addonDir, ignore_errors=True)
-		return outcomes
 	if name == "uiaGuards":
-		# Code that on Windows asks whether a TextInfo or tree interceptor is a UI Automation or
-		# Word one, which Linux never makes.
 		import types
 
 		import controlTypes
@@ -542,42 +328,6 @@ def runHazard(name: str) -> dict:
 			"paragraphs": paragraphs,
 			"linkStyle": [dict(f.field) for f in styles if isinstance(f, textInfos.FieldCommand)],
 		}
-	if name == "guid":
-		from comtypes import GUID
-
-		text = "{618736E0-3C3D-11CF-810C-00AA00389B71}"
-		guid = GUID(text)
-		return {
-			"str": str(guid),
-			"repr": repr(guid),
-			"size": ctypes.sizeof(guid),
-			"nullIsFalse": not GUID(),
-			"setIsTrue": bool(guid),
-			"equalByValue": guid == GUID(text.lower()),
-			"unequal": guid != GUID(),
-			"notEqualToText": guid != text,
-			"hashByValue": hash(guid) == hash(GUID(text)),
-		}
-	if name == "finderTables":
-		from linuxPlatform import finder
-
-		def build(**tables: tuple[str, ...]) -> dict:
-			saved = {key: getattr(finder, key) for key in tables}
-			try:
-				for key, value in tables.items():
-					setattr(finder, key, value)
-				return _outcome(finder._buildTable)
-			finally:
-				for key, value in saved.items():
-					setattr(finder, key, value)
-
-		return {
-			"asListed": _outcome(lambda: len(finder._buildTable())),
-			"neverProvidedListed": build(standInModules=(*finder.standInModules, "winreg")),
-			"listedTwice": build(standInModules=(*finder.standInModules, "winsound")),
-			"keptWithoutReplacedPackage": build(keptSubmodules=("config.configFlags",)),
-			"noFile": build(replacedModules=(*finder.replacedModules, "noSuchReplacement")),
-		}
 	if name == "windowsError":
 		error = WindowsError(2, "x", None, 5)  # noqa: UP024
 		return {
@@ -592,42 +342,28 @@ def runHazard(name: str) -> dict:
 		# Both run on hot paths: the first for every focus and navigator change, the second on every
 		# core pump cycle. A raise from either becomes an ERROR record in the log each time, which the
 		# harness's checks record.
-		import IAccessibleHandler
+		from linuxPlatform import accessibility
 		from utils.security import objectBelowLockScreenAndWindowsIsLocked
 
 		return {
 			"objectBelowLockScreen": _outcome(lambda: objectBelowLockScreenAndWindowsIsLocked(object())),
-			"IAccessibleHandler.pumpAll": _outcome(IAccessibleHandler.pumpAll),
+			"accessibility.pumpAll": _outcome(accessibility.pumpAll),
 		}
 	if name == "installTwice":
-		from linuxPlatform import bootstrap, finder, windowsCtypes
+		from linuxPlatform import bootstrap
 
-		before = {
-			"windll": id(ctypes.windll),
-			"WindowsError": id(builtins.WindowsError),
-			"finders": sum(isinstance(f, finder.PlatformFinder) for f in sys.meta_path),
-		}
+		before = {"WindowsError": id(builtins.WindowsError)}
 		bootstrap.install()
 		bootstrap._installed = False
 		bootstrap.install()
-		windowsCtypes.install()
-		finder.install()
-		after = {
-			"windll": id(ctypes.windll),
-			"WindowsError": id(builtins.WindowsError),
-			"finders": sum(isinstance(f, finder.PlatformFinder) for f in sys.meta_path),
-		}
+		after = {"WindowsError": id(builtins.WindowsError)}
 		return {"before": before, "after": after}
 	raise ValueError(f"unknown hazard {name}")
 
 
 def _installState() -> dict:
-	import ctypes
-
 	return {
-		"windllAdded": hasattr(ctypes, "windll"),
 		"windowsErrorAdded": hasattr(builtins, "WindowsError"),
-		"findersAdded": sum(type(f).__name__ == "PlatformFinder" for f in sys.meta_path),
 	}
 
 
@@ -643,31 +379,20 @@ def runRefuse() -> dict:
 	return {"raised": None}
 
 
-def runRefuseWhen(condition: str, entry: str = "bootstrap") -> dict:
-	"""install() refused by a condition found only after its first check, and called twice, since a
-	caller that catches the refusal may well try again. entry "windowsCtypes" calls
-	windowsCtypes.install() itself, which must refuse as wholly as bootstrap does."""
-	import ctypes
-	import types
-
+def runRefuseWhen(condition: str) -> dict:
+	"""install() refused by a precondition, and called twice, since a caller that catches the
+	refusal may well try again."""
 	sys.path.insert(0, SOURCE)
-	from linuxPlatform import bootstrap, finder, windowsCtypes
+	from linuxPlatform import bootstrap
 
-	if condition == "winregImported":
-		sys.modules["winreg"] = types.ModuleType("winreg")
-	elif condition == "ctypesNameTaken":
-		# The last name install() adds, so that adding them one by one would leave the rest behind.
-		ctypes.HRESULT = ctypes.c_long
-	elif condition == "windowsErrorTaken":
+	if condition == "windowsErrorTaken":
 		builtins.WindowsError = OSError
-	elif condition == "missingReplacement":
-		finder.replacedModules = (*finder.replacedModules, "noSuchReplacement")
 	else:
 		raise ValueError(f"unknown condition {condition}")
 	raised = []
 	for _ in range(2):
 		try:
-			(windowsCtypes.install if entry == "windowsCtypes" else bootstrap.install)()
+			bootstrap.install()
 		except Exception as e:  # noqa: BLE001
 			raised.append(type(e).__name__)
 		else:
@@ -675,9 +400,7 @@ def runRefuseWhen(condition: str, entry: str = "bootstrap") -> dict:
 	return {
 		"raised": raised,
 		"installed": bootstrap._installed,
-		"ctypesNames": sorted(name for name in windowsCtypes.names if hasattr(ctypes, name)),
 		"windowsErrorIsLinux": getattr(builtins, "WindowsError", None) is bootstrap.WindowsError,
-		"findersAdded": sum(isinstance(f, finder.PlatformFinder) for f in sys.meta_path),
 	}
 
 
@@ -703,7 +426,7 @@ def main() -> None:
 		elif mode == "noLouis":
 			result.update(runNoLouis())
 		elif mode == "refuseWhen":
-			result.update(runRefuseWhen(*sys.argv[3:5]))
+			result.update(runRefuseWhen(sys.argv[3]))
 		else:
 			prepare()
 			result["core"] = runCoreMainImports()

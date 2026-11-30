@@ -28,44 +28,6 @@ from logHandler import log
 import bdDetect
 import time
 import datetime
-from winBindings import user32
-import windowUtils
-
-import wx
-
-
-class InvisibleDriverWindow(windowUtils.CustomWindow):
-	className = "Handy_Tech_Server"
-	HT_SLEEP = 100
-	HT_INCREMENT = 1
-	HT_DECREMENT = 0
-
-	def __init__(self):
-		super().__init__("Handy Tech Server")
-		# Register shared window message.
-		# Note: There is no corresponding unregister function.
-		# Still this does no harm if done repeatedly.
-		self.window_message = user32.RegisterWindowMessage("Handy_Tech_Server")
-
-	def windowProc(self, hwnd: int, msg: int, wParam: int, lParam: int):
-		if msg == self.window_message:
-			instanceCount = len(BrailleDisplayDriver._instances)
-			if instanceCount == 0:
-				log.error(
-					"Received Handy_Tech_Server window message while no driver instances are alive",
-				)
-				wx.CallAfter(BrailleDisplayDriver.destroyMessageWindow)
-			elif wParam == self.HT_SLEEP:
-				if instanceCount > 1:
-					log.error(
-						"Received Handy_Tech_Server window message while multiple driver instances are alive",
-					)
-				driver = next(d for d in BrailleDisplayDriver._instances)
-				if lParam == self.HT_INCREMENT:
-					driver.goToSleep()
-				elif lParam == self.HT_DECREMENT:
-					driver.wakeUp()
-			return 0  # success, bypass default window procedure
 
 
 BAUD_RATE = 19200
@@ -783,8 +745,6 @@ class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver, Scriptab
 	receivesAckPackets = True
 	timeout = 0.2
 	_sleepcounter = 0
-	_messageWindow = None
-	_instances = weakref.WeakSet()
 
 	@classmethod
 	def registerAutomaticDetection(cls, driverRegistrar: bdDetect.DriverRegistrar):
@@ -860,11 +820,6 @@ class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver, Scriptab
 
 	_dev: hwIo.Hid | hwIo.Serial | None
 
-	def __new__(cls, *args, **kwargs):
-		obj = super().__new__(cls, *args, **kwargs)
-		cls._instances.add(obj)
-		return obj
-
 	def __init__(self, port="auto"):
 		super().__init__()
 		self.numCells = 0
@@ -920,37 +875,11 @@ class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver, Scriptab
 				log.info(
 					f"Found {self._model.name} connected via {portType} ({port})",
 				)
-				# Create the message window on the ui thread.
-				wx.CallAfter(self.createMessageWindow)
 				break
 			self._dev.close()
 
 		else:
 			raise RuntimeError("No Handy Tech display found")
-
-	@classmethod
-	def createMessageWindow(cls):
-		if cls._messageWindow:
-			return
-		try:
-			cls._sleepcounter = 0
-			cls._messageWindow = InvisibleDriverWindow()
-		except OSError:
-			log.debugWarning("", exc_info=True)
-
-	@classmethod
-	def destroyMessageWindow(cls):
-		if len(cls._instances) > 1:
-			# When switching from automatic detection to manual display selection or vice versa,
-			# there could exist more than one driver instance at a time.
-			# Ensure that the message window won't be destroyed in these cases.
-			return
-		cls._sleepcounter = 0
-		try:
-			cls._messageWindow.destroy()
-		except OSError:
-			log.debugWarning("", exc_info=True)
-		cls._messageWindow = None
 
 	def goToSleep(self):
 		BrailleDisplayDriver._sleepcounter += 1
@@ -988,8 +917,6 @@ class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver, Scriptab
 
 	def terminate(self):
 		try:
-			# Make sure this is called on the ui thread.
-			wx.CallAfter(self.destroyMessageWindow)
 			super().terminate()
 		finally:
 			# We must sleep before closing the  connection as not doing this can leave the display in a bad state where it can not be re-initialized.

@@ -18,18 +18,13 @@ muting and uses wxPython's CallAfter for thread synchronization.
 	not be used directly outside of the remote connection infrastructure.
 """
 
-from enum import IntEnum, nonmember  # noqa: I001
-import os
+import os  # noqa: I001
 from typing import Any
-from linuxPlatform.windowsOnly import winreg
-import sys
 
-import winBindings.sas
 import api
 import braille
 import braille.display
 import braille.extensions
-from config.registry import RegistryKey
 import inputCore
 import nvwave
 import speech
@@ -37,40 +32,10 @@ import tones
 import wx
 from speech.priorities import Spri
 from speech.types import SpeechSequence
-from systemUtils import hasUiAccess
 import ui
 from logHandler import log
-from utils.security import isRunningOnSecureDesktop
 
 from . import cues, input
-
-
-class SoftwareSASGeneration(IntEnum):
-	"""
-	Possible values for the Windows Components | Windows Logon Options | Disable or enable software Secure Attention Sequence group policy.
-
-	Values extracted from WinLogon.admx.
-	<https://www.microsoft.com/en-us/download/details.aspx?id=106254>
-	"""
-
-	NONE = 0
-	"""User mode software cannot simulate the SAS."""
-
-	SYSTEM = 1
-	"""Services can simulate the SAS."""
-
-	UIACCESS = 2
-	"""Ease of Access applications can simulate the SAS"""
-
-	BOTH = 3
-	"""both services and Ease of Access applications can simulate the SAS."""
-
-	KEY: int = nonmember(winreg.HKEY_LOCAL_MACHINE)
-	SUBKEY: str = nonmember(RegistryKey.SYSTEM_POLICIES.value)
-	VALUE_NAME: str = nonmember("SoftwareSASGeneration")
-	DISPLAY_PATH: str = nonmember(
-		rf"HKLM\{RegistryKey.SYSTEM_POLICIES.value}!SoftwareSASGeneration",
-	)
 
 
 def setSpeechCancelledToFalse() -> None:
@@ -170,7 +135,7 @@ class LocalMachine:
 		"""
 		if self.isMuted:
 			return
-		if sys.platform != "win32" and not os.path.exists(fileName):
+		if not os.path.exists(fileName):
 			import ntpath
 
 			import globalVars
@@ -349,20 +314,12 @@ class LocalMachine:
 		pressed: bool | None = None,
 		scan_code: int | None = None,
 	) -> None:
-		"""Simulate a keyboard event on the local machine.
-
-		:param vk_code: Virtual key code to simulate
-		:param extended: Whether this is an extended key
-		:param pressed: True for key press, False for key release
-		"""
-		if sys.platform != "win32":
-			# The transport calls this directly on its reader thread (see transport.py), so a busy
-			# main thread never holds keys down, and hopping back to the main thread here would put the
-			# key behind a leader's leaving that came after it and release what it pressed. The scan code
-			# tells the left Control Windows reports with AltGr from a real one.
-			input.sendKey(vk_code, scan_code, extended, pressed)
-			return
-		wx.CallAfter(input.sendKey, vk_code, None, extended, pressed)
+		"""Simulate a keyboard event on the local machine."""
+		# The transport calls this directly on its reader thread (see transport.py), so a busy
+		# main thread never holds keys down, and hopping back to the main thread here would put the
+		# key behind a leader's leaving that came after it and release what it pressed. The scan code
+		# tells the left Control Windows reports with AltGr from a real one.
+		input.sendKey(vk_code, scan_code, extended, pressed)
 
 	def setClipboardText(self, text: str) -> None:
 		"""Set the local clipboard text from a remote machine.
@@ -373,62 +330,12 @@ class LocalMachine:
 		api.copyToClip(text=text)
 
 	def sendSAS(self) -> None:
-		"""Simulate a secure attention sequence (i.e. control+alt+delete).
-
-		:note: SendSAS requires UI Access. If this fails, a warning is displayed.
-		"""
-		if self._canSendSAS():
-			winBindings.sas.SendSAS(not isRunningOnSecureDesktop())
-		else:
-			# Translators: Message displayed when a remote computer tries to send control+alt+delete but UI Access is disabled.
-			ui.message(pgettext("remote", "Unable to trigger control+alt+delete"))
+		"""Simulate a secure attention sequence (i.e. control+alt+delete)."""
+		log.debug("Unable to simulate the SAS, which is Windows' own and has no counterpart on Linux.")
+		# Translators: Message displayed when a remote computer tries to send control+alt+delete.
+		ui.message(pgettext("remote", "Unable to trigger control+alt+delete"))
 
 	@staticmethod
 	def _canSendSAS() -> bool:
-		"""Determine if we have sufficient permissions to send a secure attention sequence.
-
-		If we can't, a more specific reason is logged.
-
-		:return: True if simulating an SAS should succeed, false otherwise.
-		"""
-		if sys.platform != "win32":
-			log.debug("Unable to simulate the SAS, which is Windows' own and has no counterpart on Linux.")
-			return False
-		if not hasUiAccess():
-			log.debug("Unable to simulate the SAS as NVDA does not have UI Access.")
-			return False
-		# If we have UI Access, whether we can simulate the SAS depends on the Software SAS Generation group policy.
-		try:
-			with winreg.OpenKeyEx(SoftwareSASGeneration.KEY, SoftwareSASGeneration.SUBKEY) as regkey:
-				valueData, valueType = winreg.QueryValueEx(regkey, SoftwareSASGeneration.VALUE_NAME)
-				if valueType != winreg.REG_DWORD:
-					# SoftwareSASGeneration should be a REG_DWORD, but it isn't.
-					# Return False to avoid a false positive.
-					log.debug(
-						f"{SoftwareSASGeneration.DISPLAY_PATH} is not a REG_DWORD. Got {valueType=}, {valueData=}",
-					)
-					return False
-				if valueData not in (SoftwareSASGeneration.UIACCESS, SoftwareSASGeneration.BOTH):
-					# UIAccess means ease of access applications can simulate the SAS,
-					# and both means services and ease of access applications can simulate the SAS.
-					# Since it's neither of these values, we can't simulate an SAS.
-					log.debug(
-						f"The setting of {SoftwareSASGeneration.DISPLAY_PATH} does not allow NVDA to simulate the SAS. Got {valueData=}",
-					)
-					return False
-		except FileNotFoundError:
-			# The group policy is either disabled or not set,
-			# which means that ATs can only simulate the SAS on secure desktops.
-			if not isRunningOnSecureDesktop():
-				log.debug(
-					f"Unable to simulate the SAS as {SoftwareSASGeneration.DISPLAY_PATH} is not set and NVDA is not running on the secure desktop.",
-				)
-				return False
-		except OSError:
-			# Something went wrong trying to read the registry.
-			# Return False to avoid a false positive.
-			log.error(f"Error reading {SoftwareSASGeneration.DISPLAY_PATH}.", exc_info=True)  # noqa: G201
-			return False
-		# None of the known impediments to simulating the SAS seem to hold,
-		# so it should be safe to do so.
-		return True
+		log.debug("Unable to simulate the SAS, which is Windows' own and has no counterpart on Linux.")
+		return False

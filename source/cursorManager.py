@@ -10,7 +10,6 @@ A cursor manager provides caret navigation and selection commands for a virtual 
 """
 
 import weakref  # noqa: I001
-import sys
 
 import wx
 import core
@@ -163,7 +162,7 @@ class FindDialog(
 			caseSensitive=caseSensitive,
 			reverse=self.reverse,
 		)
-		if sys.platform == "linux" and self.IsModal():
+		if self.IsModal():
 			# wxGTK's ShowModal still uses the dialog's window after its loop ends, and NVDA crashes
 			# when that window was destroyed inside the loop; script_find destroys it afterwards.
 			self.EndModal(wx.ID_OK)
@@ -171,7 +170,7 @@ class FindDialog(
 		self.Destroy()
 
 	def onCancel(self, evt):
-		if sys.platform == "linux" and self.IsModal():
+		if self.IsModal():
 			self.EndModal(wx.ID_CANCEL)
 			return
 		self.Destroy()
@@ -352,7 +351,7 @@ class CursorManager(documentBase.TextContainerObject, baseObject.ScriptableObjec
 			else:
 				d.ShowModal()
 				# NVDA's exit destroys the main frame, and the dialog with it, once it has ended the loop.
-				if sys.platform == "linux" and d:
+				if d:
 					d.Destroy()
 				gui.mainFrame.postPopup()
 
@@ -449,7 +448,7 @@ class CursorManager(documentBase.TextContainerObject, baseObject.ScriptableObjec
 		self._caretMovementScriptHelper(gesture, textInfos.UNIT_WORD, 1, extraDetail=True, handleSymbols=True)
 
 	def script_moveByLine_back(self, gesture):
-		if sys.platform != "win32" and config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
+		if config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
 			self._handleParagraphNavigation(gesture, False)
 			return
 		self._caretMovementScriptHelper(gesture, textInfos.UNIT_LINE, -1)
@@ -457,7 +456,7 @@ class CursorManager(documentBase.TextContainerObject, baseObject.ScriptableObjec
 	script_moveByLine_back.resumeSayAllMode = sayAll.CURSOR.CARET
 
 	def script_moveByLine_forward(self, gesture):
-		if sys.platform != "win32" and config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
+		if config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
 			self._handleParagraphNavigation(gesture, True)
 			return
 		self._caretMovementScriptHelper(gesture, textInfos.UNIT_LINE, 1)
@@ -513,7 +512,7 @@ class CursorManager(documentBase.TextContainerObject, baseObject.ScriptableObjec
 			log.error(f"Unexpected ParagraphNavigationFlag value {flag.value}")
 
 	def script_moveByParagraph_back(self, gesture: InputGesture):
-		if sys.platform != "win32" and config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
+		if config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
 			self._caretMovementScriptHelper(gesture, textInfos.UNIT_LINE, -1)
 			return
 		self._handleParagraphNavigation(gesture, False)
@@ -521,7 +520,7 @@ class CursorManager(documentBase.TextContainerObject, baseObject.ScriptableObjec
 	script_moveByParagraph_back.resumeSayAllMode = sayAll.CURSOR.CARET
 
 	def script_moveByParagraph_forward(self, gesture: InputGesture):
-		if sys.platform != "win32" and config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
+		if config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
 			self._caretMovementScriptHelper(gesture, textInfos.UNIT_LINE, 1)
 			return
 		self._handleParagraphNavigation(gesture, True)
@@ -629,13 +628,13 @@ class CursorManager(documentBase.TextContainerObject, baseObject.ScriptableObjec
 		self._selectionMovementScriptHelper(unit=textInfos.UNIT_WORD, direction=-1)
 
 	def script_selectLine_forward(self, gesture):
-		if sys.platform != "win32" and config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
+		if config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
 			self._selectionMovementScriptHelper(unit=textInfos.UNIT_PARAGRAPH, direction=1)
 			return
 		self._selectionMovementScriptHelper(unit=textInfos.UNIT_LINE, direction=1)
 
 	def script_selectLine_back(self, gesture):
-		if sys.platform != "win32" and config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
+		if config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
 			self._selectionMovementScriptHelper(unit=textInfos.UNIT_PARAGRAPH, direction=-1)
 			return
 		self._selectionMovementScriptHelper(unit=textInfos.UNIT_LINE, direction=-1)
@@ -653,13 +652,13 @@ class CursorManager(documentBase.TextContainerObject, baseObject.ScriptableObjec
 		)
 
 	def script_selectParagraph_forward(self, gesture):
-		if sys.platform != "win32" and config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
+		if config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
 			self._selectionMovementScriptHelper(unit=textInfos.UNIT_LINE, direction=1)
 			return
 		self._selectionMovementScriptHelper(unit=textInfos.UNIT_PARAGRAPH, direction=1)
 
 	def script_selectParagraph_back(self, gesture):
-		if sys.platform != "win32" and config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
+		if config.conf["documentNavigation"]["swapLineAndParagraphNavigation"]:
 			self._selectionMovementScriptHelper(unit=textInfos.UNIT_LINE, direction=-1)
 			return
 		self._selectionMovementScriptHelper(unit=textInfos.UNIT_PARAGRAPH, direction=-1)

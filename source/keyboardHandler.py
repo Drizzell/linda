@@ -6,17 +6,14 @@
 
 """Keyboard support"""
 
-import ctypes  # noqa: I001
-import time
+import time  # noqa: I001
 import re
-import sys
 import typing
 from typing import (
 	Optional,
 	Any,
 )
 
-import winVersion
 import winUser
 import vkCodes
 import eventHandler
@@ -34,12 +31,7 @@ import core
 import NVDAState
 from contextlib import contextmanager
 import threading
-import winBindings.kernel32
-import winKernel
-from winBindings import user32
-
-if sys.platform != "win32":
-	from linuxPlatform import inputHook as _linuxInputHook
+from linuxPlatform import inputHook as _linuxInputHook
 
 if typing.TYPE_CHECKING:
 	from NVDAObjects import NVDAObject
@@ -47,45 +39,7 @@ if typing.TYPE_CHECKING:
 
 _watchdogObserver: typing.Optional["WatchdogObserver"] = None
 ignoreInjected = False
-_lastInjectedKeyUp: tuple[int, int] | None = None
-_injectionDoneEvent: int | None = None
 type _ModifierT = tuple[int, bool]  # noqa: PYI043
-_TO_UNICODE_EX_FLAG_NO_STATE_CHANGE = 0x04
-_TO_UNICODE_EX_BUFFER_LENGTH = 5
-_KEY_PRESSED_STATE = 0x80
-
-
-def _getKeyStates(
-	modifierVkCodes: list[int],
-	ignoredModifier: int | None = None,
-) -> ctypes.Array:
-	"""Return keyboard state for ToUnicodeEx while forcing selected modifiers pressed."""
-	states: ctypes.Array = (ctypes.c_ubyte * 256)()
-	for i in range(256):
-		if i in modifierVkCodes and i != ignoredModifier:
-			states[i] = _KEY_PRESSED_STATE
-		else:
-			states[i] = user32.GetKeyState(i)
-	return states
-
-
-def _toUnicodeEx(
-	vkCode: int,
-	scanCode: int,
-	states: ctypes.Array,
-	buffer: ctypes.Array,
-	keyboardLayout: int,
-) -> int:
-	"""Call ToUnicodeEx without modifying keyboard state."""
-	return user32.ToUnicodeEx(
-		vkCode,
-		scanCode,
-		states,
-		buffer,
-		len(buffer),
-		_TO_UNICODE_EX_FLAG_NO_STATE_CHANGE,
-		keyboardLayout,
-	)
 
 
 # Fake vk codes.
@@ -180,30 +134,8 @@ def getNVDAModifierKeys() -> list[tuple[int, bool | None]]:
 
 
 def shouldUseToUnicodeEx(focus: Optional["NVDAObject"] = None):
-	"Returns whether to use ToUnicodeEx to determine typed characters."
-	if not focus:
-		focus = api.getFocusObject()
-	from NVDAObjects.window import Window  # noqa: I001
-	from NVDAObjects.behaviors import KeyboardHandlerBasedTypedCharSupport
-
-	return (
-		# The focused NVDA object should be a real window
-		isinstance(focus, Window)
-		# This is only possible in Windows 10 1607 and above
-		and winVersion.getWinVer() >= winVersion.WIN10_1607
-		and (  # Either of
-			# The focus is within a UWP app, where WM_CHAR never gets sent
-			focus.windowClassName.startswith("Windows.UI.Core")
-			# Or we couldn't inject in-process, and its not a legacy console window without keyboard support.
-			# console windows have their own specific typed character support.
-			or (
-				not (focus.appModule and focus.appModule.helperLocalBindingHandle)
-				and focus.windowClassName != "ConsoleWindowClass"
-			)
-			# Or this is a console with keyboard support, where WM_CHAR messages are doubled
-			or isinstance(focus, KeyboardHandlerBasedTypedCharSupport)
-		)
-	)
+	"""ToUnicodeEx is Windows-only."""
+	return False
 
 
 def internal_keyDownEvent(vkCode: int, scanCode: int, extended: bool, injected: bool) -> bool:
@@ -242,10 +174,7 @@ def internal_keyDownEvent(vkCode: int, scanCode: int, extended: bool, injected: 
 			return True
 
 		keyCounter += 1
-		if sys.platform == "win32":
-			stickyKeysFlags = winUser.getSystemStickyKeys().dwFlags
-		else:
-			stickyKeysFlags = _linuxInputHook.stickyKeysFlags
+		stickyKeysFlags = _linuxInputHook.stickyKeysFlags
 		if stickyNVDAModifier and not stickyKeysFlags & winUser.SKF_STICKYKEYSON:
 			# Sticky keys has been disabled,
 			# so clear the sticky NVDA modifier.
@@ -330,46 +259,16 @@ def internal_keyDownEvent(vkCode: int, scanCode: int, extended: bool, injected: 
 	finally:
 		if _watchdogObserver.isAttemptingRecovery:
 			return True  # noqa: B012
-		# #6017: handle typed characters in Win10 RS2 and above where we can't detect typed characters in-process
-		# This code must be in the 'finally' block as code above returns in several places yet we still want to execute this particular code.
 		focus = api.getFocusObject()
-		if sys.platform != "win32":
-			if (
-				not gestureExecuted
-				and not isNVDAModifierKey(vkCode, extended)
-				and vkCode not in KeyboardInputGesture.NORMAL_MODIFIER_KEYS
-				and any(cls.__module__.startswith("NVDAObjects.Wine") for cls in type(focus).__mro__)
-			):
-				ev = _linuxInputHook.deliveringKey()
-				if ev is not None and ev.typing and ev.text:
-					for ch in ev.text:
-						eventHandler.queueEvent("typedCharacter", focus, ch=ch)
 		if (
-			shouldUseToUnicodeEx(focus)
-			# And we only want to do this if the gesture did not result in an executed action
-			and not gestureExecuted
-			# and not if this gesture is a modifier key
+			not gestureExecuted
 			and not isNVDAModifierKey(vkCode, extended)
 			and vkCode not in KeyboardInputGesture.NORMAL_MODIFIER_KEYS
+			and any(cls.__module__.startswith("NVDAObjects.Wine") for cls in type(focus).__mro__)
 		):
-			keyStates = (ctypes.c_ubyte * 256)()
-			for k in range(256):
-				keyStates[k] = user32.GetKeyState(k)
-			charBuf = ctypes.create_unicode_buffer(5)
-			hkl = user32.GetKeyboardLayout(focus.windowThreadID)
-			# In previous Windows builds, calling ToUnicodeEx would destroy keyboard buffer state and therefore cause the app to not produce the right WM_CHAR message.
-			# However, ToUnicodeEx now can take a new flag of 0x4, which stops it from destroying keyboard state, thus allowing us to safely call it here.
-			res = user32.ToUnicodeEx(
-				vkCode,
-				scanCode,
-				keyStates,
-				charBuf,
-				len(charBuf),
-				0x4,
-				hkl,
-			)
-			if res > 0:
-				for ch in charBuf[:res]:
+			ev = _linuxInputHook.deliveringKey()
+			if ev is not None and ev.typing and ev.text:
+				for ch in ev.text:
 					eventHandler.queueEvent("typedCharacter", focus, ch=ch)
 	return True
 
@@ -395,13 +294,8 @@ def internal_keyUpEvent(vkCode: int, scanCode: int, extended: bool, injected: bo
 		global lastNVDAModifier, lastNVDAModifierReleaseTime, bypassNVDAModifier, passKeyThroughCount, lastPassThroughKeyDown, currentModifiers  # noqa: PLW0602
 		keyCode = (vkCode, extended)
 		# Injected keys should be ignored in some cases.
-		if injected:
-			if not config.conf["keyboard"]["handleInjectedKeys"]:
-				return True
-			if ignoreInjected:
-				if keyCode == _lastInjectedKeyUp:
-					winBindings.kernel32.SetEvent(_injectionDoneEvent)
-				return True
+		if injected and (not config.conf["keyboard"]["handleInjectedKeys"] or ignoreInjected):
+			return True
 
 		if passKeyThroughCount >= 1:
 			if lastPassThroughKeyDown == keyCode:
@@ -447,18 +341,6 @@ def initialize(watchdogObserver: "WatchdogObserver"):
 
 def terminate():
 	winInputHook.terminate()
-
-
-def getInputHkl():
-	"""Obtain the hkl currently being used for input.
-	This retrieves the hkl from the thread of the focused window.
-	"""
-	focus = api.getFocusObject()
-	if focus:
-		thread = focus.windowThreadID
-	else:
-		thread = 0
-	return user32.GetKeyboardLayout(thread)
 
 
 def canModifiersPerformAction(modifiers):
@@ -539,12 +421,7 @@ class KeyboardInputGesture(inputCore.InputGesture):
 		modifiers.discard((vkCode, isExtended))
 		if (
 			vkCode in (winUser.VK_DIVIDE, winUser.VK_MULTIPLY, winUser.VK_SUBTRACT, winUser.VK_ADD)
-			and (
-				winUser.getKeyState(winUser.VK_NUMLOCK)
-				if sys.platform == "win32"
-				else _linuxInputHook.getKeyState(winUser.VK_NUMLOCK)
-			)
-			& 1
+			and _linuxInputHook.getKeyState(winUser.VK_NUMLOCK) & 1
 		):
 			# Some numpad keys have the same vkCode regardless of numlock.
 			# For these keys, treat numlock as a modifier.
@@ -554,10 +431,9 @@ class KeyboardInputGesture(inputCore.InputGesture):
 		self.scanCode = scanCode
 		self.isExtended = isExtended
 		super().__init__()
-		if sys.platform != "win32":
-			#: The key event the gesture was made from, when the keyboard delivered it; None for an
-			#: emulated gesture.
-			self._linuxKeyEvent = _linuxInputHook.deliveringKey()
+		#: The key event the gesture was made from, when the keyboard delivered it; None for an
+		#: emulated gesture.
+		self._linuxKeyEvent = _linuxInputHook.deliveringKey()
 
 	@classmethod
 	def _generalizeModifiers(cls, modifiers: _ModifierT) -> _ModifierT:
@@ -593,10 +469,7 @@ class KeyboardInputGesture(inputCore.InputGesture):
 		if self.vkCode == vkCodes.VK_PACKET:
 			# Unicode character from non-keyboard input.
 			return chr(self.scanCode)
-		if sys.platform == "win32":
-			vkChar = user32.MapVirtualKeyEx(self.vkCode, winUser.MAPVK_VK_TO_CHAR, getInputHkl())
-		else:
-			vkChar = _linuxInputHook.mapVirtualKeyToChar(self.vkCode)
+		vkChar = _linuxInputHook.mapVirtualKeyToChar(self.vkCode)
 		# the highest bit of a 32 bit value denotes a dead key
 		DEAD_KEY_FLAG = 0x80000000
 		if vkChar > 0 and not (vkChar & DEAD_KEY_FLAG):
@@ -635,68 +508,10 @@ class KeyboardInputGesture(inputCore.InputGesture):
 		)
 
 	def _get_character(self) -> str | None:
-		"""Get the character this key combination would produce.
-
-		Uses ToUnicodeEx with the no-state-change flag to avoid modifying keyboard state.
-		For dead keys, returns the dead key character itself.
-		Returns None for unprintable characters or when Windows key is pressed.
-		"""
-		if sys.platform != "win32":
-			# The key source worked out what the key typed as it arrived, in the state it arrived in.
-			event = getattr(self, "_linuxKeyEvent", None)
-			return event.text if event is not None and event.typing else None
-		try:
-			threadID = api.getFocusObject().windowThreadID
-		except AttributeError:
-			return None
-		keyboardLayout = user32.GetKeyboardLayout(threadID)
-		buffer = ctypes.create_unicode_buffer(_TO_UNICODE_EX_BUFFER_LENGTH)
-
-		modifierVkCodes: list[int] = []
-		hasWindowsModifier = False
-		for mod, _ in self.modifiers:
-			modifier = self.NORMAL_MODIFIER_KEYS.get(mod)
-			if modifier is None and mod in self.NORMAL_MODIFIER_KEYS.values():
-				modifier = mod
-			if modifier == VK_WIN:
-				hasWindowsModifier = True
-			elif modifier is not None:
-				modifierVkCodes.append(modifier)
-
-		# Characters with the Windows key are invalid.
-		if hasWindowsModifier:
-			return None
-
-		states = _getKeyStates(modifierVkCodes)
-
-		res = _toUnicodeEx(self.vkCode, self.scanCode, states, buffer, keyboardLayout)
-
-		# res < 0 means dead key - return the dead key character
-		if res < 0:
-			# Dead key: buffer contains the dead key character
-			# Call ToUnicodeEx again to get and clear the dead key from buffer
-			_toUnicodeEx(self.vkCode, self.scanCode, states, buffer, keyboardLayout)
-			return buffer.value[:1] if buffer.value else None
-
-		if res == 0:
-			return None
-
-		# Check alt key behavior - alt sometimes gives same character as without alt
-		if winUser.VK_MENU in modifierVkCodes:
-			altStates = _getKeyStates(modifierVkCodes, ignoredModifier=winUser.VK_MENU)
-			newBuffer = ctypes.create_unicode_buffer(_TO_UNICODE_EX_BUFFER_LENGTH)
-			_toUnicodeEx(
-				self.vkCode,
-				self.scanCode,
-				altStates,
-				newBuffer,
-				keyboardLayout,
-			)
-			# If same character with and without alt, it's not valid
-			if buffer.value == newBuffer.value:
-				return None
-
-		return buffer.value[:res]
+		"""Get the character this key combination would produce."""
+		# The key source worked out what the key typed as it arrived, in the state it arrived in.
+		event = getattr(self, "_linuxKeyEvent", None)
+		return event.text if event is not None and event.typing else None
 
 	def _get_inputHelpCharacter(self) -> str | None:
 		"""Returns the character this gesture should additionally report in input help mode."""
@@ -798,21 +613,15 @@ class KeyboardInputGesture(inputCore.InputGesture):
 			# it is already too late.
 			with ignoreInjection():
 				winUser.keybd_event(winUser.VK_NONE, 0, 0, 0)
-				winUser.keybd_event(winUser.VK_NONE, 0, user32.KEYEVENTF.KEYUP, 0)
+				winUser.keybd_event(winUser.VK_NONE, 0, winUser.KEYEVENTF_KEYUP, 0)
 		# Now actually execute the script.
 		super().executeScript(script)
 
-	#: The maximum amount of time (in ms) to wait for keys injected by NVDA to be
-	#: received by NVDA.
-	_INJECTION_WAIT_TIMEOUT: int = 10
-
 	def send(self):
-		global _lastInjectedKeyUp, _injectionDoneEvent
-		if sys.platform != "win32":
-			event = getattr(self, "_linuxKeyEvent", None)
-			if event is not None and event.reachedApplication:
-				# The application received the key when NVDA did; sending it would give it twice.
-				return
+		event = getattr(self, "_linuxKeyEvent", None)
+		if event is not None and event.reachedApplication:
+			# The application received the key when NVDA did; sending it would give it twice.
+			return
 		keys = []
 		for vk, ext in self.generalizedModifiers:
 			if vk == VK_WIN:
@@ -833,14 +642,6 @@ class KeyboardInputGesture(inputCore.InputGesture):
 		keys.append((self.vkCode, self.scanCode, self.isExtended))
 
 		with ignoreInjection():
-			handleInjectedKeys = config.conf["keyboard"]["handleInjectedKeys"]
-			if sys.platform != "win32":
-				# The key source drops the echo of the keys it sends, so no key up would end the wait.
-				handleInjectedKeys = False
-			if handleInjectedKeys:
-				_lastInjectedKeyUp = (keys[0][0], keys[0][2])
-				if not _injectionDoneEvent:
-					_injectionDoneEvent = winKernel.createEvent()
 			if winUser.getKeyState(self.vkCode) & 32768:
 				# This key is already down, so send a key up for it first.
 				winUser.keybd_event(self.vkCode, self.scanCode, self.isExtended + 2, 0)
@@ -851,11 +652,6 @@ class KeyboardInputGesture(inputCore.InputGesture):
 			# Send key up events for the keys in reverse order.
 			for vk, scan, ext in reversed(keys):
 				winUser.keybd_event(vk, scan, ext + 2, 0)
-			if handleInjectedKeys:
-				# Wait for the keys to be received by NVDA. We don't do this if
-				# handleInjectedKeys is disabled because we just ignore all injected keys
-				# in that case.
-				winKernel.waitForSingleObject(_injectionDoneEvent, self._INJECTION_WAIT_TIMEOUT)
 
 	@classmethod
 	def fromName(cls, name):
@@ -878,17 +674,13 @@ class KeyboardInputGesture(inputCore.InputGesture):
 				vk, ext = getNVDAModifierKeys()[0]
 			elif len(keyName) == 1:
 				ext = False
-				if sys.platform == "win32":
-					requiredMods, vk = winUser.VkKeyScanEx(keyName, getInputHkl())
-				else:
-					requiredMods, vk = _linuxInputHook.vkKeyScan(keyName)
+				requiredMods, vk = _linuxInputHook.vkKeyScan(keyName)
 				if requiredMods & 1:
 					keys.append((winUser.VK_SHIFT, False))
 				if requiredMods & 2:
 					keys.append((winUser.VK_CONTROL, False))
 				if requiredMods & 4:
 					keys.append((winUser.VK_MENU, False))
-				# Not sure whether we need to support the Hankaku modifier (& 8).
 			else:
 				vk, ext = vkCodes.byName[keyName.lower()]
 				if ext is None:
@@ -925,7 +717,7 @@ class KeyboardInputGesture(inputCore.InputGesture):
 		try:
 			# If present, the NVDA key should appear first.
 			keys.remove("nvda")
-			names.append("NVDA" if sys.platform == "win32" else localizedKeyLabels["nvda"])
+			names.append(localizedKeyLabels["nvda"])
 		except KeyError:
 			pass
 		for key in keys:
@@ -954,28 +746,3 @@ class KeyboardInputGesture(inputCore.InputGesture):
 
 
 inputCore.registerGestureSource("kb", KeyboardInputGesture)
-
-
-def injectRawKeyboardInput(isPress, code, isExtended):
-	"""Inject raw input from a system keyboard that is not handled natively by Windows.
-	For example, this might be used for input from a QWERTY keyboard on a braille display.
-	NVDA will treat the key as if it had been pressed on a normal system keyboard.
-	If it is not handled by NVDA, it will be sent to the operating system.
-	@param isPress: Whether the key is being pressed.
-	@type isPress: bool
-	@param code: The scan code (PC set 1) of the key.
-	@type code: int
-	@param isExtended: Whether this is an extended key.
-	@type isExtended: bool
-	"""
-	mapScan = code
-	if isExtended:
-		# Change what we pass to MapVirtualKeyEx, but don't change what NVDA gets.
-		mapScan |= 0xE000
-	vkCode = user32.MapVirtualKeyEx(mapScan, winUser.MAPVK_VSC_TO_VK_EX, getInputHkl())
-	flags = 0
-	if not isPress:
-		flags |= 2
-	if isExtended:
-		flags |= 1
-	winUser.keybd_event(vkCode, code, flags, None)

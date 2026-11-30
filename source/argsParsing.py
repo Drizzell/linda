@@ -5,7 +5,6 @@
 
 import argparse  # noqa: I001
 import sys
-import winUser
 
 from typing import IO
 
@@ -24,31 +23,15 @@ class _WideParserHelpFormatter(argparse.RawTextHelpFormatter):
 
 
 class NoConsoleOptionParser(argparse.ArgumentParser):
-	"""
-	A commandline option parser that shows its messages using dialogs,
-	as this pyw file has no dos console window associated with it.
-	"""
+	"""Commandline option parser for Linda."""
 
 	def print_help(self, file: IO[str] | None = None):
-		"""Shows help in a standard Windows message dialog"""
-		if sys.platform != "win32":
-			# Linux starts NVDA from a terminal or a session script, which reads standard output.
-			from linuxPlatform import branding
+		from linuxPlatform import branding
 
-			(file or sys.stdout).write(branding.inEnglish(self.format_help()))
-			return
-		winUser.MessageBox(0, self.format_help(), "Help", 0)
+		(file or sys.stdout).write(branding.inEnglish(self.format_help()))
 
 	def error(self, message: str):
-		"""Shows an error in a standard Windows message dialog, and then exits NVDA"""
-		if sys.platform != "win32":
-			# Standard error and exit status 2, as argparse does; never a dialog on whatever display is set.
-			super().error(message)
-		out = ""
-		out = self.format_usage()
-		out += f"\nerror: {message}"
-		winUser.MessageBox(0, out, "Command-line Argument Error", winUser.MB_ICONERROR)
-		sys.exit(2)
+		super().error(message)
 
 
 def stringToBool(string):
@@ -101,22 +84,18 @@ def _createNVDAArgParser() -> NoConsoleOptionParser:
 		default=False,
 		help="Report whether NVDA is running via the exit code; 0 if running, 1 if not running",
 	)
+	from linuxPlatform import xdg
+
+	defaultLog = f"{xdg.userStateDir()}/nvda.log".replace("%", "%%")
 	parser.add_argument(
 		"-f",
 		"--log-file",
 		dest="logFileName",
 		type=str,
 		help="The file to which log messages should be written.\n"
-		'Default destination is "%%TEMP%%\\nvda.log".\n'
+		f'Default destination is "{defaultLog}".\n'
 		"Logging is always disabled if secure mode is enabled.\n",
 	)
-	if sys.platform != "win32":
-		# logHandler puts the default log in the XDG state directory on Linux, which has no %TEMP%.
-		from linuxPlatform import xdg
-
-		logFileOption = parser._option_string_actions["--log-file"]
-		defaultLog = f"{xdg.userStateDir()}/nvda.log".replace("%", "%%")
-		logFileOption.help = logFileOption.help.replace("%%TEMP%%\\nvda.log", defaultLog)
 	parser.add_argument(
 		"-l",
 		"--log-level",
@@ -277,20 +256,19 @@ def _createNVDAArgParser() -> NoConsoleOptionParser:
 		default=False,
 		help="Started by Windows Ease of Access",
 	)
-	if sys.platform != "win32":
-		# linda.py acts on these before this parser sees the command line; they are here for the help.
-		from linuxPlatform import desktopRegistration
-		from linuxPlatform.wine import setup as wineSetup
+	# linda.py acts on these before this parser sees the command line; they are here for the help.
+	from linuxPlatform import desktopRegistration
+	from linuxPlatform.wine import setup as wineSetup
 
-		desktopRegistration.addOptions(parser)
-		wineSetup.addOptions(parser)
-		parser.add_argument(
-			"--install-addon",
-			action="append",
-			dest="installAddons",
-			metavar="PATH",
-			help="Install an NVDA add-on package into Linda",
-		)
+	desktopRegistration.addOptions(parser)
+	wineSetup.addOptions(parser)
+	parser.add_argument(
+		"--install-addon",
+		action="append",
+		dest="installAddons",
+		metavar="PATH",
+		help="Install an NVDA add-on package into Linda",
+	)
 	return parser
 
 

@@ -1,34 +1,25 @@
 # -*- coding: UTF-8 -*-
 # A part of NonVisual Desktop Access (NVDA)
-# Copyright (C) 2017-2022 NV Access Limited, Thomas Stivers
+# Copyright (C) 2017-2026 NV Access Limited, Thomas Stivers, Linda contributors
 # This file is covered by the GNU General Public License.
 # See the file COPYING for more details.
-import os  # noqa: I001
-import sys
-import tempfile
+
+import html
+import os
+import pathlib
 import typing
 
 import wx
+from linuxPlatform import xdg
+from linuxPlatform.files import startfile
+from logHandler import log
 
 from gui import blockAction
-from logHandler import log
-import documentationUtils
-from linuxPlatform.windowsOnly import startfile
 
 
 def writeRedirect(helpId: str, helpFilePath: str, contextHelpPath: str):
-	redirect = rf"""
-<html><head>
-<meta http-equiv="refresh" content="0;url=file:///{helpFilePath}#{helpId}" />
-</head></html>
-	"""
-	if sys.platform != "win32":
-		import html
-		import pathlib
-
-		# A POSIX path already starts with the slash file:/// would add again.
-		url = f"{pathlib.Path(os.path.abspath(helpFilePath)).as_uri()}#{helpId}"
-		redirect = f"""
+	url = f"{pathlib.Path(os.path.abspath(helpFilePath)).as_uri()}#{helpId}"
+	redirect = f"""
 <html><head>
 <meta http-equiv="refresh" content="0;url={html.escape(url)}" />
 </head></html>
@@ -43,8 +34,9 @@ def showHelp(helpId: str):
 	recognized control.
 	"""
 
-	import ui  # noqa: I001
+	import documentationUtils
 	import queueHandler
+	import ui
 
 	if not helpId:
 		# Translators: Message indicating no context sensitive help is available for the control or dialog.
@@ -57,16 +49,8 @@ def showHelp(helpId: str):
 		return
 	log.debug(f"Opening help: helpId = {helpId}, userGuidePath: {helpFile}")
 
-	nvdaTempDir = os.path.join(tempfile.gettempdir(), "nvda")
-	if sys.platform != "win32":
-		# /tmp/nvda is shared by every user of the machine, so another could own it or plant a link
-		# where the redirect is written.
-		from linuxPlatform import xdg
-
-		nvdaTempDir = xdg.userCacheDir()
-		os.makedirs(nvdaTempDir, exist_ok=True)
-	if not os.path.exists(nvdaTempDir):
-		os.mkdir(nvdaTempDir)
+	nvdaTempDir = xdg.userCacheDir()
+	os.makedirs(nvdaTempDir, exist_ok=True)
 
 	contextHelpRedirect = os.path.join(nvdaTempDir, "contextHelp.html")
 	try:
@@ -88,8 +72,7 @@ def bindHelpEvent(helpId: str, window: wx.Window):
 		wx.EVT_HELP,
 		lambda evt: _onEvtHelp(helpId, evt),
 	)
-	if sys.platform != "win32":
-		_bindF1(window)
+	_bindF1(window)
 	log.debug(f"Did context help binding for {window.__class__.__qualname__}")
 
 
@@ -100,23 +83,22 @@ def _onEvtHelp(helpId: str, evt: wx.HelpEvent):
 	showHelp(helpId)
 
 
-if sys.platform != "win32":
+def _bindF1(window: wx.Window):
+	"""wxGTK makes no help event of F1. The key's char hook event starts at the
+	focused control and rises through its parents as the help event does, so the innermost window
+	with context help turns it into that window's help event."""
+	if not getattr(window, "_lindaF1Bound", False):
+		window.Bind(wx.EVT_CHAR_HOOK, lambda evt: _onCharHook(window, evt))
+		window._lindaF1Bound = True
 
-	def _bindF1(window: wx.Window):
-		"""wxGTK makes no help event of F1, as Windows does. The key's char hook event starts at the
-		focused control and rises through its parents as the help event does, so the innermost window
-		with context help turns it into that window's help event."""
-		if not getattr(window, "_lindaF1Bound", False):
-			window.Bind(wx.EVT_CHAR_HOOK, lambda evt: _onCharHook(window, evt))
-			window._lindaF1Bound = True
 
-	def _onCharHook(window: wx.Window, evt: wx.KeyEvent):
-		if evt.GetKeyCode() != wx.WXK_F1 or evt.GetModifiers() != wx.MOD_NONE:
-			evt.Skip()
-			return
-		helpEvent = wx.HelpEvent(wx.wxEVT_HELP, window.GetId(), origin=wx.HelpEvent.Origin_Keyboard)
-		helpEvent.SetEventObject(window)
-		window.GetEventHandler().ProcessEvent(helpEvent)
+def _onCharHook(window: wx.Window, evt: wx.KeyEvent):
+	if evt.GetKeyCode() != wx.WXK_F1 or evt.GetModifiers() != wx.MOD_NONE:
+		evt.Skip()
+		return
+	helpEvent = wx.HelpEvent(wx.wxEVT_HELP, window.GetId(), origin=wx.HelpEvent.Origin_Keyboard)
+	helpEvent.SetEventObject(window)
+	window.GetEventHandler().ProcessEvent(helpEvent)
 
 
 class ContextHelpMixin:

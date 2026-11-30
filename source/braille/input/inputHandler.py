@@ -5,12 +5,9 @@
 
 """Handler for braille input."""
 
-import struct  # noqa: I001
 import time
 
 import api
-import braille
-import braille.regions.textInfo
 import brailleTables
 import config
 import inputCore
@@ -18,10 +15,12 @@ import keyboardHandler
 import keyLabels
 import louisHelper
 import speech
-import winBindings.user32
-import winUser
 from baseObject import AutoPropertyObject
+from linuxPlatform import NoLinuxImplementation
 from logHandler import log
+
+import braille
+import braille.regions.textInfo
 
 from .constants import (
 	FALLBACK_TABLE,
@@ -391,27 +390,7 @@ class BrailleInputHandler(AutoPropertyObject):
 		"""Sends the provided unicode characters to the system.
 		:param chars: The characters to send to the system.
 		"""
-		inputs = []
-		chars = "".join(
-			ch if ord(ch) <= 0xFFFF else "".join(chr(x) for x in struct.unpack(">2H", ch.encode("utf-16be")))
-			for ch in chars
-		)
-		for ch in chars:
-			for direction in (0, winBindings.user32.KEYEVENTF.KEYUP):
-				input = winBindings.user32.INPUT()
-				input.type = winBindings.user32.INPUT_TYPE.KEYBOARD
-				input.ii.ki = winBindings.user32.KEYBDINPUT()
-				input.ii.ki.wScan = ord(ch)
-				input.ii.ki.dwFlags = winBindings.user32.KEYEVENTF.UNICODE | direction
-				inputs.append(input)
-		winUser.SendInput(inputs)
-		focusObj = api.getFocusObject()
-		if keyboardHandler.shouldUseToUnicodeEx(focusObj):
-			# #10569: When we use ToUnicodeEx to detect typed characters,
-			# emulated keypresses aren't detected.
-			# Send TypedCharacter events manually.
-			for ch in chars:
-				focusObj.event_typedCharacter(ch=ch)
+		raise NoLinuxImplementation("braille.input.inputHandler.BrailleInputHandler.sendChars")
 
 	def handleGainFocus(self, obj):
 		"""Clear all state when the focus changes.

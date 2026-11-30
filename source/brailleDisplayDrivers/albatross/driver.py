@@ -14,13 +14,6 @@ import time
 from collections import deque
 from bdDetect import DriverRegistrar, ProtocolType
 from logHandler import log
-from serial.win32 import (
-	PURGE_RXABORT,
-	PURGE_TXABORT,
-	PURGE_RXCLEAR,
-	PURGE_TXCLEAR,
-	PurgeComm,
-)
 from threading import (
 	Event,
 	Lock,
@@ -367,10 +360,8 @@ class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver):
 		"""
 		try:
 			for j in range(RESET_COUNT):
-				PurgeComm(
-					self._dev._port_handle,
-					PURGE_RXCLEAR | PURGE_RXABORT | PURGE_TXCLEAR | PURGE_TXABORT,
-				)
+				self._dev.reset_input_buffer()
+				self._dev.reset_output_buffer()
 				time.sleep(RESET_SLEEP)
 			log.debug("I/O buffers reset done")
 			return True

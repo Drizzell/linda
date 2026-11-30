@@ -10,15 +10,14 @@ See L{gui} for the graphical user interface.
 """
 
 import os  # noqa: I001
-import sys
 from collections.abc import Callable
 from html import escape
 from typing import Final
 
+import gui
 import braille
 import core
 import globalVars
-import gui
 import nh3
 import speech
 import wx
@@ -91,15 +90,11 @@ def _warnBrowsableMessageNotAvailableOnSecureScreens(title: str | None = None) -
 
 def _copyBrowseableMessageToClipboard(text: str) -> None:
 	import api  # Late import to avoid a circular dependency (api imports ui).
+	from linuxPlatform import ownGui
 
-	if sys.platform != "win32":
-		from linuxPlatform import ownGui
-
-		# On a Wayland display a copy that was not made has already been said to be refused.
-		if not api.copyToClip(text) and ownGui.isWaylandDisplay():
-			return
-	else:
-		api.copyToClip(text)
+	# On a Wayland display a copy that was not made has already been said to be refused.
+	if not api.copyToClip(text) and ownGui.isWaylandDisplay():
+		return
 	# Translators: Reported when the content of a browseable message is copied to the clipboard.
 	message(_("Copied to clipboard"))
 

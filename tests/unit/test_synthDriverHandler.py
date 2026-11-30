@@ -8,7 +8,6 @@
 import config  # noqa: I001
 import languageHandler
 import synthDriverHandler
-from synthDrivers.oneCore import SynthDriver as OneCoreSynthDriver
 from collections.abc import Callable
 import unittest
 from .extensionPointTestHelpers import actionTester
@@ -32,10 +31,6 @@ class MockSynth:
 
 	def initSettings(self):
 		pass
-
-	def _getDefaultVoice(self, pickAny: bool = True):
-		assert self.name == "oneCore"  # this should only be used when mocking the oneCore synth
-		return OneCoreSynthDriver._getDefaultVoice(self, pickAny)
 
 
 class test_synthDriverHandler(unittest.TestCase):
@@ -95,29 +90,6 @@ class test_synthDriverHandler(unittest.TestCase):
 			synthDriverHandler.setSynth(synthName, isFallback=True)
 			self.assertEqual(synthName, synthDriverHandler.getSynth().name)
 			self.assertEqual(FAKE_DEFAULT_LANG, config.conf["speech"]["synth"])
-
-	@unittest.skipUnless(OneCoreSynthDriver.check(), "Requires oneCore being supported under current OS")
-	def test_setSynth_auto_usesOneCore_ifSupportsDefaultLanguage(self):
-		"""
-		Ensures that if oneCore supports the current language, setSynth("auto") uses "oneCore".
-		"""
-		# test setup ensures current NVDA language is supported for oneCore
-		synthDriverHandler.setSynth(None)  # reset the synth so there is no fallback
-		synthDriverHandler.setSynth("auto")
-		self.assertEqual(synthDriverHandler.getSynth().name, "oneCore")
-
-	@unittest.skipUnless(OneCoreSynthDriver.check(), "Requires oneCore being supported under current OS")
-	def test_setSynth_auto_fallback_ifOneCoreDoesntSupportDefaultLanguage(self):
-		"""
-		Ensures that if oneCore doesn't support the current language, setSynth("auto") falls back to the
-		current synth, or espeak if there is no current synth.
-		"""
-		languageHandler._language = "bar"  # set the lang so it is not supported
-		synthDriverHandler.setSynth("auto")
-		self.assertEqual(synthDriverHandler.getSynth().name, FAKE_DEFAULT_SYNTH_NAME)
-		synthDriverHandler.setSynth(None)  # reset the synth so there is no fallback
-		synthDriverHandler.setSynth("auto")
-		self.assertEqual(synthDriverHandler.getSynth().name, "espeak")
 
 	def test_synthChangedExtensionPoint(self):
 		expectedKwargs = dict(  # noqa: C408

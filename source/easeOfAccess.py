@@ -1,182 +1,74 @@
-# A part of NonVisual Desktop Access (NVDA)
-# Copyright (C) 2014-2025 NV Access Limited
-# This file is covered by the GNU General Public License.
-# See the file COPYING for more details.
+"""Linux replacement for easeOfAccess: whether NVDA starts by itself.
 
-"""Utilities for working with the Windows Ease of Access Center."""
+Upstream registers NVDA with the Windows Ease of Access Center and reads its start-up settings from
+the registry. Linux has no Ease of Access Center. A desktop session starts programs at login from
+XDG autostart entries, and a display manager's login screen starts what its own configuration says.
+"""
 
-from enum import Enum, IntEnum  # noqa: I001
-from typing import Any
+from enum import IntEnum
+from typing import NoReturn
 
-from config.registry import RegistryKey as _RegistryKey, EASE_OF_ACCESS_APP_KEY_NAME
+from linuxPlatform import NoLinuxImplementation, branding, launcher, missingAttribute, xdg
 from logHandler import log
-import NVDAState
-import winreg
-import winUser
-import winBindings.user32
-
-
-def __getattr__(attrName: str) -> Any:
-	"""Module level `__getattr__` used to preserve backward compatibility."""
-	if attrName == "RegistryKey" and NVDAState._allowDeprecatedAPI():
-		log.warning("easeOfAccess.RegistryKey is deprecated, use config.registry.RegistryKey instead.")
-
-		class RegistryKey(str, Enum):
-			ROOT = _RegistryKey.EASE_OF_ACCESS.value
-			TEMP = _RegistryKey.EASE_OF_ACCESS_TEMP.value
-			APP = _RegistryKey.EASE_OF_ACCESS_APP.value
-
-		return RegistryKey
-
-	if attrName == "ROOT_KEY" and NVDAState._allowDeprecatedAPI():
-		log.warning("ROOT_KEY is deprecated, use config.registry.RegistryKey.EASE_OF_ACCESS instead.")
-		return _RegistryKey.EASE_OF_ACCESS.value
-	if attrName == "APP_KEY_PATH" and NVDAState._allowDeprecatedAPI():
-		log.warning("APP_KEY_PATH is deprecated, use config.registry.RegistryKey.EASE_OF_ACCESS_APP instead.")
-		return _RegistryKey.EASE_OF_ACCESS_APP.value
-	if attrName == "APP_KEY_NAME" and NVDAState._allowDeprecatedAPI():
-		log.warning("APP_KEY_NAME is deprecated, use config.registry.EASE_OF_ACCESS_APP_KEY_NAME instead.")
-		return EASE_OF_ACCESS_APP_KEY_NAME
-	if attrName == "canConfigTerminateOnDesktopSwitch" and NVDAState._allowDeprecatedAPI():
-		log.warning("canConfigTerminateOnDesktopSwitch is deprecated.")
-		return True
-	raise AttributeError(f"module {__name__!r} has no attribute {attrName!r}")
 
 
 class AutoStartContext(IntEnum):
-	"""Registry HKEY used for tracking when NVDA starts automatically"""
+	"""Where NVDA can start automatically. Upstream's values are Windows registry HKEYs."""
 
-	ON_LOGON_SCREEN = winreg.HKEY_LOCAL_MACHINE
-	AFTER_LOGON = winreg.HKEY_CURRENT_USER
+	ON_LOGON_SCREEN = 0x80000002
+	AFTER_LOGON = 0x80000001
 
 
 def isRegistered() -> bool:
-	try:
-		winreg.OpenKey(
-			winreg.HKEY_LOCAL_MACHINE,
-			_RegistryKey.EASE_OF_ACCESS_APP.value,
-			access=winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
-		)
-		return True
-	except FileNotFoundError:
-		log.debug("Unable to find AT registry key")
-	except OSError:
-		log.error("Unable to open AT registry key", exc_info=True)  # noqa: G201
+	# Registering is how Windows learns NVDA is an assistive technology; Linux has no such register.
 	return False
 
 
-def notify(signal):
-	if not isRegistered():
-		return
-	with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _RegistryKey.EASE_OF_ACCESS_TEMP.value) as rkey:
-		winreg.SetValueEx(rkey, EASE_OF_ACCESS_APP_KEY_NAME, None, winreg.REG_DWORD, signal)
-	keys = []
-	# The user might be holding unwanted modifiers.
-	for vk in winUser.VK_SHIFT, winUser.VK_CONTROL, winUser.VK_MENU:
-		if winUser.getAsyncKeyState(vk) & 32768:
-			keys.append((vk, False))
-	keys.append((0x5B, True))  # leftWindows
-	keys.append((0x55, True))  # u
-	inputs = []
-	# Release unwanted keys and press desired keys.
-	for vk, desired in keys:
-		input = winBindings.user32.INPUT(type=winBindings.user32.INPUT_TYPE.KEYBOARD)
-		input.ii.ki.wVk = vk
-		if not desired:
-			input.ii.ki.dwFlags = winBindings.user32.KEYEVENTF.KEYUP
-		inputs.append(input)
-	# Release desired keys and press unwanted keys.
-	for vk, desired in reversed(keys):
-		input = winBindings.user32.INPUT(type=winBindings.user32.INPUT_TYPE.KEYBOARD)
-		input.ii.ki.wVk = vk
-		if desired:
-			input.ii.ki.dwFlags = winBindings.user32.KEYEVENTF.KEYUP
-		inputs.append(input)
-	winUser.SendInput(inputs)
+def notify(signal: int) -> None:
+	# Upstream tells the Ease of Access Center only when registered with it, which NVDA never is here.
+	return
 
 
 def willAutoStart(autoStartContext: AutoStartContext) -> bool:
-	"""Based on autoStartContext, gets whether NVDA starts automatically:
-	 - AutoStartContext.ON_LOGON_SCREEN : on the logon screen
-	 - AutoStartContext.AFTER_LOGON : after logging on
-
-	Returns False on failure
-	"""
-	return EASE_OF_ACCESS_APP_KEY_NAME in _getAutoStartConfiguration(autoStartContext)
-
-
-def _getAutoStartConfiguration(autoStartContext: AutoStartContext) -> list[str]:
-	"""Based on autoStartContext, returns a list of app names which start automatically:
-	 - AutoStartContext.ON_LOGON_SCREEN : on the logon screen
-	 - AutoStartContext.AFTER_LOGON : after logging on
-
-	Returns an empty list on failure.
-	"""
-	try:
-		k = winreg.OpenKey(
-			autoStartContext.value,
-			_RegistryKey.EASE_OF_ACCESS.value,
-			access=winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
-		)
-	except FileNotFoundError:
-		log.debug(f"Unable to find existing {autoStartContext} {_RegistryKey.EASE_OF_ACCESS}")
-		return []
-	except OSError:
-		log.error(  # noqa: G201
-			f"Unable to open {autoStartContext} {_RegistryKey.EASE_OF_ACCESS} for reading",
-			exc_info=True,
-		)
-		return []
-
-	try:
-		conf: list[str] = winreg.QueryValueEx(k, "Configuration")[0].split(",")
-	except FileNotFoundError:
-		log.debug(f"Unable to find {autoStartContext} {_RegistryKey.EASE_OF_ACCESS} configuration")
-	except OSError:
-		log.error(  # noqa: G201
-			f"Unable to query {autoStartContext} {_RegistryKey.EASE_OF_ACCESS} configuration",
-			exc_info=True,
-		)
-	else:
-		k.Close()
-		if not conf[0]:
-			# "".split(",") returns [""], so remove the empty string.
-			del conf[0]
-		return conf
-	return []
+	"""Whether NVDA starts automatically: at login, or on the display manager's login screen."""
+	if autoStartContext == AutoStartContext.AFTER_LOGON:
+		return xdg.isAutostartEnabled(xdg.autostartEntryName)
+	# Each display manager keeps its own configuration of what runs on its login screen, and nothing
+	# here reads or writes any of them. The settings that ask this are disabled on Linux, as they are
+	# for a copy of NVDA that is not installed.
+	return False
 
 
 def setAutoStart(autoStartContext: AutoStartContext, enable: bool) -> None:
+	"""Start NVDA after login, through the user's XDG autostart entry, or stop it starting there.
+
+	When that cannot be done, the user is told why in a message box, as the settings that call this
+	expect it to return.
 	"""
-	Based on autoStartContext, sets NVDA to start automatically:
-	 - AutoStartContext.ON_LOGON_SCREEN : on the logon screen
-	 - AutoStartContext.AFTER_LOGON : after logging on
+	if autoStartContext != AutoStartContext.AFTER_LOGON:
+		raise NoLinuxImplementation(f"easeOfAccess.setAutoStart({autoStartContext.name})")
+	try:
+		# A hidden entry starts nothing, so the command it names matters only when it is not.
+		command = launcher.lastingCommand() if enable else launcher.LAUNCHER_NAME
+	except launcher.NoLastingCommand as e:
+		_tellCannotStartAfterLogon(f"{branding.NAME} cannot start after you sign in, because {e}.")
+		return
+	try:
+		xdg.writeAutostartEntry(xdg.autostartEntryName, branding.NAME, command, enable)
+	except OSError as e:
+		_tellCannotStartAfterLogon(
+			f"{branding.NAME} could not change whether it starts after you sign in,"
+			f" because {xdg.autostartEntryPath(xdg.autostartEntryName)} could not be written: {e}",
+		)
 
-	May incorrectly set autoStart to False upon failing to fetch the previously set value from the registry.
 
-	Raises `Union[WindowsError, FileNotFoundError]`
-	"""
-	conf = _getAutoStartConfiguration(autoStartContext)
-	currentlyEnabled = EASE_OF_ACCESS_APP_KEY_NAME in conf
-	changed = False
+def _tellCannotStartAfterLogon(message: str) -> None:
+	log.warning(message)
+	from gui.message import MessageDialog
 
-	if enable and not currentlyEnabled:
-		conf.append(EASE_OF_ACCESS_APP_KEY_NAME)
-		changed = True
-	elif not enable and currentlyEnabled:
-		conf.remove(EASE_OF_ACCESS_APP_KEY_NAME)
-		changed = True
+	# Translators: The title of a message box saying why NVDA cannot be made to start after sign-in.
+	MessageDialog.alert(message, _("Start after sign-in"))
 
-	if changed:
-		with winreg.OpenKey(
-			autoStartContext.value,
-			_RegistryKey.EASE_OF_ACCESS.value,
-			access=winreg.KEY_READ | winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY,
-		) as k:
-			winreg.SetValueEx(
-				k,
-				"Configuration",
-				None,
-				winreg.REG_SZ,
-				",".join(conf),
-			)
+
+def __getattr__(name: str) -> NoReturn:
+	missingAttribute(__name__, name)

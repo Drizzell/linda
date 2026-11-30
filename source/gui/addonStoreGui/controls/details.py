@@ -3,26 +3,22 @@
 # This file is covered by the GNU General Public License.
 # See the file COPYING for more details.
 
-import contextlib  # noqa: I001
-import sys
 from typing import TYPE_CHECKING
 
 import wx
-
 from addonStore.models.addon import (
-	_AddonStoreModel,
 	_AddonManifestModel,
+	_AddonStoreModel,
 )
-from gui import guiHelper
-from gui.dpiScalingHelper import DpiScalingHelperMixinWithoutInit
+from buildVersion import formatVersionForGUI
 from logHandler import log
 from utils.debounce import debounceLimiter
 
+from gui import guiHelper
+from gui.dpiScalingHelper import DpiScalingHelperMixinWithoutInit
+
 from ..viewModels.addonList import AddonDetailsVM, AddonListField
-
 from .actions import _MonoActionsContextMenu
-
-from buildVersion import formatVersionForGUI
 
 _fontFaceName = "Segoe UI"
 _fontFaceName_semiBold = "Segoe UI Semibold"
@@ -264,210 +260,209 @@ class AddonDetails(
 		details = None if self._detailsVM.listItem is None else self._detailsVM.listItem.model
 		numSelectedAddons = self.Parent.addonListView.GetSelectedItemCount()
 
-		with guiHelper.autoThaw(self) if sys.platform == "win32" else contextlib.nullcontext():
-			# AppendText is used to build up the details so that formatting can be set as text is added, via
-			# SetDefaultStyle, however, this means the text control must start empty.
-			self.otherDetailsTextCtrl.SetValue("")
-			if numSelectedAddons > 1:
-				self.contentsPanel.Show()
-				self.actionsButton.Show()
-				self.descriptionLabel.Hide()
-				self.descriptionTextCtrl.Hide()
-				self.otherDetailsLabel.Hide()
-				self.otherDetailsTextCtrl.Hide()
-				self.updateAddonName(
-					npgettext(
-						"addonStore",
-						# Translators: Header (usually the add-on name) when multiple add-ons are selected.
-						# In the add-on store dialog.
-						"{num} add-on selected.",
-						"{num} add-ons selected.",
-						numSelectedAddons,
-					).format(num=numSelectedAddons),
-				)
-			elif not details:
-				self.contentsPanel.Hide()
-				self.actionsButton.Hide()
-				self.descriptionLabel.Hide()
-				self.descriptionTextCtrl.Hide()
-				self.otherDetailsLabel.Hide()
-				self.otherDetailsTextCtrl.Hide()
-				if self._detailsVM._listVM._isLoading:
-					self.updateAddonName(AddonDetails._loadingAddonsLabelText)
-				else:
-					self.updateAddonName(AddonDetails._noAddonSelectedLabelText)
+		# AppendText is used to build up the details so that formatting can be set as text is added, via
+		# SetDefaultStyle, however, this means the text control must start empty.
+		self.otherDetailsTextCtrl.SetValue("")
+		if numSelectedAddons > 1:
+			self.contentsPanel.Show()
+			self.actionsButton.Show()
+			self.descriptionLabel.Hide()
+			self.descriptionTextCtrl.Hide()
+			self.otherDetailsLabel.Hide()
+			self.otherDetailsTextCtrl.Hide()
+			self.updateAddonName(
+				npgettext(
+					"addonStore",
+					# Translators: Header (usually the add-on name) when multiple add-ons are selected.
+					# In the add-on store dialog.
+					"{num} add-on selected.",
+					"{num} add-ons selected.",
+					numSelectedAddons,
+				).format(num=numSelectedAddons),
+			)
+		elif not details:
+			self.contentsPanel.Hide()
+			self.actionsButton.Hide()
+			self.descriptionLabel.Hide()
+			self.descriptionTextCtrl.Hide()
+			self.otherDetailsLabel.Hide()
+			self.otherDetailsTextCtrl.Hide()
+			if self._detailsVM._listVM._isLoading:
+				self.updateAddonName(AddonDetails._loadingAddonsLabelText)
 			else:
-				self.updateAddonName(details.displayName)
-				self.descriptionLabel.SetLabelText(AddonDetails._descriptionLabelText)
-				# For a ExpandoTextCtr, SetDefaultStyle can not be used to set the style (along with the use
-				# of AppendText) because AppendText has been overridden to use SetValue(GetValue()+newStr)
-				# which drops formatting. Instead, set the text, then the style.
-				self.descriptionTextCtrl.SetValue(details.description)
-				self.descriptionTextCtrl.SetStyle(
-					0,
-					self.descriptionTextCtrl.GetLastPosition(),
-					self.defaultStyle,
+				self.updateAddonName(AddonDetails._noAddonSelectedLabelText)
+		else:
+			self.updateAddonName(details.displayName)
+			self.descriptionLabel.SetLabelText(AddonDetails._descriptionLabelText)
+			# For a ExpandoTextCtr, SetDefaultStyle can not be used to set the style (along with the use
+			# of AppendText) because AppendText has been overridden to use SetValue(GetValue()+newStr)
+			# which drops formatting. Instead, set the text, then the style.
+			self.descriptionTextCtrl.SetValue(details.description)
+			self.descriptionTextCtrl.SetStyle(
+				0,
+				self.descriptionTextCtrl.GetLastPosition(),
+				self.defaultStyle,
+			)
+
+			if isinstance(details, _AddonStoreModel):
+				# Publisher comes from the add-on store JSON.
+				self._appendDetailsLabelValue(
+					# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
+					pgettext("addonStore", "Publisher:"),
+					details.publisher,
+				)
+			if isinstance(details, _AddonManifestModel):
+				# Author comes from the manifest, and is only available for installed add-ons.
+				self._appendDetailsLabelValue(
+					# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
+					pgettext("addonStore", "Author:"),
+					details.author,
 				)
 
-				if isinstance(details, _AddonStoreModel):
-					# Publisher comes from the add-on store JSON.
+			self._appendDetailsLabelValue(
+				# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
+				pgettext("addonStore", "ID:"),
+				details.addonId,
+			)
+
+			currentStatusKey = self._actionsContextMenu._storeVM._filteredStatusKey
+			if (
+				currentStatusKey not in AddonListField.currentAddonVersionName.hideStatuses
+				and details._addonHandlerModel is not None
+			):
+				self._appendDetailsLabelValue(
+					# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
+					pgettext("addonStore", "Installed version:"),
+					details._addonHandlerModel.version,
+				)
+
+			self._appendDetailsLabelValue(
+				# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
+				pgettext("addonStore", "Minimum NVDA version:"),
+				formatVersionForGUI(*details.minimumNVDAVersion),
+			)
+
+			self._appendDetailsLabelValue(
+				# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
+				pgettext("addonStore", "Last tested NVDA version:"),
+				formatVersionForGUI(*details.lastTestedNVDAVersion),
+			)
+
+			if currentStatusKey not in AddonListField.availableAddonVersionName.hideStatuses:
+				self._appendDetailsLabelValue(
+					# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
+					pgettext("addonStore", "Available version:"),
+					details.addonVersionName,
+				)
+			self._appendDetailsLabelValue(
+				# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
+				pgettext("addonStore", "Channel:"),
+				details.channel.displayString,
+			)
+
+			self._appendDetailsLabelValue(
+				# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
+				pgettext("addonStore", "Platforms:"),
+				_platformsText(details),
+			)
+
+			incompatibleReason = details.getIncompatibleReason()
+			if incompatibleReason:
+				self._appendDetailsLabelValue(
+					# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
+					pgettext("addonStore", "Incompatible Reason:"),
+					incompatibleReason,
+				)
+
+			# Links and license info
+			if details.homepage is not None:
+				self._appendDetailsLabelValue(
+					# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
+					pgettext("addonStore", "Homepage:"),
+					details.homepage,
+				)
+
+			if isinstance(details, _AddonStoreModel):
+				self._appendDetailsLabelValue(
+					# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
+					pgettext("addonStore", "License:"),
+					details.license,
+				)
+				if details.licenseURL is not None:
 					self._appendDetailsLabelValue(
 						# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-						pgettext("addonStore", "Publisher:"),
-						details.publisher,
-					)
-				if isinstance(details, _AddonManifestModel):
-					# Author comes from the manifest, and is only available for installed add-ons.
-					self._appendDetailsLabelValue(
-						# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-						pgettext("addonStore", "Author:"),
-						details.author,
+						pgettext("addonStore", "License URL:"),
+						details.licenseURL,
 					)
 
 				self._appendDetailsLabelValue(
 					# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-					pgettext("addonStore", "ID:"),
-					details.addonId,
-				)
-
-				currentStatusKey = self._actionsContextMenu._storeVM._filteredStatusKey
-				if (
-					currentStatusKey not in AddonListField.currentAddonVersionName.hideStatuses
-					and details._addonHandlerModel is not None
-				):
-					self._appendDetailsLabelValue(
-						# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-						pgettext("addonStore", "Installed version:"),
-						details._addonHandlerModel.version,
-					)
-
-				self._appendDetailsLabelValue(
-					# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-					pgettext("addonStore", "Minimum NVDA version:"),
-					formatVersionForGUI(*details.minimumNVDAVersion),
+					pgettext("addonStore", "Download URL:"),
+					details.URL,
 				)
 
 				self._appendDetailsLabelValue(
 					# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-					pgettext("addonStore", "Last tested NVDA version:"),
-					formatVersionForGUI(*details.lastTestedNVDAVersion),
+					pgettext("addonStore", "Source URL:"),
+					details.sourceURL,
 				)
 
-				if currentStatusKey not in AddonListField.availableAddonVersionName.hideStatuses:
+				if details.reviewURL is not None:
 					self._appendDetailsLabelValue(
 						# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-						pgettext("addonStore", "Available version:"),
-						details.addonVersionName,
+						pgettext("addonStore", "Reviews URL:"),
+						details.reviewURL,
 					)
-				self._appendDetailsLabelValue(
-					# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-					pgettext("addonStore", "Channel:"),
-					details.channel.displayString,
-				)
 
-				self._appendDetailsLabelValue(
-					# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-					pgettext("addonStore", "Platforms:"),
-					_platformsText(details),
-				)
+			if isinstance(details, _AddonManifestModel):  # noqa: SIM102
+				if details.installDate is not None:
+					# Installed add-ons with a manifest only
+					self._appendDetailsLabelValue(
+						# Translators: Label for an extra detail field for the selected add-on in the add-on store dialog.
+						pgettext("addonStore", "Install date:"),
+						details.installDate.strftime("%x"),
+					)
 
-				incompatibleReason = details.getIncompatibleReason()
-				if incompatibleReason:
+			if isinstance(details, _AddonStoreModel):  # noqa: SIM102
+				if details.publicationDate is not None:
 					self._appendDetailsLabelValue(
 						# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-						pgettext("addonStore", "Incompatible Reason:"),
-						incompatibleReason,
+						pgettext("addonStore", "Publication date:"),
+						details.publicationDate,
 					)
 
-				# Links and license info
-				if details.homepage is not None:
+			if isinstance(details, _AddonStoreModel):  # noqa: SIM102
+				if details.scanResults is not None:
+					malicious = details.scanResults.totalFlagged
 					self._appendDetailsLabelValue(
 						# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-						pgettext("addonStore", "Homepage:"),
-						details.homepage,
+						pgettext("addonStore", "VirusTotal scan results:"),
+						npgettext(
+							"addonStore",
+							# Translators: Summary of VirusTotal scan results for the selected add-on.
+							# {malicious} is the number of vendors that detected the add-on as malicious,
+							# {total} is the total number of vendors that scanned the add-on.
+							# In the add-on store dialog.
+							"{malicious} malware scanner detected this add-on as potentially malicious (out of {total}).",
+							"{malicious} malware scanners detected this add-on as potentially malicious (out of {total}).",
+							malicious,
+						).format(
+							malicious=malicious,
+							total=details.scanResults.totalScans,
+						),
 					)
-
-				if isinstance(details, _AddonStoreModel):
 					self._appendDetailsLabelValue(
 						# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-						pgettext("addonStore", "License:"),
-						details.license,
-					)
-					if details.licenseURL is not None:
-						self._appendDetailsLabelValue(
-							# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-							pgettext("addonStore", "License URL:"),
-							details.licenseURL,
-						)
-
-					self._appendDetailsLabelValue(
-						# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-						pgettext("addonStore", "Download URL:"),
-						details.URL,
+						pgettext("addonStore", "VirusTotal scan URL:"),
+						details.scanResults.scanUrl,
 					)
 
-					self._appendDetailsLabelValue(
-						# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-						pgettext("addonStore", "Source URL:"),
-						details.sourceURL,
-					)
-
-					if details.reviewURL is not None:
-						self._appendDetailsLabelValue(
-							# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-							pgettext("addonStore", "Reviews URL:"),
-							details.reviewURL,
-						)
-
-				if isinstance(details, _AddonManifestModel):  # noqa: SIM102
-					if details.installDate is not None:
-						# Installed add-ons with a manifest only
-						self._appendDetailsLabelValue(
-							# Translators: Label for an extra detail field for the selected add-on in the add-on store dialog.
-							pgettext("addonStore", "Install date:"),
-							details.installDate.strftime("%x"),
-						)
-
-				if isinstance(details, _AddonStoreModel):  # noqa: SIM102
-					if details.publicationDate is not None:
-						self._appendDetailsLabelValue(
-							# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-							pgettext("addonStore", "Publication date:"),
-							details.publicationDate,
-						)
-
-				if isinstance(details, _AddonStoreModel):  # noqa: SIM102
-					if details.scanResults is not None:
-						malicious = details.scanResults.totalFlagged
-						self._appendDetailsLabelValue(
-							# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-							pgettext("addonStore", "VirusTotal scan results:"),
-							npgettext(
-								"addonStore",
-								# Translators: Summary of VirusTotal scan results for the selected add-on.
-								# {malicious} is the number of vendors that detected the add-on as malicious,
-								# {total} is the total number of vendors that scanned the add-on.
-								# In the add-on store dialog.
-								"{malicious} malware scanner detected this add-on as potentially malicious (out of {total}).",
-								"{malicious} malware scanners detected this add-on as potentially malicious (out of {total}).",
-								malicious,
-							).format(
-								malicious=malicious,
-								total=details.scanResults.totalScans,
-							),
-						)
-						self._appendDetailsLabelValue(
-							# Translators: Label for an extra detail field for the selected add-on. In the add-on store dialog.
-							pgettext("addonStore", "VirusTotal scan URL:"),
-							details.scanResults.scanUrl,
-						)
-
-				self.contentsPanel.Show()
-				self.actionsButton.Show()
-				self.descriptionLabel.Show()
-				self.descriptionTextCtrl.Show()
-				self.otherDetailsLabel.Show()
-				self.otherDetailsTextCtrl.Show()
+			self.contentsPanel.Show()
+			self.actionsButton.Show()
+			self.descriptionLabel.Show()
+			self.descriptionTextCtrl.Show()
+			self.otherDetailsLabel.Show()
+			self.otherDetailsTextCtrl.Show()
 
 		self.Layout()
 		# Set caret/insertion point at the beginning so that NVDA users can more easily read from the start.

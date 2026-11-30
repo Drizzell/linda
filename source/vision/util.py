@@ -24,21 +24,8 @@ def getCaretRect(obj: TextContainerObject | None = None) -> locationHelper.RectL
 		obj = api.getCaretObject()
 	if api.isObjectInActiveTreeInterceptor(obj):
 		obj = obj.treeInterceptor
-	if (
-		api.isNVDAObject(obj)
-		# Ignore fake NVDAObjects, as the caret rectangle may not be obtainable through the display model.
-		and not api.isFakeNVDAObject(obj)
-	):
-		# Import late to avoid circular import
-		import displayModel
-
-		# Check whether there is a caret in the window.
-		# Note that, even windows that don't have navigable text could have a caret, such as in Excel.
-		try:
-			return displayModel.getCaretRect(obj)
-		except RuntimeError:
-			if not obj._hasNavigableText:
-				raise LookupError
+	if api.isNVDAObject(obj) and not api.isFakeNVDAObject(obj) and not obj._hasNavigableText:
+		raise LookupError
 	try:
 		caretInfo = obj.makeTextInfo(textInfos.POSITION_CARET)
 	except (NotImplementedError, RuntimeError):

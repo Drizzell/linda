@@ -46,13 +46,13 @@ else
   dependency('libpipewire-0.3')
   cargo = find_program('cargo')
 
-  # Upstream's storage.cpp and utils.cpp unchanged, with the C interface in engine/vbuf. compat/
-  # comes first on the include path, so that its log.h stands in for upstream's.
+  # Virtual buffer storage with the C interface in engine/vbuf. compat/ comes first on the
+  # include path, so that its log.h stands in for common/log.h.
   shared_library('nvdaVbuf',
-    'nvdaHelper/vbufBase/storage.cpp',
-    'nvdaHelper/vbufBase/utils.cpp',
+    'engine/vbuf/vbufBase/storage.cpp',
+    'engine/vbuf/vbufBase/utils.cpp',
     'engine/vbuf/vbufLinux.cpp',
-    include_directories: include_directories('engine/vbuf/compat', 'nvdaHelper', 'nvdaHelper/vbufBase'),
+    include_directories: include_directories('engine/vbuf/compat', 'engine/vbuf', 'engine/vbuf/vbufBase'),
     implicit_include_directories: false,
     override_options: ['cpp_std=c++20'],
     cpp_args: [
@@ -172,7 +172,7 @@ if get_option('program')
   # The last five are the Markdown extensions md2html builds the user guide with.
   modules = [
     'bleak', 'configobj', 'cryptography', 'detect_secrets', 'fast_diff_match_patch', 'fuzzysearch',
-    'gi', 'louis', 'lxml', 'markdown', 'nh3', 'pyphen', 'regex', 'requests', 'rpyc', 'schedule',
+    'gi', 'louis', 'lxml', 'markdown', 'nh3', 'pyphen', 'regex', 'requests', 'schedule',
     'serial', 'url_normalize', 'wx', 'xkbcommon', 'Xlib',
     'l2m4m', 'markdown_link_attr_modifier', 'mdx_gh_links', 'mdx_truly_sane_lists', 'pymdownx',
   ]
@@ -331,7 +331,7 @@ endif
 ruff = find_program('ruff', required: false)
 if ruff.found()
   # As the dev shell checks the tree, with the scripts in tools/, which have no .py suffix.
-  tools = ['tools/build-artifacts', 'tools/cargo-libraries', 'tools/check-upstream-edits', 'tools/install-tree']
+  tools = ['tools/build-artifacts', 'tools/cargo-libraries', 'tools/install-tree']
   test('ruff check', ruff, args: ['check', '--no-cache', '.', tools], workdir: src, suite: 'lint')
   test('ruff format', ruff, args: ['format', '--check', '--no-cache', '.', tools], workdir: src, suite: 'lint')
 endif
@@ -345,7 +345,4 @@ if appstreamcli.found()
     args: ['validate', '--no-net', '--explain', files('linux/io.github.mudb0y.linda.metainfo.xml')],
     suite: 'files',
   )
-endif
-if fs.exists(src / '.git') and find_program('git', required: false).found()
-  test('upstream edits', python, args: [src / 'tools' / 'check-upstream-edits'], workdir: src, suite: 'lint')
 endif

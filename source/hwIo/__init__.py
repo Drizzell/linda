@@ -1,33 +1,28 @@
 # A part of NonVisual Desktop Access (NVDA)
 # This file is covered by the GNU General Public License.
 # See the file COPYING for more details.
-# Copyright (C) 2015-2021 NV Access Limited, Babbage B.V.
+# Copyright (C) 2015-2026 NV Access Limited, Babbage B.V., Linda contributors
 
 
-"""Raw input/output for braille displays via serial and HID.
+"""Raw input/output for braille displays via serial, HID, and BLE.
 See the L{Serial} and L{Hid} classes.
 Braille display drivers must be thread-safe to use this, as it utilises a background thread.
 See L{braille.BrailleDisplayDriver.isThreadSafe}.
 """
 
-from .base import (  # noqa: F401, I001
+from . import ble
+from .base import (  # noqa: F401
+	Bulk,
 	IoBase,
 	Serial,
-	Bulk,
 	boolToByte,
-	intToByte,
 	getByte,
+	intToByte,
 )
 from .hid import Hid  # noqa: F401
 from .ioThread import IoThread
-from . import ble
-import sys
 
-if sys.platform != "win32":
-	# Upstream's thread runs only through Windows APCs; Linux's subclass keeps its interface.
-	from linuxPlatform.ioThread import IoThread
-
-bgThread: IoThread
+bgThread: IoThread | None
 
 
 def initialize():

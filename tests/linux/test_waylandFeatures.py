@@ -20,32 +20,8 @@ import pytest
 from desktopSession import DesktopSession
 from test_platformFeatures import AT_START, assertExitedCleanly, readWindow, start, step, walk
 
-LINUX = "Not available on Linux."
 WAYLAND = "Not available in this Wayland session."
-#: The features that platformFeatures said Linux lacks before Wayland was known.
-LINUX_UNSUPPORTED = sorted(
-	[
-		"AUDIO_DUCKING",
-		"BRAILLE_PORTS",
-		"COM_REGISTRATION_FIXES",
-		"DISPLAY_MODEL",
-		"IACCESSIBLE",
-		"INPUT_COMPOSITION",
-		"INSTALLER",
-		"KEEP_DISPLAY_ON",
-		"MAGNIFIER",
-		"NV_ACCESS_SUPPORT",
-		"PORTABLE_COPY",
-		"SAPI4",
-		"SECURE_SCREENS",
-		"SOUND_SPLIT",
-		"TOUCH",
-		"UI_AUTOMATION",
-		"UPDATE_CHECK",
-		"WINDOWS_CONSOLE",
-		"WINDOWS_OCR",
-	],
-)
+LINUX_UNSUPPORTED: list[str] = []
 WAYLAND_UNSUPPORTED = sorted(["MOUSE_TRACKING", "POINTER", "SCREEN_CURTAIN", "VISUAL_HIGHLIGHT"])
 #: A display number no rig server takes: the X rig's is 99, the curtain's tests take 71 to 73, and the
 #: compositors' Xwayland 10 and 11.
@@ -158,9 +134,7 @@ SWITCHED_OFF = {
 
 
 def messages(waylandFeatures: list[str]) -> dict[str, str]:
-	return {
-		name: WAYLAND if name in waylandFeatures else LINUX for name in [*LINUX_UNSUPPORTED, *waylandFeatures]
-	}
+	return dict.fromkeys(waylandFeatures, WAYLAND)
 
 
 def ask(tmp_path: Path, env: dict[str, str | None], *, listen: bool) -> harness.ChildResult:
@@ -333,9 +307,9 @@ class Commands(ScriptableObject):
 	def script_track(self, gesture):
 		ui.message("following")
 
-	@script(description="Magnifies", gesture="kb:NVDA+f3")
-	def script_zoom(self, gesture):
-		ui.message("magnified")
+	@script(description="Curtain", gesture="kb:NVDA+f3")
+	def script_curtain(self, gesture):
+		ui.message("curtain")
 
 	@script(description="Says the time", gesture="kb:NVDA+f4")
 	def script_time(self, gesture):
@@ -344,17 +318,17 @@ class Commands(ScriptableObject):
 
 platformFeatures.hideUnsupportedScripts(
 	Commands,
-	{"click": Feature.POINTER, "track": Feature.MOUSE_TRACKING, "zoom": Feature.MAGNIFIER},
-	keepGestures={Feature.POINTER, Feature.MAGNIFIER},
+	{"click": Feature.POINTER, "track": Feature.MOUSE_TRACKING, "curtain": Feature.SCREEN_CURTAIN},
+	keepGestures={Feature.POINTER, Feature.SCREEN_CURTAIN},
 )
 commands = Commands()
 spoken = []
 ui.message = spoken.append
-for name in ("click", "track", "zoom", "time"):
+for name in ("click", "track", "curtain", "time"):
 	getattr(commands, f"script_{name}")(None)
 result = {
 	"bound": {gesture: script.__name__ for gesture, script in commands._gestureMap.items()},
-	"described": [name for name in ("click", "track", "zoom", "time") if getattr(Commands, f"script_{name}").__doc__],
+	"described": [name for name in ("click", "track", "curtain", "time") if getattr(Commands, f"script_{name}").__doc__],
 	"spoken": spoken,
 }
 """
@@ -367,20 +341,24 @@ def test_keptGesturesStayBoundAndSayWhy(tmp_path: Path, session: str):
 	done.assertClean()
 	if session == "wayland":
 		assert done.value == {
-			"bound": {"kb:f1+nvda": "script_click", "kb:f3+nvda": "script_zoom", "kb:f4+nvda": "script_time"},
+			"bound": {
+				"kb:f1+nvda": "script_click",
+				"kb:f3+nvda": "script_curtain",
+				"kb:f4+nvda": "script_time",
+			},
 			"described": ["time"],
-			"spoken": [WAYLAND, WAYLAND, LINUX, "noon"],
+			"spoken": [WAYLAND, WAYLAND, WAYLAND, "noon"],
 		}
 	else:
 		assert done.value == {
 			"bound": {
 				"kb:f1+nvda": "script_click",
 				"kb:f2+nvda": "script_track",
-				"kb:f3+nvda": "script_zoom",
+				"kb:f3+nvda": "script_curtain",
 				"kb:f4+nvda": "script_time",
 			},
-			"described": ["click", "track", "time"],
-			"spoken": ["clicked", "following", LINUX, "noon"],
+			"described": ["click", "track", "curtain", "time"],
+			"spoken": ["clicked", "following", "curtain", "noon"],
 		}
 
 
@@ -392,21 +370,23 @@ def desktop(tmp_path: Path) -> Iterator[DesktopSession]:
 
 #: The settings' categories with Visual Highlight's gone.
 CATEGORIES = [
-	"General 1 of 15",
-	"Speech 2 of 15",
-	"Braille 3 of 15",
-	"Audio 4 of 15",
-	"Privacy and Security 5 of 15",
-	"Keyboard 6 of 15",
-	"Mouse 7 of 15",
-	"Review Cursor 8 of 15",
-	"Object Presentation 9 of 15",
-	"Browse Mode 10 of 15",
-	"Document Formatting 11 of 15",
-	"Document Navigation 12 of 15",
-	"Remote Access 13 of 15",
-	"NVDA Add-on Store 14 of 15",
-	"Advanced 15 of 15",
+	"General 1 of 17",
+	"Speech 2 of 17",
+	"Braille 3 of 17",
+	"Audio 4 of 17",
+	"Sound Themes 5 of 17",
+	"Privacy and Security 6 of 17",
+	"Keyboard 7 of 17",
+	"Mouse 8 of 17",
+	"Review Cursor 9 of 17",
+	"Object Presentation 10 of 17",
+	"Browse Mode 11 of 17",
+	"Document Formatting 12 of 17",
+	"Document Navigation 13 of 17",
+	"Remote Access 14 of 17",
+	"Math 15 of 17",
+	"NVDA Add-on Store 16 of 17",
+	"Advanced 17 of 17",
 ]
 
 
@@ -425,7 +405,7 @@ def test_theCurtainAndTheHighlightAreLeftOutOfTheSettings(desktop: DesktopSessio
 	)
 	walk(desktop, "Down", CATEGORIES, wraps=False)
 	step(desktop, "Home", CATEGORIES[0])
-	for category in CATEGORIES[1:5]:
+	for category in CATEGORIES[1:6]:
 		step(desktop, "Down", category)
 	privacy = readWindow(desktop, "separator")
 	assert "General grouping" in privacy, privacy

@@ -5,14 +5,14 @@
 
 from dataclasses import dataclass  # noqa: I001
 import time
-import sys
 import wx
 import gui
 import tones
 import winUser
 import queueHandler
 import api
-import screenBitmap
+from linuxPlatform import pointer as _linuxPointer
+from linuxPlatform import screenBitmap as _linuxScreenBitmap
 import speech
 import eventHandler
 from logHandler import log
@@ -23,12 +23,6 @@ import ui
 from math import floor
 from contextlib import contextmanager
 import threading
-from winAPI.winUser.constants import SystemMetrics
-from winBindings import user32
-
-if sys.platform != "win32":
-	from linuxPlatform import pointer as _linuxPointer
-	from linuxPlatform.screenBitmap import ScreenBitmap as _LinuxScreenBitmap
 
 
 WM_MOUSEMOVE = 0x0200
@@ -96,7 +90,9 @@ def playAudioCoordinates(x, y, screenWidth, screenHeight, screenMinPos, detectBr
 		startY = min(max(y - blurFactor, 0), screenHeight) + screenMinPos.y
 		width = min(blurFactor + 1, screenWidth)
 		height = min(blurFactor + 1, screenHeight)
-		grey = screenBitmap.rgbPixelBrightness(scrBmpObj.captureImage(startX, startY, width, height)[0][0])
+		grey = _linuxScreenBitmap.rgbPixelBrightness(
+			scrBmpObj.captureImage(startX, startY, width, height)[0][0]
+		)
 		brightness = grey / 255.0
 		minBrightness = config.conf["mouse"]["audioCoordinates_minVolume"]
 		maxBrightness = config.conf["mouse"]["audioCoordinates_maxVolume"]
@@ -257,14 +253,10 @@ def executeMouseMoveEvent(x, y):
 
 def initialize():
 	global curMousePos, scrBmpObj, _shapeTimer
-	if sys.platform == "win32":
-		scrBmpObj = screenBitmap.ScreenBitmap(1, 1)
-		(x, y) = winUser.getCursorPos()
-	else:
-		# The X server gives the brightness under the pointer, which audio coordinates read, and knows
-		# where the pointer is.
-		scrBmpObj = _LinuxScreenBitmap(1, 1)
-		(x, y) = wx.GetMousePosition().Get()
+	# The X server gives the brightness under the pointer, which audio coordinates read, and knows
+	# where the pointer is.
+	scrBmpObj = _linuxScreenBitmap.ScreenBitmap(1, 1)
+	(x, y) = wx.GetMousePosition().Get()
 	desktopObject = api.getDesktopObject()
 	try:
 		mouseObject = desktopObject.objectFromPoint(x, y)
@@ -277,9 +269,8 @@ def initialize():
 	curMousePos = (x, y)
 	winInputHook.initialize()
 	winInputHook.setCallbacks(mouse=internal_mouseEvent)
-	if sys.platform != "win32":
-		# Linux has no mouse hook; the pointer is followed on the X display instead.
-		_linuxPointer.startWatching()
+	# Follow the pointer on the X display.
+	_linuxPointer.startWatching()
 	_shapeTimer = gui.NonReEntrantTimer(_reportShape)
 
 
@@ -303,8 +294,7 @@ def terminate():
 	if isRightMouseButtonLocked():
 		unlockRightMouseButton()
 	scrBmpObj = None
-	if sys.platform != "win32":
-		_linuxPointer.stopWatching()
+	_linuxPointer.stopWatching()
 	winInputHook.terminate()
 	_shapeTimer.Stop()
 	_shapeTimer = None
@@ -329,10 +319,7 @@ def getLogicalButtonFlags() -> LogicalButtonFlags:
 	taking into account the Windows user setting
 	for which button (left or right) is primary and which is secondary.
 	"""
-	if sys.platform != "win32":
-		swappedButtons = _linuxPointer.buttonsSwapped()
-	else:
-		swappedButtons = user32.GetSystemMetrics(SystemMetrics.SWAP_BUTTON)
+	swappedButtons = _linuxPointer.buttonsSwapped()
 	if not swappedButtons:
 		return LogicalButtonFlags(
 			primaryDown=winUser.MOUSEEVENTF_LEFTDOWN,

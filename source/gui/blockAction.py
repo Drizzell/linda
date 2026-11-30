@@ -11,7 +11,6 @@ from enum import Enum
 from functools import wraps
 import globalVars
 from typing import Any
-import ui
 from utils.security import isLockScreenModeActive, isRunningOnSecureDesktop
 
 
@@ -107,6 +106,8 @@ def when(*contexts: Context):
 					if context.callback is not None:
 						context.callback()
 					# We need to delay this message so that, if a UI change is triggered by the callback, the UI change doesn't interrupt it.
+					import ui
+
 					ui.delayedMessage(context.translatedMessage)
 					return
 			return func(*args, **kwargs)

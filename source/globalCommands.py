@@ -10,24 +10,18 @@ import itertools  # noqa: I001
 from typing import (
 	TYPE_CHECKING,
 )
-from comtypes import COMError
 from annotation import (
 	_AnnotationNavigation,
 	_AnnotationNavigationNode,
 )
 
-import audioDucking
 import platformFeatures
 from platformFeatures import Feature
-import touchHandler
 import keyboardHandler
 import mouseHandler
 import sys
 import eventHandler
 import review
-import _magnifier
-import _magnifier.commands
-from _magnifier.utils.types import MagnifierTrackingType
 import controlTypes
 import api
 import textInfos
@@ -72,10 +66,8 @@ import characterProcessing
 from baseObject import ScriptableObject
 import core
 from winAPI._powerTracking import reportCurrentBatteryStatus
-import winVersion
 from base64 import b16encode
 from utils.security import objectBelowLockScreenAndWindowsIsLocked
-import audio
 import synthDriverHandler
 from utils.displayString import DisplayStringEnum
 import _remoteClient
@@ -110,15 +102,9 @@ SCRCAT_BRAILLE = _("Braille")
 #: Script category for Vision commands.
 # Translators: The name of a category of NVDA commands.
 SCRCAT_VISION = _("Vision")
-#: Script category for Magnifier commands.
-# Translators: The name of a category of NVDA commands.
-SCRCAT_MAGNIFIER = _("Magnifier")
 #: Script category for tools commands.
 # Translators: The name of a category of NVDA commands.
 SCRCAT_TOOLS = pgettext("script category", "Tools")
-#: Script category for touch commands.
-# Translators: The name of a category of NVDA commands.
-SCRCAT_TOUCH = _("Touch screen")
 #: Script category for focus commands.
 # Translators: The name of a category of NVDA commands.
 SCRCAT_FOCUS = _("System focus")
@@ -131,9 +117,6 @@ SCRCAT_INPUT = _("Input")
 #: Script category for document formatting commands.
 # Translators: The name of a category of NVDA commands.
 SCRCAT_DOCUMENTFORMATTING = _("Document formatting")
-#: Script category for audio streaming commands.
-# Translators: The name of a category of NVDA commands.
-SCRCAT_AUDIO = _("Audio")
 #: Script category for Remote Access commands.
 # Translators: The name of a category of NVDA commands.
 SCRCAT_REMOTE = pgettext("remote", "Remote Access")
@@ -228,31 +211,10 @@ class GlobalCommands(ScriptableObject):
 			return None
 		try:
 			pos.compareEndPoints(startMarker, "startToStart")
-		except (COMError, LookupError, NotImplementedError, RuntimeError) as e:
+		except (LookupError, NotImplementedError, RuntimeError) as e:
 			log.debug(f"Error comparing review position with marked text: {e}")
 			return None
 		return startMarker
-
-	@script(
-		description=_(
-			# Translators: Describes the Cycle audio ducking mode command.
-			"Cycles through audio ducking modes which determine when NVDA lowers the volume of other sounds",
-		),
-		category=SCRCAT_AUDIO,
-		gesture="kb:NVDA+shift+d",
-	)
-	def script_cycleAudioDuckingMode(self, gesture):
-		if not audioDucking.isAudioDuckingSupported() or audioDucking._isAudioDuckingSuspended():
-			# Translators: a message when audio ducking is not supported on this machine
-			ui.message(_("Audio ducking not supported"))
-			return
-		curMode = config.conf["audio"]["audioDuckingMode"]
-		numModes = len(audioDucking.AudioDuckingMode)
-		nextMode = (curMode + 1) % numModes
-		audioDucking.setAudioDuckingMode(nextMode)
-		config.conf["audio"]["audioDuckingMode"] = nextMode
-		nextLabel = audioDucking.AudioDuckingMode(nextMode).displayString
-		ui.message(nextLabel)
 
 	@script(
 		description=_(
@@ -1427,10 +1389,9 @@ class GlobalCommands(ScriptableObject):
 	def script_moveNavigatorObjectToMouse(self, gesture: inputCore.InputGesture):
 		# Translators: Reported when attempting to move the navigator object to the object under mouse pointer.
 		ui.message(_("Move navigator object to mouse"))
-		if sys.platform != "win32":
-			from linuxPlatform import pointer
+		from linuxPlatform import pointer
 
-			pointer.refreshMouseObject()
+		pointer.refreshMouseObject()
 		obj = api.getMouseObject()
 		# This script is available on the lock screen via getSafeScripts,
 		# as such observe the setNavigatorObject result to ensure
@@ -1870,8 +1831,6 @@ class GlobalCommands(ScriptableObject):
 			return
 		try:
 			pos.activate()
-			if isinstance(gesture, touchHandler.TouchInputGesture):
-				touchHandler.handler.notifyInteraction(pos.NVDAObjectAtStart)
 			ui.message(actionName)
 			return
 		except NotImplementedError:
@@ -1891,8 +1850,6 @@ class GlobalCommands(ScriptableObject):
 				pass
 			try:
 				obj.doAction()
-				if isinstance(gesture, touchHandler.TouchInputGesture):
-					touchHandler.handler.notifyInteraction(obj)
 				ui.message(realActionName)
 				return
 			except NotImplementedError:
@@ -3241,15 +3198,6 @@ class GlobalCommands(ScriptableObject):
 			sayAll.SayAllHandler.readObjects(obj, startedFromScript=True)
 
 	@script(
-		gesture="kb(desktop):NVDA+control+f2",
-	)
-	def script_test_navigatorDisplayModelText(self, gesture):
-		obj = api.getNavigatorObject()
-		text = obj.displayText
-		speech.speakMessage(text)
-		log.info(text)
-
-	@script(
 		description=_(
 			# Translators: GUI development tool, to get information about the components used in the NVDA GUI
 			"Opens the WX GUI inspection tool. Used to get more information about the state of GUI components.",
@@ -3321,12 +3269,11 @@ class GlobalCommands(ScriptableObject):
 			# copied to clipboard
 			ui.message(_("Log fragment copied to clipboard"))
 		else:
-			if sys.platform != "win32":
-				from linuxPlatform import ownGui
+			from linuxPlatform import ownGui
 
-				# On a Wayland display the clipboard has already said why nothing was copied.
-				if ownGui.isWaylandDisplay():
-					return
+			# On a Wayland display the clipboard has already said why nothing was copied.
+			if ownGui.isWaylandDisplay():
+				return
 			# Translators: Presented when unable to copy to the clipboard because of an error.
 			ui.message(_("Unable to copy"))
 
@@ -3446,24 +3393,22 @@ class GlobalCommands(ScriptableObject):
 		# Translators: Spoken to indicate that the next key press will be sent straight to the current program as though NVDA is not running.
 		ui.message(_("Pass next key through"))
 
-	if sys.platform != "win32":
+	@script(
+		description=_(
+			# Translators: Input help mode message on Linux for the command that has NVDA take the
+			# keyboard in the kernel again, through linda-keyd, after the emergency chord of Backspace,
+			# Escape and Enter let it go.
+			"Takes the keyboard back after the emergency chord let it go",
+		),
+		category=SCRCAT_INPUT,
+		# Bound from the start: whoever has just needed the emergency chord must not have to find the
+		# Input Gestures dialog first.
+		gesture="kb:NVDA+shift+f12",
+	)
+	def script_takeKeyboardBack(self, gesture: inputCore.InputGesture) -> None:
+		from linuxPlatform import inputHook
 
-		@script(
-			description=_(
-				# Translators: Input help mode message on Linux for the command that has NVDA take the
-				# keyboard in the kernel again, through linda-keyd, after the emergency chord of Backspace,
-				# Escape and Enter let it go.
-				"Takes the keyboard back after the emergency chord let it go",
-			),
-			category=SCRCAT_INPUT,
-			# Bound from the start: whoever has just needed the emergency chord must not have to find the
-			# Input Gestures dialog first.
-			gesture="kb:NVDA+shift+f12",
-		)
-		def script_takeKeyboardBack(self, gesture: inputCore.InputGesture) -> None:
-			from linuxPlatform import inputHook
-
-			inputHook.takeKeyboardBack()
+		inputHook.takeKeyboardBack()
 
 	@script(
 		description=_(
@@ -3596,15 +3541,6 @@ class GlobalCommands(ScriptableObject):
 		wx.CallAfter(gui.mainFrame.onReviewCursorCommand, None)
 
 	@script(
-		# Translators: Input help mode message for go to input composition settings command.
-		description=_("Shows NVDA's input composition settings"),
-		category=SCRCAT_CONFIG,
-	)
-	@gui.blockAction.when(gui.blockAction.Context.MODAL_DIALOG_OPEN)
-	def script_activateInputCompositionDialog(self, gesture):
-		wx.CallAfter(gui.mainFrame.onInputCompositionCommand, None)
-
-	@script(
 		# Translators: Input help mode message for go to object presentation settings command.
 		description=_("Shows NVDA's object presentation settings"),
 		category=SCRCAT_CONFIG,
@@ -3651,15 +3587,6 @@ class GlobalCommands(ScriptableObject):
 	@gui.blockAction.when(gui.blockAction.Context.MODAL_DIALOG_OPEN)
 	def script_activateAddonStoreSettings(self, gesture: "inputCore.InputGesture"):
 		wx.CallAfter(gui.mainFrame.onAddonStoreSettingsCommand, None)
-
-	@script(
-		# Translators: Input help mode message for go to Windows OCR settings command.
-		description=_("Shows NVDA's Windows OCR settings"),
-		category=SCRCAT_CONFIG,
-	)
-	@gui.blockAction.when(gui.blockAction.Context.MODAL_DIALOG_OPEN)
-	def script_activateWindowsOCRSettings(self, gesture: "inputCore.InputGesture"):
-		wx.CallAfter(gui.mainFrame.onUwpOcrCommand, None)
 
 	@script(
 		# Translators: Input help mode message for go to Advanced settings command.
@@ -3714,16 +3641,6 @@ class GlobalCommands(ScriptableObject):
 	@gui.blockAction.when(gui.blockAction.Context.MODAL_DIALOG_OPEN)
 	def script_activateInputGesturesDialog(self, gesture):
 		wx.CallAfter(gui.mainFrame.onInputGesturesCommand, None)
-
-	@script(
-		# Translators: Input help mode message for go to magnifier settings command.
-		description=_("Shows NVDA's magnifier settings"),
-		category=SCRCAT_CONFIG,
-		gesture="kb:NVDA+control+w",
-	)
-	@gui.blockAction.when(gui.blockAction.Context.MODAL_DIALOG_OPEN)
-	def script_activateMagnifierSettingsDialog(self, gesture: inputCore.InputGesture):
-		wx.CallAfter(gui.mainFrame.onMagnifierSettingsCommand, None)
 
 	@script(
 		# Translators: Input help mode message for the report current configuration profile command.
@@ -4127,13 +4044,12 @@ class GlobalCommands(ScriptableObject):
 		try:
 			text = api.getClipData()
 		except:  # noqa: E722
-			if sys.platform != "win32":
-				from linuxPlatform import clipboard
+			from linuxPlatform import clipboard
 
-				# The clipboard has already said that NVDA cannot read it here, which is the truth, and
-				# "no text" on top of it would not be.
-				if isinstance(sys.exc_info()[1], clipboard.ClipboardRefused):
-					return
+			# The clipboard has already said that NVDA cannot read it here, which is the truth, and
+			# "no text" on top of it would not be.
+			if isinstance(sys.exc_info()[1], clipboard.ClipboardRefused):
+				return
 			text = None
 		if not text or not isinstance(text, str) or text.isspace():
 			# Translators: Presented when there is no text on the clipboard.
@@ -4707,116 +4623,6 @@ class GlobalCommands(ScriptableObject):
 			return
 
 	@script(
-		# Translators: Describes a command.
-		description=_("Toggles the support of touch interaction"),
-		category=SCRCAT_TOUCH,
-		gesture="kb:NVDA+control+alt+t",
-	)
-	def script_toggleTouchSupport(self, gesture):
-		enabled = not bool(config.conf["touch"]["enabled"])
-		try:
-			touchHandler.setTouchSupport(enabled)
-		except NotImplementedError:
-			# Translators: Presented when attempting to toggle touch interaction support
-			ui.message(_("Touch interaction not supported"))
-			return
-		# Set configuration upon success
-		config.conf["touch"]["enabled"] = enabled
-		if enabled:
-			# Translators: Presented when support of touch interaction has been enabled
-			ui.message(_("Touch interaction enabled"))
-		else:
-			# Translators: Presented when support of touch interaction has been disabled
-			ui.message(_("Touch interaction disabled"))
-
-	@script(
-		# Translators: Input help mode message for a touchscreen gesture.
-		description=_("Cycles between available touch modes"),
-		category=SCRCAT_TOUCH,
-		gesture="ts:3finger_tap",
-	)
-	def script_touch_changeMode(self, gesture):
-		mode = touchHandler.handler._curTouchMode
-		index = touchHandler.availableTouchModes.index(mode)
-		index = (index + 1) % len(touchHandler.availableTouchModes)
-		newMode = touchHandler.availableTouchModes[index]
-		touchHandler.handler._curTouchMode = newMode
-		modeLabel = newMode.displayString if isinstance(newMode, touchHandler.TouchMode) else newMode
-		ui.message(modeLabel)
-
-	@script(
-		# Translators: Input help mode message for a touchscreen gesture.
-		description=_("Reports the object and content directly under your finger"),
-		category=SCRCAT_TOUCH,
-		gestures=("ts:tap", "ts:hoverDown"),
-	)
-	def script_touch_newExplore(self, gesture):
-		touchHandler.handler.screenExplorer.moveTo(gesture.x, gesture.y, new=True)
-
-	@script(
-		description=_(
-			# Translators: Input help mode message for a touchscreen gesture.
-			"Reports the new object or content under your finger if different to where your finger was last",
-		),
-		category=SCRCAT_TOUCH,
-		gesture="ts:hover",
-	)
-	def script_touch_explore(self, gesture):
-		touchHandler.handler.screenExplorer.moveTo(gesture.x, gesture.y)
-
-	@script(
-		category=SCRCAT_TOUCH,
-		gesture="ts:hoverUp",
-	)
-	def script_touch_hoverUp(self, gesture):
-		# Specifically for touch typing with onscreen keyboard keys
-		# #7309: by default, one must double-tap the touch key.
-		# To restore old behavior, go to Touch Interaction dialog and change touch typing option.
-		if config.conf["touch"]["touchTyping"]:
-			obj = api.getNavigatorObject()
-			import NVDAObjects.UIA
-
-			if isinstance(obj, NVDAObjects.UIA.UIA) and obj.UIAElement.cachedClassName == "CRootKey":
-				obj.doAction()
-
-	@script(
-		description=_(
-			# Translators: Input help mode message for touch right click command.
-			"Clicks the right mouse button at the current touch position. "
-			"This is generally used to activate a context menu.",
-		),
-		category=SCRCAT_TOUCH,
-		gesture="ts:tapAndHold",
-	)
-	def script_touch_rightClick(self, gesture):
-		obj = api.getNavigatorObject()
-		# Ignore invisible or offscreen objects as they cannot even be navigated with touch gestures.
-		if controlTypes.State.INVISIBLE in obj.states or controlTypes.State.OFFSCREEN in obj.states:
-			return
-		try:
-			p = api.getReviewPosition().pointAtStart
-		except (NotImplementedError, LookupError):
-			p = None
-		if p:
-			x = p.x
-			y = p.y
-		else:
-			try:
-				(left, top, width, height) = obj.location
-			# Flake8/E722: stems from object location script.
-			except:  # noqa
-				# Translators: Reported when the object has no location for the mouse to move to it.
-				ui.message(_("object has no location"))
-				return
-			# Don't bother clicking when parts or the entire object is offscreen.
-			if min(left, top, width, height) < 0:
-				return
-			x = left + (width // 2)
-			y = top + (height // 2)
-		winUser.setCursorPos(x, y)
-		self.script_rightMouseClick(gesture)
-
-	@script(
 		# Translators: Describes the command to open the Configuration Profiles dialog.
 		description=_("Shows the NVDA Configuration Profiles dialog"),
 		category=SCRCAT_CONFIG_PROFILES,
@@ -4879,65 +4685,6 @@ class GlobalCommands(ScriptableObject):
 			ui.message(_("Not math"))
 			return
 		mathPres.interactWithMathMl(mathMl, sourceObj=sourceObj)
-
-	@script(
-		# Translators: Describes a command.
-		description=_("Recognizes the content of the current navigator object with Windows OCR"),
-		gesture="kb:NVDA+r",
-	)
-	def script_recognizeWithUwpOcr(self, gesture):
-		if not winVersion.isUwpOcrAvailable():
-			# Translators: Reported when Windows OCR is not available.
-			ui.message(_("Windows OCR not available"))
-			return
-		from contentRecog import uwpOcr, recogUi  # noqa: I001
-
-		recog = uwpOcr.UwpOcr()
-		recogUi.recognizeNavigatorObject(recog)
-
-	@script(
-		# Translators: Describes a command.
-		description=_("Cycles through the available languages for Windows OCR"),
-	)
-	def script_cycleOcrLanguage(self, gesture: inputCore.InputGesture) -> None:
-		if not winVersion.isUwpOcrAvailable():
-			# Translators: Reported when Windows OCR is not available.
-			ui.message(_("Windows OCR not available"))
-			return
-		from contentRecog import uwpOcr
-
-		languageCodes = uwpOcr.getLanguages()
-		try:
-			index = languageCodes.index(config.conf["uwpOcr"]["language"])
-			newIndex = (index + 1) % len(languageCodes)
-		except ValueError:
-			newIndex = 0
-		lang = languageCodes[newIndex]
-		config.conf["uwpOcr"]["language"] = lang
-		ui.message(languageHandler.getLanguageDescription(languageHandler.normalizeLanguage(lang)))
-
-	@script(
-		# Translators: Describes a command.
-		description=_("Toggle periodical refresh of a Windows OCR result"),
-	)
-	def script_toggleAutomaticRefreshOfRecogResult(self, gesture: inputCore.InputGesture) -> None:
-		if not winVersion.isUwpOcrAvailable():
-			# Translators: Reported when Windows OCR is not available.
-			ui.message(_("Windows OCR not available"))
-			return
-		toggleBooleanValue(
-			configSection="uwpOcr",
-			configKey="autoRefresh",
-			# Translators: The message announced when toggling automatic refresh of recognized content
-			enabledMsg=_("Automatic refresh enabled"),
-			# Translators: The message announced when toggling automatic refresh of recognized content
-			disabledMsg=_("Automatic refresh disabled"),
-		)
-		from contentRecog.recogUi import RecogResultNVDAObject
-
-		focus = api.getFocusObject()
-		if isinstance(focus, RecogResultNVDAObject):
-			focus._scheduleRecognize()
 
 	@script(
 		# Translators: Input help mode message for toggle report CLDR command.
@@ -5154,279 +4901,6 @@ class GlobalCommands(ScriptableObject):
 	@script(
 		description=_(
 			# Translators: Describes a command.
-			"Toggle the magnifier on and off",
-		),
-		category=SCRCAT_MAGNIFIER,
-		gesture="kb:NVDA+shift+w",
-	)
-	def script_toggleMagnifier(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.toggleMagnifier()
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Increase the magnification level",
-		),
-		category=SCRCAT_MAGNIFIER,
-		gesture="kb:NVDA+shift+=",
-	)
-	def script_zoomIn(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.zoom(_magnifier.commands.Direction.IN)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Decrease the magnification level",
-		),
-		category=SCRCAT_MAGNIFIER,
-		gesture="kb:NVDA+shift+-",
-	)
-	def script_zoomOut(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.zoom(_magnifier.commands.Direction.OUT)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Pan the magnified view left",
-		),
-		category=SCRCAT_MAGNIFIER,
-		gesture="kb:nvda+alt+leftArrow",
-	)
-	def script_panLeft(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.pan(_magnifier.commands.MagnifierAction.PAN_LEFT)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Pan the magnified view right",
-		),
-		category=SCRCAT_MAGNIFIER,
-		gesture="kb:nvda+alt+rightArrow",
-	)
-	def script_panRight(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.pan(_magnifier.commands.MagnifierAction.PAN_RIGHT)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Pan the magnified view up",
-		),
-		category=SCRCAT_MAGNIFIER,
-		gesture="kb:nvda+alt+upArrow",
-	)
-	def script_panUp(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.pan(_magnifier.commands.MagnifierAction.PAN_UP)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Pan the magnified view down",
-		),
-		category=SCRCAT_MAGNIFIER,
-		gesture="kb:nvda+alt+downArrow",
-	)
-	def script_panDown(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.pan(_magnifier.commands.MagnifierAction.PAN_DOWN)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Pan the magnified view to left edge",
-		),
-		category=SCRCAT_MAGNIFIER,
-		gesture="kb:nvda+shift+alt+leftArrow",
-	)
-	def script_panToLeftEdge(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.pan(_magnifier.commands.MagnifierAction.PAN_LEFT_EDGE)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Pan the magnified view to right edge",
-		),
-		category=SCRCAT_MAGNIFIER,
-		gesture="kb:nvda+shift+alt+rightArrow",
-	)
-	def script_panToRightEdge(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.pan(_magnifier.commands.MagnifierAction.PAN_RIGHT_EDGE)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Pan the magnified view to top edge",
-		),
-		category=SCRCAT_MAGNIFIER,
-		gesture="kb:nvda+shift+alt+upArrow",
-	)
-	def script_panToTopEdge(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.pan(_magnifier.commands.MagnifierAction.PAN_TOP_EDGE)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Pan the magnified view to bottom edge",
-		),
-		category=SCRCAT_MAGNIFIER,
-		gesture="kb:nvda+shift+alt+downArrow",
-	)
-	def script_panToBottomEdge(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.pan(_magnifier.commands.MagnifierAction.PAN_BOTTOM_EDGE)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Moves the mouse cursor to the center of the magnified view",
-		),
-		category=SCRCAT_MAGNIFIER,
-	)
-	def script_moveMouseToView(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.moveMouseToView()
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Cycle through the color filters",
-		),
-		category=SCRCAT_MAGNIFIER,
-		gesture="kb:NVDA+shift+i",
-	)
-	def script_cycleFilters(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.toggleFilter()
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Toggle magnifier mouse tracking",
-		),
-		category=SCRCAT_MAGNIFIER,
-	)
-	def script_toggleFollowMouse(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.toggleFollow(MagnifierTrackingType.MOUSE)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Toggle magnifier system focus tracking",
-		),
-		category=SCRCAT_MAGNIFIER,
-	)
-	def script_toggleFollowSystemFocus(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.toggleFollow(MagnifierTrackingType.SYSTEM_FOCUS)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Toggle magnifier review cursor tracking",
-		),
-		category=SCRCAT_MAGNIFIER,
-	)
-	def script_toggleFollowReview(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.toggleFollow(MagnifierTrackingType.REVIEW)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Toggle magnifier navigator object tracking",
-		),
-		category=SCRCAT_MAGNIFIER,
-	)
-	def script_toggleFollowNavigatorObject(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.toggleFollow(MagnifierTrackingType.NAVIGATOR_OBJECT)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Toggle all magnifier tracking settings",
-		),
-		category=SCRCAT_MAGNIFIER,
-	)
-	def script_toggleAllFollow(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.toggleAllFollow()
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Cycle through tracking modes",
-		),
-		category=SCRCAT_MAGNIFIER,
-	)
-	def script_cycleTrackingModes(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.toggleFullscreenMode()
-
-	@script(
-		description=_(
-			# Translators: Describe a command.
-			"Temporarily show an overview of the entire screen",
-		),
-		category=SCRCAT_MAGNIFIER,
-		gesture="kb:NVDA+shift+l",
-	)
-	def script_showEntireScreenOverview(
-		self,
-		gesture: inputCore.InputGesture,
-	) -> None:
-		_magnifier.commands.startSpotlight()
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
 			"Cycles through paragraph navigation styles",
 		),
 		category=SCRCAT_SYSTEMCARET,
@@ -5437,17 +4911,6 @@ class GlobalCommands(ScriptableObject):
 		newFlag: config.featureFlag.FeatureFlag = nextParagraphStyle()
 		config.conf["documentNavigation"]["paragraphStyle"] = newFlag.name
 		ui.message(newFlag.displayString)
-
-	@script(
-		description=_(
-			# Translators: Describes a command.
-			"Cycles through sound split modes",
-		),
-		category=SCRCAT_AUDIO,
-		gesture="kb:NVDA+alt+s",
-	)
-	def script_cycleSoundSplit(self, gesture: "inputCore.InputGesture") -> None:
-		audio._toggleSoundSplitState()
 
 	@script(
 		description=pgettext(
@@ -5631,18 +5094,9 @@ class GlobalCommands(ScriptableObject):
 platformFeatures.hideUnsupportedScripts(
 	GlobalCommands,
 	{
-		"cycleAudioDuckingMode": Feature.AUDIO_DUCKING,
-		"cycleSoundSplit": Feature.SOUND_SPLIT,
 		"toggleScreenCurtain": Feature.SCREEN_CURTAIN,
 		"reportScreenCurtainState": Feature.SCREEN_CURTAIN,
 		"activateVisionSettingsDialog": Feature.VISUAL_HIGHLIGHT,
-		"activateMagnifierSettingsDialog": Feature.MAGNIFIER,
-		"activateInputCompositionDialog": Feature.INPUT_COMPOSITION,
-		"recognizeWithUwpOcr": Feature.WINDOWS_OCR,
-		"cycleOcrLanguage": Feature.WINDOWS_OCR,
-		"toggleAutomaticRefreshOfRecogResult": Feature.WINDOWS_OCR,
-		"activateWindowsOCRSettings": Feature.WINDOWS_OCR,
-		"test_navigatorDisplayModelText": Feature.DISPLAY_MODEL,
 		"leftMouseClick": Feature.POINTER,
 		"rightMouseClick": Feature.POINTER,
 		"toggleLeftMouseButton": Feature.POINTER,
@@ -5657,7 +5111,6 @@ platformFeatures.hideUnsupportedScripts(
 		"toggleMouseAudioCoordinates": Feature.MOUSE_TRACKING,
 		"toggleMouseTextResolution": Feature.MOUSE_TRACKING,
 	},
-	categoryFeatures={SCRCAT_MAGNIFIER: Feature.MAGNIFIER, SCRCAT_TOUCH: Feature.TOUCH},
 	# A key a person knows for one of these says why nothing happens, rather than reaching the program:
 	# numpad slash would type a slash.
 	keepGestures={Feature.POINTER, Feature.MOUSE_TRACKING, Feature.SCREEN_CURTAIN},

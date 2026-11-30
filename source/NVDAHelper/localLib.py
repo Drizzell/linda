@@ -1,689 +1,271 @@
-# A part of NonVisual Desktop Access (NVDA)
-# Copyright (C) 2008-2025 NV Access Limited, Peter Vagner, Davy Kager, Mozilla Corporation, Google LLC,
-# Leonard de Ruijter
-# This file is covered by the GNU General Public License.
-# See the file COPYING for more details.
+"""Linux replacement for NVDAHelper.localLib.
 
-from ctypes import (  # noqa: I001
-	c_ushort,
-	c_void_p,
-	c_size_t,
-	c_ssize_t,
-	cdll,
-	CFUNCTYPE,
-	Structure,
-	c_voidp,
-	c_bool,
-	c_int,
-	c_long,
-	c_ulong,
-	c_longlong,
-	c_ulonglong,
-	POINTER,
-	c_char_p,
-	c_wchar_p,
-	c_float,
-	c_uint,
-)
-from ctypes.wintypes import (
-	DWORD,
-	HANDLE,
-	HWND,
-	RECT,
-)
-from comtypes import (
-	HRESULT,
-	BSTR,
-	IUnknown,
-	GUID,
-)
-from comtypes.automation import VARIANT
-import NVDAState
-from winBindings.mmeapi import WAVEFORMATEX
+Upstream binds nvdaHelperLocal.dll. This has the entry points that code staying on Linux names.
+The beep generator and the three text boundary functions are implemented here, with upstream's
+calling convention, so their callers work unchanged; so are the virtual buffer functions, from
+linuxPlatform.vbufLib, when LINDA_VBUF_LIB names the library. The others raise
+NoLinuxImplementation.
+Entry points that only Windows-only modules call (in-process helpers for Office, SysListView32,
+IAccessible2 and UI Automation) are left out, and reaching for one, or for any other name upstream's
+module has and this one lacks, raises linuxPlatform.NoLinuxAttribute naming it: audited as
+NoLinuxImplementation, and an AttributeError to hasattr, getattr with a default and
+``from NVDAHelper.localLib import name``, which then raises ImportError.
+
+The text functions count in UTF-16 code units, as NVDA does everywhere: textLength, offsets and
+results are code units of the text encoded as UTF-16, whatever form the text is passed in.
+"""
+
+import ctypes
+import math
+from array import array
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from ctypes import c_ulonglong, c_void_p
+from typing import Any, NoReturn
+
+from linuxPlatform import NoLinuxImplementation, missingAttribute
+from linuxPlatform.utf16 import Utf16Buffer
+from logHandler import log
+from winBindings import icu
 
 
-DWORD_PTR = c_size_t
-LRESULT = c_ssize_t
+def _notImplemented(name: str) -> Callable[..., NoReturn]:
+	def entryPoint(*args: Any, **kwargs: Any) -> NoReturn:
+		raise NoLinuxImplementation(f"NVDAHelper.localLib.{name}")
 
+	entryPoint.__name__ = entryPoint.__qualname__ = name
+	return entryPoint
 
-dll = cdll.LoadLibrary(NVDAState.ReadPaths.nvdaHelperLocalDll)
-
-nvdaHelperLocal_initialize = dll.nvdaHelperLocal_initialize
-nvdaHelperLocal_initialize.restype = c_voidp
-nvdaHelperLocal_initialize.argtypes = (
-	c_bool,  # secureMode
-)
-
-nvdaHelperLocal_terminate = dll.nvdaHelperLocal_terminate
-nvdaHelperLocal_terminate.restype = None
-nvdaHelperLocal_terminate.argtypes = ()
-
-createRemoteBindingHandle = dll.createRemoteBindingHandle
-createRemoteBindingHandle.restype = HANDLE
-createRemoteBindingHandle.argtypes = (
-	c_wchar_p,  # uuidString
-)
-
-cancellableSendMessageTimeout = dll.cancellableSendMessageTimeout
-cancellableSendMessageTimeout.restype = LRESULT
-# we use c_void_p for WPARAM and LPARAM as this gives us the greatest flexibility
-# of passing in Python native ints, ctypes arrays, pointers etc.
-cancellableSendMessageTimeout.argtypes = (
-	HWND,  # hwnd
-	c_uint,  # msg
-	c_void_p,  # wParam
-	c_void_p,  # lParam
-	c_uint,  # fuFlags
-	c_uint,  # uTimeout
-	POINTER(DWORD_PTR),  # lpdwResult
-)
-
-generateBeep = dll.generateBeep
-generateBeep.restype = c_int
-generateBeep.argtypes = (
-	c_char_p,  # buff
-	c_float,  # hz
-	c_int,  # length
-	c_int,  # left
-	c_int,  # right
-)
-
-nvdaInProcUtils_registerNVDAProcess = dll.nvdaInProcUtils_registerNVDAProcess
-nvdaInProcUtils_registerNVDAProcess.restype = c_int  # error_status_t
-nvdaInProcUtils_registerNVDAProcess.argtypes = (
-	HANDLE,  # bindingHandle
-	POINTER(c_void_p),  # registrationhandle
-)
-
-nvdaInProcUtils_unregisterNVDAProcess = dll.nvdaInProcUtils_unregisterNVDAProcess
-nvdaInProcUtils_unregisterNVDAProcess.restype = c_int  # error_status_t
-nvdaInProcUtils_unregisterNVDAProcess.argtypes = (
-	POINTER(c_void_p),  # registrationhandle
-)
-
-nvdaInProcUtils_winword_expandToLine = dll.nvdaInProcUtils_winword_expandToLine
-nvdaInProcUtils_winword_expandToLine.restype = c_int  # error_status_t
-nvdaInProcUtils_winword_expandToLine.argtypes = (
-	HANDLE,  # IDL_handle
-	c_ulong,  # windowHandle
-	c_int,  # offset
-	POINTER(c_int),  # lineStart
-	POINTER(c_int),  # lineEnd
-)
-
-nvdaInProcUtils_winword_getTextInRange = dll.nvdaInProcUtils_winword_getTextInRange
-nvdaInProcUtils_winword_getTextInRange.restype = c_int  # error_status_t
-nvdaInProcUtils_winword_getTextInRange.argtypes = (
-	HANDLE,  # IDL_handle
-	c_ulong,  # windowHandle
-	c_int,  # startOffset
-	c_int,  # endOffset
-	c_long,  # formatConfig
-	POINTER(BSTR),  # text
-)
-
-nvdaInProcUtils_winword_moveByLine = dll.nvdaInProcUtils_winword_moveByLine
-nvdaInProcUtils_winword_moveByLine.restype = c_int  # error_status_t
-nvdaInProcUtils_winword_moveByLine.argtypes = (
-	HANDLE,  # IDL_handle
-	c_ulong,  # windowHandle
-	c_int,  # offset
-	c_int,  # moveBack
-	POINTER(c_int),  # newOffset
-)
-
-nvdaInProcUtils_sysListView32_getGroupInfo = dll.nvdaInProcUtils_sysListView32_getGroupInfo
-nvdaInProcUtils_sysListView32_getGroupInfo.restype = c_int  # error_status_t
-nvdaInProcUtils_sysListView32_getGroupInfo.argtypes = (
-	HANDLE,  # IDL_handle
-	c_ulong,  # windowHandle
-	c_int,  # groupIndex
-	POINTER(BSTR),  # header
-	POINTER(BSTR),  # footer
-	POINTER(c_int),  # state
-)
-
-nvdaInProcUtils_sysListView32_getColumnContent = dll.nvdaInProcUtils_sysListView32_getColumnContent
-nvdaInProcUtils_sysListView32_getColumnContent.restype = c_int  # error_status_t
-nvdaInProcUtils_sysListView32_getColumnContent.argtypes = (
-	HANDLE,  # IDL_handle
-	c_ulong,  # windowHandle
-	c_int,  # item
-	c_int,  # subItem
-	POINTER(BSTR),  # text
-)
-
-nvdaInProcUtils_sysListView32_getColumnLocation = dll.nvdaInProcUtils_sysListView32_getColumnLocation
-nvdaInProcUtils_sysListView32_getColumnLocation.restype = c_int  # error_status_t
-nvdaInProcUtils_sysListView32_getColumnLocation.argtypes = (
-	HANDLE,  # IDL_handle
-	c_ulong,  # windowHandle
-	c_int,  # item
-	c_int,  # subItem
-	POINTER(RECT),  # location
-)
-
-nvdaInProcUtils_sysListView32_getColumnHeader = dll.nvdaInProcUtils_sysListView32_getColumnHeader
-nvdaInProcUtils_sysListView32_getColumnHeader.restype = c_int  # error_status_t
-nvdaInProcUtils_sysListView32_getColumnHeader.argtypes = (
-	HANDLE,  # IDL_handle
-	c_ulong,  # windowHandle
-	c_int,  # subItem
-	POINTER(BSTR),  # text
-)
-
-nvdaInProcUtils_sysListView32_getColumnOrderArray = dll.nvdaInProcUtils_sysListView32_getColumnOrderArray
-nvdaInProcUtils_sysListView32_getColumnOrderArray.restype = c_int  # error_status_t
-nvdaInProcUtils_sysListView32_getColumnOrderArray.argtypes = (
-	HANDLE,  # IDL_handle
-	c_ulong,  # windowHandle
-	c_int,  # columnCount
-	POINTER(c_int),  # columnOrderArray
-)
-
-nvdaInProcUtils_getActiveObject = dll.nvdaInProcUtils_getActiveObject
-nvdaInProcUtils_getActiveObject.restype = c_int  # error_status_t
-nvdaInProcUtils_getActiveObject.argtypes = (
-	HANDLE,  # bindingHandle
-	c_wchar_p,  # progid
-	POINTER(POINTER(IUnknown)),  # ppUnknown
-)
-
-nvdaInProcUtils_dumpOnCrash = dll.nvdaInProcUtils_dumpOnCrash
-nvdaInProcUtils_dumpOnCrash.restype = c_int  # error_status_t
-nvdaInProcUtils_dumpOnCrash.argtypes = (
-	HANDLE,  # bindingHandle
-	c_wchar_p,  # minidumpPath
-)
-
-nvdaInProcUtils_IA2Text_findContentDescendant = dll.nvdaInProcUtils_IA2Text_findContentDescendant
-nvdaInProcUtils_IA2Text_findContentDescendant.restype = c_int  # error_status_t
-nvdaInProcUtils_IA2Text_findContentDescendant.argtypes = (
-	HANDLE,  # bindingHandle
-	c_ulong,  # hwnd
-	c_long,  # parentID
-	c_long,  # what
-	POINTER(c_long),  # descendantID
-	POINTER(c_long),  # descendantOffset
-)
-
-nvdaInProcUtils_getTextFromIAccessible = dll.nvdaInProcUtils_getTextFromIAccessible
-nvdaInProcUtils_getTextFromIAccessible.restype = c_int  # error_status_t
-nvdaInProcUtils_getTextFromIAccessible.argtypes = (
-	HANDLE,  # bindingHandle
-	c_ulong,  # hwnd
-	c_long,  # parentID
-	POINTER(BSTR),  # textBuf
-	c_bool,  # recurse
-	c_bool,  # includeTopLevelText
-)
-
-nvdaInProcUtils_outlook_getMAPIProp = dll.nvdaInProcUtils_outlook_getMAPIProp
-nvdaInProcUtils_outlook_getMAPIProp.restype = c_int  # error_status_t
-nvdaInProcUtils_outlook_getMAPIProp.argtypes = (
-	HANDLE,  # IDL_handle
-	c_long,  # threadID
-	POINTER(IUnknown),  # mapiObject
-	c_ulong,  # mapiPropTag
-	POINTER(VARIANT),  # val
-)
-
-
-class EXCEL_CELLINFO(Structure):
-	_fields_ = [
-		("text", BSTR),
-		("address", BSTR),
-		("inputTitle", BSTR),
-		("inputMessage", BSTR),
-		("nvCellStates", c_longlong),  # bitwise OR of the NvCellState enum values.
-		("rowNumber", c_long),
-		("rowSpan", c_long),
-		("columnNumber", c_long),
-		("columnSpan", c_long),
-		("outlineLevel", c_long),
-		("comments", BSTR),
-		("formula", BSTR),
-	]
-
-
-nvdaInProcUtils_excel_getCellInfos = dll.nvdaInProcUtils_excel_getCellInfos
-nvdaInProcUtils_excel_getCellInfos.restype = c_int  # error_status_t
-nvdaInProcUtils_excel_getCellInfos.argtypes = (
-	HANDLE,  # IDL_handle
-	c_ulong,  # windowHandle
-	BSTR,  # rangeAddress
-	c_long,  # cellInfoFlags
-	c_long,  # cellCount
-	POINTER(EXCEL_CELLINFO),  # cellInfos
-	POINTER(c_long),  # numCellsFetched
-)
 
 VBufRemote_bufferHandle_t = c_void_p
-VBufRemote_nodeHandle_t = c_ulonglong  # MIDL_uhyper
+VBufRemote_nodeHandle_t = c_ulonglong
 
-VBuf_createBuffer = dll.VBuf_createBuffer
-VBuf_createBuffer.restype = VBufRemote_bufferHandle_t
-VBuf_createBuffer.argtypes = (
-	HANDLE,  # bindingHandle
-	c_int,  # docHandle
-	c_int,  # ID
-	c_wchar_p,  # backendName
+VBuf_createBuffer = _notImplemented("VBuf_createBuffer")
+VBuf_destroyBuffer = _notImplemented("VBuf_destroyBuffer")
+VBuf_findNodeByAttributes = _notImplemented("VBuf_findNodeByAttributes")
+VBuf_getControlFieldNodeWithIdentifier = _notImplemented("VBuf_getControlFieldNodeWithIdentifier")
+VBuf_getFieldNodeOffsets = _notImplemented("VBuf_getFieldNodeOffsets")
+VBuf_getIdentifierFromControlFieldNode = _notImplemented("VBuf_getIdentifierFromControlFieldNode")
+VBuf_getLineOffsets = _notImplemented("VBuf_getLineOffsets")
+VBuf_getSelectionOffsets = _notImplemented("VBuf_getSelectionOffsets")
+VBuf_getTextInRange = _notImplemented("VBuf_getTextInRange")
+VBuf_getTextLength = _notImplemented("VBuf_getTextLength")
+VBuf_locateControlFieldNodeAtOffset = _notImplemented("VBuf_locateControlFieldNodeAtOffset")
+VBuf_locateTextFieldNodeAtOffset = _notImplemented("VBuf_locateTextFieldNodeAtOffset")
+VBuf_setSelectionOffsets = _notImplemented("VBuf_setSelectionOffsets")
+
+
+def _bindVirtualBuffers() -> None:
+	"""NVDA's buffer storage, compiled for Linux, when the dev shell or the package names it.
+	VBuf_createBuffer stays unimplemented: a Linux buffer is built from the engine's render stream."""
+	from linuxPlatform import vbufLib
+
+	if vbufLib.isAvailable():
+		globals().update(vbufLib.entryPoints())
+
+
+_bindVirtualBuffers()
+
+displayModel_getCaretRect = _notImplemented("displayModel_getCaretRect")
+displayModel_getFocusRect = _notImplemented("displayModel_getFocusRect")
+displayModel_getWindowTextInRect = _notImplemented("displayModel_getWindowTextInRect")
+displayModel_requestTextChangeNotificationsForWindow = _notImplemented(
+	"displayModel_requestTextChangeNotificationsForWindow",
 )
 
-VBuf_destroyBuffer = dll.VBuf_destroyBuffer
-VBuf_destroyBuffer.restype = None
-VBuf_destroyBuffer.argtypes = (
-	POINTER(VBufRemote_bufferHandle_t),  # buffer
-)
-
-VBuf_findNodeByAttributes = dll.VBuf_findNodeByAttributes
-VBuf_findNodeByAttributes.restype = c_int
-VBuf_findNodeByAttributes.argtypes = (
-	VBufRemote_bufferHandle_t,  # buffer
-	c_int,  # offset
-	c_int,  # direction
-	c_wchar_p,  # attribs
-	c_wchar_p,  # regexp
-	POINTER(c_int),  # startOffset
-	POINTER(c_int),  # endOffset
-	POINTER(VBufRemote_nodeHandle_t),  # foundNode
-)
-
-VBuf_getControlFieldNodeWithIdentifier = dll.VBuf_getControlFieldNodeWithIdentifier
-VBuf_getControlFieldNodeWithIdentifier.restype = c_int
-VBuf_getControlFieldNodeWithIdentifier.argtypes = (
-	VBufRemote_bufferHandle_t,  # buffer
-	c_int,  # docHandle
-	c_int,  # ID
-	POINTER(VBufRemote_nodeHandle_t),  # foundNode
-)
-
-VBuf_getFieldNodeOffsets = dll.VBuf_getFieldNodeOffsets
-VBuf_getFieldNodeOffsets.restype = c_int
-VBuf_getFieldNodeOffsets.argtypes = (
-	VBufRemote_bufferHandle_t,  # buffer
-	VBufRemote_nodeHandle_t,  # node
-	POINTER(c_int),  # startOffset
-	POINTER(c_int),  # endOffset
-)
-
-VBuf_getIdentifierFromControlFieldNode = dll.VBuf_getIdentifierFromControlFieldNode
-VBuf_getIdentifierFromControlFieldNode.restype = c_int
-VBuf_getIdentifierFromControlFieldNode.argtypes = (
-	VBufRemote_bufferHandle_t,  # buffer
-	VBufRemote_nodeHandle_t,  # node
-	POINTER(c_int),  # docHandle
-	POINTER(c_int),  # ID
-)
-
-VBuf_getLineOffsets = dll.VBuf_getLineOffsets
-VBuf_getLineOffsets.restype = c_int
-VBuf_getLineOffsets.argtypes = (
-	VBufRemote_bufferHandle_t,  # buffer
-	c_int,  # offset
-	c_int,  # maxLineLength
-	c_bool,  # useScreenLayout
-	POINTER(c_int),  # startOffset
-	POINTER(c_int),  # endOffset
-)
-
-VBuf_getSelectionOffsets = dll.VBuf_getSelectionOffsets
-VBuf_getSelectionOffsets.restype = c_int
-VBuf_getSelectionOffsets.argtypes = (
-	VBufRemote_bufferHandle_t,  # buffer
-	POINTER(c_int),  # startOffset
-	POINTER(c_int),  # endOffset
-)
-
-VBuf_setSelectionOffsets = dll.VBuf_setSelectionOffsets
-VBuf_setSelectionOffsets.restype = c_int
-VBuf_setSelectionOffsets.argtypes = (
-	VBufRemote_bufferHandle_t,  # buffer
-	c_int,  # startOffset
-	c_int,  # endOffset
-)
-
-VBuf_getTextInRange = dll.VBuf_getTextInRange
-VBuf_getTextInRange.restype = c_int
-VBuf_getTextInRange.argtypes = (
-	VBufRemote_bufferHandle_t,  # buffer
-	c_int,  # startOffset
-	c_int,  # endOffset
-	POINTER(c_wchar_p),  # text
-	c_bool,  # useMarkup
-)
-
-# special handling to ensure that the bstr is freed correctly.
-VBuf_getTextInRange = CFUNCTYPE(c_int, VBufRemote_bufferHandle_t, c_int, c_int, POINTER(BSTR), c_int)(
-	("VBuf_getTextInRange", dll),
-	((1,), (1,), (1,), (2,), (1,)),
-)
-
-VBuf_getTextLength = dll.VBuf_getTextLength
-VBuf_getTextLength.restype = c_int
-VBuf_getTextLength.argtypes = (
-	VBufRemote_bufferHandle_t,  # buffer
-)
-
-VBuf_isFieldNodeAtOffset = dll.VBuf_isFieldNodeAtOffset
-VBuf_isFieldNodeAtOffset.restype = c_int
-VBuf_isFieldNodeAtOffset.argtypes = (
-	VBufRemote_bufferHandle_t,  # buffer
-	VBufRemote_nodeHandle_t,  # node
-	c_int,  # offset
-)
-
-VBuf_locateTextFieldNodeAtOffset = dll.VBuf_locateTextFieldNodeAtOffset
-VBuf_locateTextFieldNodeAtOffset.restype = c_int
-VBuf_locateTextFieldNodeAtOffset.argtypes = (
-	VBufRemote_bufferHandle_t,  # buffer
-	c_int,  # offset
-	POINTER(c_int),  # nodeStartOffset,
-	POINTER(c_int),  # nodeEndOffset,
-	POINTER(VBufRemote_nodeHandle_t),  # foundNode
-)
-
-VBuf_locateControlFieldNodeAtOffset = dll.VBuf_locateControlFieldNodeAtOffset
-VBuf_locateControlFieldNodeAtOffset.restype = c_int
-VBuf_locateControlFieldNodeAtOffset.argtypes = (
-	VBufRemote_bufferHandle_t,  # buffer
-	c_int,  # offset
-	POINTER(c_int),  # nodeStartOffset,
-	POINTER(c_int),  # nodeEndOffset,
-	POINTER(c_int),  # docHandle,
-	POINTER(c_int),  # ID,
-	POINTER(VBufRemote_nodeHandle_t),  # foundNode
-)
-
-getOleClipboardText = dll.getOleClipboardText
-getOleClipboardText.restype = HRESULT
-getOleClipboardText.argtypes = (
-	POINTER(IUnknown),  # object that supports IDataObject
-	POINTER(BSTR),  # BSTR* text
-)
-
-getOleUserType = dll.getOleUserType
-getOleUserType.restype = HRESULT
-getOleUserType.argtypes = (
-	POINTER(IUnknown),  # object supporting IOLEObject
-	DWORD,  # dwFlags
-	POINTER(BSTR),  # BSTR* userType
-)
-
-audioDucking_shouldDelay = dll.audioDucking_shouldDelay
-audioDucking_shouldDelay.restype = c_bool
-audioDucking_shouldDelay.argtypes = ()
-
-findWindowWithClassInThread = dll.findWindowWithClassInThread
-findWindowWithClassInThread.restype = HWND
-findWindowWithClassInThread.argtypes = (
-	c_long,  # threadID
-	c_wchar_p,  # windowClassName
-	c_bool,  # checkVisible
-)
-
-dllImportTableHooks_hookSingle = dll.dllImportTableHooks_hookSingle
-dllImportTableHooks_hookSingle.restype = c_void_p
-dllImportTableHooks_hookSingle.argtypes = (
-	c_char_p,  # targetDll
-	c_char_p,  # importDll
-	c_char_p,  # functionName
-	c_void_p,  # newFunction
-)
-
-dllImportTableHooks_unhookSingle = dll.dllImportTableHooks_unhookSingle
-dllImportTableHooks_unhookSingle.restype = None
-
-dllImportTableHooks_unhookSingle.argtypes = (
-	c_void_p,  # hook
-)
+audioDucking_shouldDelay = _notImplemented("audioDucking_shouldDelay")
+isScreenFullyBlack = _notImplemented("isScreenFullyBlack")
+localListeningSocketExists = _notImplemented("localListeningSocketExists")
+nvdaInProcUtils_dumpOnCrash = _notImplemented("nvdaInProcUtils_dumpOnCrash")
+writeCrashDump = _notImplemented("writeCrashDump")
 
 
-displayModel_getWindowTextInRect = CFUNCTYPE(
-	c_int,  # (return) error_status_t
-	HANDLE,  # bindingHandle
-	c_long,  # windowHandle
-	c_bool,  # includeDescendantWindows
-	c_int,  # left
-	c_int,  # top
-	c_int,  # right
-	c_int,  # bottom
-	c_int,  # minHorizontalWhitespace
-	c_int,  # minVerticalWhitespace
-	c_bool,  # stripOuterWhitespace
-	POINTER(BSTR),  # text
-	POINTER(BSTR),  # characterPoints
-)(
-	("displayModel_getWindowTextInRect", dll),
-	(
-		(1,),  # [in] bindingHandle
-		(1,),  # [in] windowHandle
-		(1,),  # [in] includeDescendantWindows
-		(1,),  # [in] left
-		(1,),  # [in] top
-		(1,),  # [in] right
-		(1,),  # [in] bottom
-		(1,),  # [in] minHorizontalWhitespace
-		(1,),  # [in] minVerticalWhitespace
-		(1,),  # [in] stripOuterWhitespace
-		(2,),  # [out] text
-		(2,),  # [out] characterPoints
-	),
-)
+def __getattr__(name: str) -> NoReturn:
+	missingAttribute(__name__, name)
 
 
-displayModel_getCaretRect = dll.displayModel_getCaretRect
-displayModel_getCaretRect.restype = c_int  # error_status_t
-displayModel_getCaretRect.argtypes = (
-	HANDLE,  # bindingHandle
-	c_long,  # threadID
-	POINTER(c_long),  # left
-	POINTER(c_long),  # top
-	POINTER(c_long),  # right
-	POINTER(c_long),  # bottom
-)
+# The beep generator is nvdaHelper/local/beeps.cpp, statement for statement. hz arrives as a C float
+# and sampleRate/hz is a float division there, so both are rounded to single precision here.
+_BEEP_SAMPLE_RATE = 44100
+_BEEP_AMPLITUDE = 14000
 
-displayModel_getFocusRect = dll.displayModel_getFocusRect
-displayModel_getFocusRect.restype = c_int  # error_status_t
-displayModel_getFocusRect.argtypes = (
-	HANDLE,  # bindingHandle
-	c_ulong,  # hwnd
-	POINTER(c_long),  # left
-	POINTER(c_long),  # top
-	POINTER(c_long),  # right
-	POINTER(c_long),  # bottom
-)
 
-displayModel_requestTextChangeNotificationsForWindow = (
-	dll.displayModel_requestTextChangeNotificationsForWindow
-)
-displayModel_requestTextChangeNotificationsForWindow.restype = c_int  # error_status_t
-displayModel_requestTextChangeNotificationsForWindow.argtypes = (
-	HANDLE,  # bindingHandle
-	c_ulong,  # windowHandle
-	c_bool,  # enable
-)
+def _toFloat32(value: float) -> float:
+	return ctypes.c_float(value).value
 
-PROPERTYID = c_long
 
-registerUIAProperty = dll.registerUIAProperty
-registerUIAProperty.restype = PROPERTYID
-registerUIAProperty.argtypes = (
-	POINTER(GUID),  # guid
-	c_wchar_p,  # programmaticName
-	c_int,  # propertyType (UIAutomationType)
-)
+def _cRemainder(dividend: int, divisor: int) -> int:
+	"""C's %, which takes the sign of the dividend."""
+	return int(math.fmod(dividend, divisor))
 
-registerUIAAnnotationType = dll.registerUIAAnnotationType
-registerUIAAnnotationType.restype = c_int
-registerUIAAnnotationType.argtypes = (
-	POINTER(GUID),  # guid
-)
 
-HUiaRateLimitedEventHandler = HANDLE
+def generateBeep(buf: Any, hz: float, length: int, left: int = 50, right: int = 50) -> int:
+	"""Fill buf with a beep as 16-bit stereo samples at 44.1 kHz, and return its size in bytes.
 
-rateLimitedUIAEventHandler_create = dll.rateLimitedUIAEventHandler_create
-rateLimitedUIAEventHandler_create.restype = HRESULT
-rateLimitedUIAEventHandler_create.argtypes = (
-	POINTER(IUnknown),  # pExistingHandler
-	POINTER(HUiaRateLimitedEventHandler),  # ppRateLimitedEventHandler
-)
+	Called with None for buf, it only returns the size, which is what tones.beep allocates.
+	"""
+	# The conversions ctypes made from upstream's argtypes, which also refuse what they refused.
+	hz = _toFloat32(hz)
+	length, left, right = (ctypes.c_int(n).value for n in (length, left, right))
+	cyclesRatio = _toFloat32(_BEEP_SAMPLE_RATE / hz)
+	samplesPerCycle = int(cyclesRatio)
+	totalSamples = int((length / 1000.0) / (1.0 / _BEEP_SAMPLE_RATE))
+	totalSamples += samplesPerCycle - _cRemainder(totalSamples, samplesPerCycle)
+	size = totalSamples * 4
+	if buf is None:
+		return size
+	if isinstance(buf, ctypes.Array) and ctypes.sizeof(buf) < size:
+		raise ValueError(f"generateBeep needs {size} bytes, the buffer has {ctypes.sizeof(buf)}")
+	lpan = (left / 100.0) * _BEEP_AMPLITUDE
+	rpan = (right / 100.0) * _BEEP_AMPLITUDE
+	sinFreq = (2.0 * math.pi) / cyclesRatio
+	samples = array("h", bytes(size))
+	for sampleNum in range(totalSamples):
+		sample = min(max(math.sin((sampleNum % _BEEP_SAMPLE_RATE) * sinFreq) * 2.0, -1.0), 1.0)
+		samples[sampleNum * 2] = int(sample * lpan)
+		samples[sampleNum * 2 + 1] = int(sample * rpan)
+	ctypes.memmove(buf, samples.tobytes(), size)
+	return size
 
-rateLimitedUIAEventHandler_terminate = dll.rateLimitedUIAEventHandler_terminate
-rateLimitedUIAEventHandler_terminate.restype = HRESULT
-rateLimitedUIAEventHandler_terminate.argtypes = (
-	HUiaRateLimitedEventHandler,  # pRateLimitedEventHandler
-)
 
-HWasapiPlayer = HANDLE
+def _utf16Units(text: Any, textLength: int) -> tuple[Utf16Buffer, int] | None:
+	"""The text as UTF-16 and the number of its code units to analyse, or None for no text.
 
-wasPlay_callback = CFUNCTYPE(None, c_void_p, c_uint)
+	Callers pass a str, a Utf16Buffer, or a c_wchar buffer or pointer, which on Linux holds UTF-32
+	and is converted. Upstream's C reads textLength units whatever the buffer holds; this never
+	reads past the end.
+	"""
+	if text is None:
+		return None
+	if not isinstance(text, Utf16Buffer):
+		if isinstance(text, (ctypes.Array, ctypes.c_wchar_p)):
+			text = text.value
+		if text is None:
+			return None
+		text = Utf16Buffer(text)
+	return text, max(0, min(textLength, len(text) - 1))
 
-wasPlay_create = dll.wasPlay_create
-wasPlay_create.restype = HWasapiPlayer
-wasPlay_create.argtypes = (
-	c_wchar_p,  # endpointId
-	WAVEFORMATEX,  # format
-	wasPlay_callback,  # callback
-)
 
-wasPlay_destroy = dll.wasPlay_destroy
-wasPlay_destroy.restype = None
-wasPlay_destroy.argtypes = (
-	HWasapiPlayer,  # player
-)
+def _store(out: Any, value: int) -> None:
+	"""Write through an out parameter as the C function would: a byref(), a pointer or a c_int."""
+	target = getattr(out, "_obj", None)
+	if target is None:
+		target = out.contents if isinstance(out, ctypes._Pointer) else out
+	target.value = value
 
-wasPlay_open = dll.wasPlay_open
-wasPlay_open.restype = HRESULT
-wasPlay_open.argtypes = (
-	HWasapiPlayer,  # player
-)
 
-wasPlay_feed = dll.wasPlay_feed
-wasPlay_feed.restype = HRESULT
-wasPlay_feed.argtypes = (
-	HWasapiPlayer,  # player
-	c_char_p,  # data
-	c_uint,  # size
-	POINTER(c_uint),  # id
-)
+def _requireIcu(name: str) -> None:
+	if not icu.ICU_AVAILABLE:
+		raise NoLinuxImplementation(
+			f"NVDAHelper.localLib.{name}",
+			f"NVDAHelper.localLib.{name} needs ICU, which did not load from {icu.LIB_DIR_VARIABLE}",
+		)
 
-wasPlay_stop = dll.wasPlay_stop
-wasPlay_stop.restype = HRESULT
-wasPlay_stop.argtypes = (
-	HWasapiPlayer,  # player
-)
 
-wasPlay_sync = dll.wasPlay_sync
-wasPlay_sync.restype = HRESULT
-wasPlay_sync.argtypes = (
-	HWasapiPlayer,  # player
-)
+def _isLineEnding(text: Utf16Buffer, start: int, end: int) -> bool:
+	"""Whether start to end is a carriage return and line feed, which ICU keeps as one grapheme
+	cluster and Uniscribe, so NVDA on Windows, treats as two characters."""
+	return end - start == 2 and text[start:end] == "\r\n"
 
-wasPlay_idle = dll.wasPlay_idle
-wasPlay_idle.restype = HRESULT
-wasPlay_idle.argtypes = (
-	HWasapiPlayer,  # player
-)
 
-wasPlay_pause = dll.wasPlay_pause
-wasPlay_pause.restype = HRESULT
-wasPlay_pause.argtypes = (
-	HWasapiPlayer,  # player
-)
+@contextmanager
+def _characterBreaks(text: Utf16Buffer, textLength: int) -> Iterator[int]:
+	status = icu.UErrorCode(0)
+	iterator = icu.ubrk_open(icu.UBRK.CHARACTER, b"", text, textLength, ctypes.byref(status))
+	if icu.U_FAILURE(status.value) or not iterator:
+		raise RuntimeError(f"ubrk_open failed with status {status.value}")
+	try:
+		yield iterator
+	finally:
+		icu.ubrk_close(iterator)
 
-wasPlay_resume = dll.wasPlay_resume
-wasPlay_resume.restype = HRESULT
-wasPlay_resume.argtypes = (
-	HWasapiPlayer,  # player
-)
 
-wasPlay_setChannelVolume = dll.wasPlay_setChannelVolume
-wasPlay_setChannelVolume.restype = HRESULT
-wasPlay_setChannelVolume.argtypes = (
-	HWasapiPlayer,  # player
-	c_uint,  # channel
-	c_float,  # level
-)
+def calculateCharacterBoundaries(text: Any, textLength: int, offsets: Any, offsetsCount: Any) -> bool:
+	"""Store the start of every character, then textLength, in offsets, and their number in
+	offsetsCount. Returns False for no text, as upstream does.
 
-wasPlay_startup = dll.wasPlay_startup
-wasPlay_startup.restype = HRESULT
-wasPlay_startup.argtypes = ()
+	A character is a grapheme cluster, except that a carriage return and line feed are two, as
+	they are to Uniscribe: on Windows the review cursor stops on each half of a Windows line ending.
+	"""
+	_requireIcu("calculateCharacterBoundaries")
+	units = _utf16Units(text, textLength)
+	if offsets is None or units is None or units[1] <= 0:
+		return False
+	text, textLength = units
+	count = 0
+	# Upstream returns False when Uniscribe fails, and its callers fall back to code points on False.
+	try:
+		with _characterBreaks(text, textLength) as iterator:
+			boundary = icu.ubrk_first(iterator)
+			while boundary != icu.UBRK_DONE:
+				if count and _isLineEnding(text, offsets[count - 1], boundary):
+					offsets[count] = boundary - 1
+					count += 1
+				offsets[count] = boundary
+				count += 1
+				boundary = icu.ubrk_next(iterator)
+	except RuntimeError:
+		log.debugWarning("ICU character break iterator failed", exc_info=True)
+		return False
+	_store(offsetsCount, count)
+	return True
 
-wasPlay_startTrimmingLeadingSilence = dll.wasPlay_startTrimmingLeadingSilence
-wasPlay_startTrimmingLeadingSilence.argtypes = (
-	HWasapiPlayer,  # player
-	c_bool,  # start
-)
-wasPlay_startTrimmingLeadingSilence.restype = None
 
-wasSilence_init = dll.wasSilence_init
-wasSilence_init.restype = HRESULT
-wasSilence_init.argtypes = (
-	c_wchar_p,  # endpointId
-)
+def calculateCharacterOffsets(
+	text: Any, textLength: int, offset: int, startOffset: Any, endOffset: Any
+) -> bool:
+	"""Store the bounds of the character containing offset, a character being what
+	calculateCharacterBoundaries counts. Past the end of the text, the unit is the one code unit at
+	offset, as upstream's is."""
+	_requireIcu("calculateCharacterOffsets")
+	units = _utf16Units(text, textLength)
+	if offset < 0 or units is None:
+		return False
+	text, textLength = units
+	if offset >= textLength:
+		_store(startOffset, offset)
+		_store(endOffset, offset + 1)
+		return True
+	try:
+		with _characterBreaks(text, textLength) as iterator:
+			end = icu.ubrk_following(iterator, offset)
+			# Searching back from offset + 1 instead would go wrong when that is inside a surrogate pair,
+			# which ICU first moves back to the start of the pair.
+			start = icu.ubrk_preceding(iterator, textLength if end == icu.UBRK_DONE else end)
+	except RuntimeError:
+		log.debugWarning("ICU character break iterator failed", exc_info=True)
+		return False
+	start = 0 if start == icu.UBRK_DONE else start
+	end = textLength if end == icu.UBRK_DONE else end
+	if _isLineEnding(text, start, end):
+		start, end = (start, start + 1) if offset == start else (start + 1, end)
+	_store(startOffset, start)
+	_store(endOffset, end)
+	return True
 
-wasSilence_playFor = dll.wasSilence_playFor
-wasSilence_playFor.restype = None
-wasSilence_playFor.argtypes = (
-	DWORD,  # ms
-	c_float,  # volume
-)
 
-wasSilence_terminate = dll.wasSilence_terminate
-wasSilence_terminate.restype = None
-wasSilence_terminate.argtypes = ()
+def calculateWordOffsets(text: Any, textLength: int, offset: int, startOffset: Any, endOffset: Any) -> bool:
+	"""Store the bounds of the word containing offset, trailing whitespace included.
 
-nvdaController_onSsmlMarkReached = dll.nvdaController_onSsmlMarkReached
-nvdaController_onSsmlMarkReached.restype = c_ulong
-nvdaController_onSsmlMarkReached.argtypes = (c_wchar_p,)
+	Uniscribe has no Linux counterpart, so this is ICU's word segmentation as textUtils.icu applies
+	it, which upstream made to keep Uniscribe's rule of attaching trailing whitespace to the word.
+	The two word segmenters still differ on Linux: the UNISCRIBE strategy appends "xx" to the line
+	before calling this, and under UAX 29 a full stop or apostrophe between letters joins a word, so
+	there trailing punctuation stays on the word ("logo." is one word), as Uniscribe keeps it on
+	Windows, while the ICU strategy splits it off.
+	"""
+	_requireIcu("calculateWordOffsets")
+	# Imported on first use: NVDA's import graph resolves only in upstream's order, and upstream's
+	# NVDAHelper does not import textUtils.
+	from textUtils import icu as textUtilsIcu
 
-calculateCharacterBoundaries = dll.calculateCharacterBoundaries
-calculateCharacterBoundaries.restype = c_bool
-calculateCharacterBoundaries.argtypes = (
-	c_wchar_p,  # text
-	c_int,  # textLength
-	POINTER(c_int),  #  offsets
-	POINTER(c_int),  #  offsetsCount
-)
-
-calculateCharacterOffsets = dll.calculateCharacterOffsets
-calculateCharacterOffsets.restype = c_bool
-calculateCharacterOffsets.argtypes = (
-	c_wchar_p,  # text
-	c_int,  # textLength
-	c_int,  # offset
-	POINTER(c_int),  # startOffset
-	POINTER(c_int),  # endOffset
-)
-
-calculateWordOffsets = dll.calculateWordOffsets
-calculateWordOffsets.restype = c_bool
-calculateWordOffsets.argtypes = (
-	c_wchar_p,  # text
-	c_int,  # textLength
-	c_int,  # offset
-	POINTER(c_int),  # startOffset
-	POINTER(c_int),  # endOffset
-)
-
-isScreenFullyBlack = dll.isScreenFullyBlack
-isScreenFullyBlack.argtypes = ()
-isScreenFullyBlack.restype = c_bool
-
-localListeningSocketExists = dll.localListeningSocketExists
-localListeningSocketExists.argtypes = (c_ushort, c_wchar_p)
-localListeningSocketExists.restype = c_bool
-
-writeCrashDump = dll.writeCrashDump
-"""
-Writes a crash dump to the specified path.
-:param dumpPath: Path to write the dump to.
-:param exceptionPointers: Pointer to an EXCEPTION_POINTERS structure from an UnhandledExceptionFilter callback.
-:return: True on success, False on failure.
-"""
-writeCrashDump.argtypes = (
-	c_wchar_p,  # dumpPath
-	c_void_p,  # exceptionPointers
-)
-writeCrashDump.restype = bool
+	units = _utf16Units(text, textLength)
+	if offset < 0 or units is None:
+		return False
+	text, textLength = units
+	bounds = textUtilsIcu.calculateWordOffsets(text[:textLength], offset)
+	if bounds is None:
+		return False
+	_store(startOffset, bounds[0])
+	_store(endOffset, bounds[1])
+	return True
