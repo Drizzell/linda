@@ -42,7 +42,7 @@ pub fn embedded_children<'a>(
 /// A run of text, a line break or a list marker, whose characters are in its parent's text, as
 /// Chromium's static objects without children are. Firefox's are images whose picture did not load,
 /// which stand for an embedded object character.
-fn is_text_leaf(o: &Obj) -> bool {
+pub(crate) fn is_text_leaf(o: &Obj) -> bool {
     ROLE_NAMES.get(o.role as usize).copied() == Some("static")
         && o.children.is_empty()
         && o.attr("tag") != Some("img")

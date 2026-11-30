@@ -384,6 +384,29 @@ impl State {
         p.since.get_or_insert_with(Instant::now);
     }
 
+    /// Chromium emits `children-changed:remove` with `detail1 = -1` both for static text leaves
+    /// (which are followed by `text-changed`) and when detaching real subtrees such as a replaced
+    /// SPA view. Keep the invalidation when the removed child is a known non-text-leaf object.
+    fn is_structural_negative_children_change(&self, e: &decode::Event) -> bool {
+        if e.minor_kind() != "remove" {
+            return false;
+        }
+        let decode::AnyData::Ref(r) = &e.any else {
+            return false;
+        };
+        if r.bus != e.sender || r.is_null() {
+            return false;
+        }
+        self.docs.borrow().values().any(|d| {
+            d.bus == e.sender
+                && !d.p.borrow().unwatched
+                && d.objs
+                    .borrow()
+                    .get(&r.path)
+                    .is_some_and(|obj| !crate::chromium::is_text_leaf(obj))
+        })
+    }
+
     fn on_signal(self: &Rc<Self>, msg: &Message) {
         let header = msg.header();
         if header
@@ -410,7 +433,8 @@ impl State {
             }
             ("Object", "ChildrenChanged") => {
                 // A text leaf comes and goes with index -1; the TextChanged after it says what changed.
-                if e.detail1 >= 0 {
+                // Structural subtrees removed with index -1 (such as an SPA route swap) still need an update.
+                if e.detail1 >= 0 || self.is_structural_negative_children_change(&e) {
                     self.invalidate(&e.sender, &e.path, &format!("children-changed:{}", e.minor));
                 }
             }
@@ -996,6 +1020,77 @@ fn merge(
     objs.extend(found);
 }
 
+/// Whether two document URLs differ outside their fragment (`#...`), i.e. a route navigation
+/// rather than an in-page anchor jump.
+fn route_changed(old: &str, new: &str) -> bool {
+    !old.is_empty() && !new.is_empty() && old.split('#').next() != new.split('#').next()
+}
+
+enum FullRewalk {
+    Done(Option<Vec<u16>>),
+    Unwatched,
+    Lost(Rc<Client>, String),
+}
+
+async fn full_rewalk(
+    st: &Rc<State>,
+    app: &Rc<App>,
+    d: &Rc<Doc>,
+    info: &mut Map<String, Value>,
+) -> FullRewalk {
+    let client = app.client();
+    let mut walk = Walk::new(client.clone(), None, MAX_OBJECTS, MAX_WALK_TIME);
+    if std::env::var("LINDA_VBUF_WALK").as_deref() != Ok("objects") {
+        walk = walk.by_subtrees();
+    }
+    walk.start(&d.root, Vec::new());
+    while walk.step().await {}
+    if d.p.borrow().unwatched || !st.is_current(d) {
+        return FullRewalk::Unwatched;
+    }
+    if client.transport == Transport::PeerToPeer
+        && let Some(lost) = client.lost()
+    {
+        return FullRewalk::Lost(
+            client,
+            format!("its peer-to-peer connection was lost during an update: {lost}"),
+        );
+    }
+    let mut stream = None;
+    if !walk.gone.contains(&d.root) {
+        let doc_objects = walk.objs.len();
+        let (out, nodes, marks) = render_whole(&walk.objs, &d.root, d.handle, false);
+        {
+            let mut objs = d.objs.borrow_mut();
+            *objs = std::mem::take(&mut walk.objs);
+            apply_marks(&mut objs, marks, true);
+        }
+        if !out.is_empty()
+            && let Some(root_id) = crate::render::id_of(&d.root)
+        {
+            let mut full = vec![b'S' as u16];
+            full.extend(format!("{},{};", d.handle, root_id).encode_utf16());
+            full.extend(out);
+            stream = Some(full);
+        }
+        info.insert("objects".into(), nodes.into());
+        info.insert("documentObjects".into(), doc_objects.into());
+        info.insert("targets".into(), json!([&d.root]));
+        info.insert("calls".into(), walk.calls.into());
+        info.insert("walkSeconds".into(), walk.seconds().into());
+        info.insert(
+            "slowestCall".into(),
+            json!([
+                walk.slowest.0.as_secs_f64(),
+                format!("{:?}", walk.slowest.1),
+                walk.slowest.2
+            ]),
+        );
+        info.insert("reused".into(), 0usize.into());
+    }
+    FullRewalk::Done(stream)
+}
+
 async fn update_task(st: Rc<State>, d: Rc<Doc>) {
     let (load_complete, invalid, url_check, signals) = {
         let mut p = d.p.borrow_mut();
@@ -1016,64 +1111,30 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
     let mut events: Vec<&str> = Vec::new();
     let mut stream = None;
     let mut info = Map::new();
+    let mut did_full_walk = false;
     if load_complete && d.objs.borrow().len() <= FULL_RELOAD_OBJECTS {
-        let client = app.client();
-        let mut walk = Walk::new(client.clone(), None, MAX_OBJECTS, MAX_WALK_TIME);
-        if std::env::var("LINDA_VBUF_WALK").as_deref() != Ok("objects") {
-            walk = walk.by_subtrees();
-        }
-        walk.start(&d.root, Vec::new());
-        while walk.step().await {}
-        if d.p.borrow().unwatched || !st.is_current(&d) {
-            end_update(&st, &d);
-            return;
-        }
-        if client.transport == Transport::PeerToPeer
-            && let Some(lost) = client.lost()
-        {
-            let why = format!("its peer-to-peer connection was lost during an update: {lost}");
-            if st.fall_back(&app, &client, why).await.is_ok() {
-                let mut p = d.p.borrow_mut();
-                p.load_complete = true;
-                p.invalid.extend(invalid);
-                p.url_check |= url_check;
-                p.why.extend(signals);
-                p.since.get_or_insert_with(Instant::now);
+        match full_rewalk(&st, &app, &d, &mut info).await {
+            FullRewalk::Done(full_stream) => {
+                events.push("loadComplete");
+                stream = full_stream;
+                did_full_walk = true;
             }
-            end_update(&st, &d);
-            return;
-        }
-        events.push("loadComplete");
-        if !walk.gone.contains(&d.root) {
-            let doc_objects = walk.objs.len();
-            let (out, nodes, marks) = render_whole(&walk.objs, &d.root, d.handle, false);
-            {
-                let mut objs = d.objs.borrow_mut();
-                *objs = std::mem::take(&mut walk.objs);
-                apply_marks(&mut objs, marks, true);
+            FullRewalk::Unwatched => {
+                end_update(&st, &d);
+                return;
             }
-            if !out.is_empty()
-                && let Some(root_id) = crate::render::id_of(&d.root)
-            {
-                let mut full = vec![b'S' as u16];
-                full.extend(format!("{},{};", d.handle, root_id).encode_utf16());
-                full.extend(out);
-                stream = Some(full);
+            FullRewalk::Lost(client, why) => {
+                if st.fall_back(&app, &client, why).await.is_ok() {
+                    let mut p = d.p.borrow_mut();
+                    p.load_complete = true;
+                    p.invalid.extend(invalid);
+                    p.url_check |= url_check;
+                    p.why.extend(signals);
+                    p.since.get_or_insert_with(Instant::now);
+                }
+                end_update(&st, &d);
+                return;
             }
-            info.insert("objects".into(), nodes.into());
-            info.insert("documentObjects".into(), doc_objects.into());
-            info.insert("targets".into(), json!([&d.root]));
-            info.insert("calls".into(), walk.calls.into());
-            info.insert("walkSeconds".into(), walk.seconds().into());
-            info.insert(
-                "slowestCall".into(),
-                json!([
-                    walk.slowest.0.as_secs_f64(),
-                    format!("{:?}", walk.slowest.1),
-                    walk.slowest.2
-                ]),
-            );
-            info.insert("reused".into(), 0usize.into());
         }
     } else {
         let mut invalid = invalid;
@@ -1169,13 +1230,38 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
     }
     if url_check || stream.is_some() {
         let url = doc_url(&app.client(), &d.root).await;
-        if d.p.borrow().unwatched {
+        if d.p.borrow().unwatched || !st.is_current(&d) {
             end_update(&st, &d);
             return;
         }
         if !url.is_empty() && *d.url.borrow() != url {
-            *d.url.borrow_mut() = url;
+            let old_url = std::mem::replace(&mut *d.url.borrow_mut(), url.clone());
             events.push("urlChanged");
+            if !did_full_walk
+                && route_changed(&old_url, &url)
+                && d.objs.borrow().len() <= FULL_RELOAD_OBJECTS
+            {
+                match full_rewalk(&st, &app, &d, &mut info).await {
+                    FullRewalk::Done(full_stream) => {
+                        stream = full_stream;
+                    }
+                    FullRewalk::Unwatched => {
+                        end_update(&st, &d);
+                        return;
+                    }
+                    FullRewalk::Lost(client, why) => {
+                        *d.url.borrow_mut() = old_url;
+                        if st.fall_back(&app, &client, why).await.is_ok() {
+                            let mut p = d.p.borrow_mut();
+                            p.url_check = true;
+                            p.why.extend(signals);
+                            p.since.get_or_insert_with(Instant::now);
+                        }
+                        end_update(&st, &d);
+                        return;
+                    }
+                }
+            }
         }
     }
     info.insert("seconds".into(), t0.elapsed().as_secs_f64().into());
@@ -1459,5 +1545,103 @@ mod tests {
             trailing_spine(&objs, "/doc"),
             vec!["/doc".to_owned(), "/b".to_owned(), "/d".to_owned()]
         );
+    }
+
+    #[test]
+    fn route_changed_distinguishes_spa_navigation_from_fragment_jumps() {
+        assert!(route_changed(
+            "https://example.com/inbox",
+            "https://example.com/settings"
+        ));
+        assert!(route_changed(
+            "https://example.com/search?q=a",
+            "https://example.com/search?q=b"
+        ));
+        assert!(!route_changed(
+            "https://example.com/page",
+            "https://example.com/page#section"
+        ));
+        assert!(!route_changed(
+            "https://example.com/page#one",
+            "https://example.com/page#two"
+        ));
+        assert!(!route_changed("", "https://example.com/page"));
+        assert!(!route_changed("https://example.com/page", ""));
+    }
+
+    #[test]
+    fn negative_children_changed_keeps_structural_removals_and_skips_text_leaves() {
+        let role_id = |name: &str| {
+            crate::tables::ROLE_NAMES
+                .iter()
+                .position(|r| *r == name)
+                .unwrap() as u32
+        };
+        let st = State {
+            shared: crate::SHARED.clone(),
+            bus: RefCell::new(None),
+            bus_address: RefCell::new(None),
+            registered: Cell::new(false),
+            apps: RefCell::new(HashMap::new()),
+            docs: RefCell::new(HashMap::new()),
+            new_streams: RefCell::new(Vec::new()),
+            spawned: RefCell::new(Vec::new()),
+        };
+        let mut objs = HashMap::new();
+        objs.insert(
+            "/leaf".to_owned(),
+            Obj {
+                role: role_id("static"),
+                ..Obj::default()
+            },
+        );
+        objs.insert(
+            "/section".to_owned(),
+            Obj {
+                role: role_id("section"),
+                ..Obj::default()
+            },
+        );
+        objs.insert(
+            "/img".to_owned(),
+            Obj {
+                role: role_id("static"),
+                attributes: vec![("tag".to_owned(), "img".to_owned())],
+                ..Obj::default()
+            },
+        );
+        let d = Rc::new(Doc {
+            bus: ":1.1".to_owned(),
+            root: "/doc".to_owned(),
+            handle: 1,
+            reuse: true,
+            frame: RefCell::new(None),
+            url: RefCell::new(String::new()),
+            objs: Rc::new(RefCell::new(objs)),
+            p: RefCell::new(Pending::default()),
+        });
+        st.docs
+            .borrow_mut()
+            .insert((":1.1".to_owned(), "/doc".to_owned()), d);
+
+        let make = |minor: &str, child_path: &str| decode::Event {
+            sender: ":1.1".to_owned(),
+            path: "/doc".to_owned(),
+            class: "Object".to_owned(),
+            member: "ChildrenChanged".to_owned(),
+            minor: minor.to_owned(),
+            detail1: -1,
+            detail2: 0,
+            any: decode::AnyData::Ref(decode::ObjRef {
+                bus: ":1.1".to_owned(),
+                path: child_path.to_owned(),
+            }),
+        };
+
+        assert!(!st.is_structural_negative_children_change(&make("remove", "/leaf")));
+        assert!(st.is_structural_negative_children_change(&make("remove", "/section")));
+        assert!(st.is_structural_negative_children_change(&make("remove:system", "/img")));
+        assert!(!st.is_structural_negative_children_change(&make("add", "/section")));
+        assert!(!st.is_structural_negative_children_change(&make("remove", "/unknown")));
     }
 }

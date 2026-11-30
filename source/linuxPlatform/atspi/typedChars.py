@@ -49,6 +49,8 @@ INSIDE_FOCUS_DEPTH = 4
 
 #: What Qt inserts for Enter in a multi-line field, whose text reads it as a line feed.
 PARAGRAPH_SEPARATOR = " "
+#: Embedded object placeholder (U+FFFC) representing a child object in web/rich-text AT-SPI Text.
+EMBEDDED_OBJECT = "\ufffc"
 #: UTF-16 units at most of a field whose text keepText keeps.
 KEPT_LIMIT = 200_000
 #: Of the last LAYOUT_SPAN characters compared with what NVDA's layout has their keys type, how many
@@ -494,7 +496,18 @@ def handleTextChange(
 	if kind == "delete":
 		if text is not None:
 			_lastRemoved = (node, offset, text, time.monotonic())
-		if not isRecent or key.vkCode not in (VK_BACK, VK_DELETE) or (inside and not claimEcho(key.time)):
+		if not isRecent or key.vkCode not in (VK_BACK, VK_DELETE):
+			return
+		if (
+			key.vkCode == VK_BACK
+			and not focus.isProtected
+			and text is not None
+			and not text.replace(EMBEDDED_OBJECT, "")
+		):
+			# Removing a child paragraph or embedded wrapper in a rich text editor emits only U+FFFC
+			# on the container; leave claimEcho unclaimed so a child's real text deletion can echo.
+			return
+		if inside and not claimEcho(key.time):
 			return
 		if key.vkCode == VK_BACK:
 			# Clears the character from the word NVDA builds for typed word echo; nothing is spoken.

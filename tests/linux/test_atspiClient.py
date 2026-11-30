@@ -183,3 +183,177 @@ def test_registeredEventsWithAnyDataDecodeStringsNodesAndInvalidGValues(
 	assert received[2][4] == "Build finished"
 	assert received[3][4] == "x"
 	assert received[4][4] is None
+
+
+class _FakeGiCallable:
+	"""Callable object (not a plain function) so client.call() prepends node.ref like a GI method."""
+
+	def __init__(self, impl) -> None:
+		self._impl = impl
+
+	def __call__(self, *args):
+		return self._impl(*args)
+
+
+def test_interfacesProbesActionBeforeGetInterfaces(monkeypatch: pytest.MonkeyPatch) -> None:
+	busName = ":1.hang-iface"
+	node = atspiClient.Node(busName, "/org/a11y/atspi/accessible/1", object())
+	now = [100.0]
+	calls: list[str] = []
+
+	def fakeMonotonic() -> float:
+		return now[0]
+
+	def fakeIsAction(ref) -> bool:
+		assert ref is node.ref
+		calls.append("is_action")
+		now[0] += atspiClient.TIMEOUT_MS / 1000.0
+		return False
+
+	def fakeGetInterfaces(ref) -> list[str]:
+		calls.append("get_interfaces")
+		return ["Action", "Text"]
+
+	monkeypatch.setattr(atspiClient.time, "monotonic", fakeMonotonic)
+	monkeypatch.setattr(atspiClient, "_hasNoBus", False)
+	monkeypatch.setattr(atspiClient.Atspi.Accessible, "is_action", _FakeGiCallable(fakeIsAction))
+	monkeypatch.setattr(atspiClient.Atspi.Accessible, "get_interfaces", _FakeGiCallable(fakeGetInterfaces))
+	atspiClient._hungSince.pop(busName, None)
+	atspiClient._slowAnswers.pop(busName, None)
+	try:
+		client = object.__new__(atspiClient.Client)
+		with pytest.raises(atspiClient.AppHung):
+			client.interfaces(node)
+		# A timeout on is_action marks the bus hung and aborts before get_interfaces's 14x loop.
+		assert calls == ["is_action"]
+		assert client.isHung(busName)
+
+		# Once healthy, is_action succeeds and get_interfaces returns the cached interfaces.
+		atspiClient._hungSince.pop(busName, None)
+		calls.clear()
+		monkeypatch.setattr(
+			atspiClient.Atspi.Accessible,
+			"is_action",
+			_FakeGiCallable(lambda ref: calls.append("is_action") or True),
+		)
+		assert client.interfaces(node) == frozenset({"Action", "Text"})
+		assert calls == ["is_action", "get_interfaces"]
+	finally:
+		atspiClient._hungSince.pop(busName, None)
+		atspiClient._consecutiveHangs.pop(busName, None)
+		atspiClient._slowAnswers.pop(busName, None)
+		atspiClient._lastSlowAnswerAt.pop(busName, None)
+
+
+def test_matchesWithStateUsesIsCollectionInsteadOfGetInterfaces(monkeypatch: pytest.MonkeyPatch) -> None:
+	busName = ":1.col"
+	node = atspiClient.Node(busName, "/org/a11y/atspi/accessible/1", object())
+	walked: list[tuple[atspiClient.Node, str, int]] = []
+	isCollectionCalls: list[object] = []
+
+	monkeypatch.setattr(atspiClient, "_hasNoBus", False)
+	monkeypatch.setattr(
+		atspiClient.Atspi.Accessible,
+		"is_collection",
+		_FakeGiCallable(lambda ref: isCollectionCalls.append(ref) or False),
+	)
+	client = object.__new__(atspiClient.Client)
+	monkeypatch.setattr(
+		client,
+		"interfaces",
+		lambda _node: (_ for _ in ()).throw(AssertionError("interfaces() should not be called")),
+	)
+	monkeypatch.setattr(
+		client,
+		"_walkForState",
+		lambda target, state, limit: walked.append((target, state, limit)) or None,
+	)
+	assert client.matchesWithState(node, "focused", 1, limit=25) == []
+	assert isCollectionCalls == [node.ref]
+	assert walked == [(node, "focused", 25)]
+
+
+def test_toolkitAndColumnHeaderNamesSplitCalls(monkeypatch: pytest.MonkeyPatch) -> None:
+	busName = ":1.split"
+	appRef = _FakeAccessible(busName, atspiClient.ROOT_PATH)
+	node = atspiClient.Node(busName, "/org/a11y/atspi/accessible/5", object())
+	headerRef1 = _FakeAccessible(busName, "/org/a11y/atspi/accessible/6")
+	headerRef2 = _FakeAccessible(busName, "/org/a11y/atspi/accessible/7")
+	recorded: list[tuple[atspiClient.Node, object]] = []
+
+	def fakeCall(target: atspiClient.Node, func, *args):
+		recorded.append((target, func))
+		if func is atspiClient.Atspi.Accessible.get_application:
+			return appRef
+		if func is atspiClient.Atspi.Accessible.get_toolkit_name:
+			return "Chromium"
+		if func is atspiClient.Atspi.TableCell.get_column_header_cells:
+			return [headerRef1, headerRef2]
+		if func is atspiClient.Atspi.Accessible.get_name:
+			return "Col1" if target.path.endswith("/6") else "Col2"
+		raise AssertionError(f"Unexpected call: {func}")
+
+	monkeypatch.setattr(atspiClient, "call", fakeCall)
+	atspiClient._toolkits.pop(busName, None)
+	try:
+		client = object.__new__(atspiClient.Client)
+		assert client.toolkit(node) == "Chromium"
+		assert [fn for _t, fn in recorded] == [
+			atspiClient.Atspi.Accessible.get_application,
+			atspiClient.Atspi.Accessible.get_toolkit_name,
+		]
+		assert recorded[1][0].path == atspiClient.ROOT_PATH
+
+		recorded.clear()
+		assert client.columnHeaderNames(node) == ["Col1", "Col2"]
+		assert [fn for _t, fn in recorded] == [
+			atspiClient.Atspi.TableCell.get_column_header_cells,
+			atspiClient.Atspi.Accessible.get_name,
+			atspiClient.Atspi.Accessible.get_name,
+		]
+	finally:
+		atspiClient._toolkits.pop(busName, None)
+
+
+def test_heardFromRespectsInCallAndConsecutiveHangs(monkeypatch: pytest.MonkeyPatch) -> None:
+	busName = ":1.cooldown"
+	now = [200.0]
+	monkeypatch.setattr(atspiClient.time, "monotonic", lambda: now[0])
+	atspiClient._hungSince[busName] = now[0]
+	atspiClient._consecutiveHangs[busName] = 1
+	try:
+		# Re-entrant signal during an in-flight call must not clear hung state.
+		monkeypatch.setattr(atspiClient, "_inCall", 1)
+		atspiClient.heardFrom(busName)
+		assert busName in atspiClient._hungSince
+
+		# After a single transient timeout, a real event with no call in flight allows recovery.
+		monkeypatch.setattr(atspiClient, "_inCall", 0)
+		atspiClient.heardFrom(busName)
+		assert busName not in atspiClient._hungSince
+
+		# After HUNG_SIGNAL_LIMIT consecutive hangs without a clean answer, signals cannot clear
+		# hung state; only a real probe after PROBE_AFTER_SECONDS can.
+		atspiClient._hungSince[busName] = now[0]
+		atspiClient._consecutiveHangs[busName] = atspiClient.HUNG_SIGNAL_LIMIT
+		atspiClient.heardFrom(busName)
+		assert busName in atspiClient._hungSince
+	finally:
+		atspiClient._hungSince.pop(busName, None)
+		atspiClient._consecutiveHangs.pop(busName, None)
+
+
+def test_registryBusUsesShorterProbeInterval(monkeypatch: pytest.MonkeyPatch) -> None:
+	now = [300.0]
+	monkeypatch.setattr(atspiClient.time, "monotonic", lambda: now[0])
+	appBus = ":1.normal-app"
+	atspiClient._hungSince[atspiClient.REGISTRY_BUS_NAME] = now[0]
+	atspiClient._hungSince[appBus] = now[0]
+	try:
+		client = object.__new__(atspiClient.Client)
+		now[0] = 300.0 + atspiClient.REGISTRY_PROBE_AFTER_SECONDS + 0.05
+		assert not client.isHung(atspiClient.REGISTRY_BUS_NAME)
+		assert client.isHung(appBus)
+	finally:
+		atspiClient._hungSince.pop(atspiClient.REGISTRY_BUS_NAME, None)
+		atspiClient._hungSince.pop(appBus, None)

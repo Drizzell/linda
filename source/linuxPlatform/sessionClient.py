@@ -41,7 +41,7 @@ REGISTER_TIMEOUT_MS = 10_000
 #: Milliseconds the session manager has to take an answer, and the unregistration at exit.
 CALL_TIMEOUT_MS = 2000
 #: Seconds the answer to EndSession waits for the configuration to be saved.
-SAVE_TIMEOUT = 3.0
+SAVE_TIMEOUT = 5.0
 #: Seconds the main thread waits for the client's thread to end.
 STOP_TIMEOUT = 3.0
 
@@ -67,6 +67,7 @@ class _Client:
 		from gi.repository import Gio, GLib
 
 		self._startupId = startupId
+		self._retriedWithoutStartupId = False
 		self._context = GLib.MainContext.new()
 		self._loop = GLib.MainLoop.new(self._context, False)
 		self._cancellable = Gio.Cancellable.new()
@@ -114,19 +115,26 @@ class _Client:
 			Gio.DBusSignalFlags.NONE,
 			self._onSignal,
 		)
+		self._register(self._startupId)
+		return True
+
+	def _register(self, startupId: str) -> None:
+		from gi.repository import Gio, GLib
+
+		if self._connection is None:
+			return
 		self._connection.call(
 			BUS_NAME,
 			OBJECT_PATH,
 			INTERFACE,
 			"RegisterClient",
-			GLib.Variant("(ss)", (APP_ID, self._startupId)),
+			GLib.Variant("(ss)", (APP_ID, startupId)),
 			GLib.VariantType.new("(o)"),
 			Gio.DBusCallFlags.NO_AUTO_START,
 			REGISTER_TIMEOUT_MS,
 			self._cancellable,
 			self._onRegistered,
 		)
-		return True
 
 	def _onRegistered(self, connection, result) -> None:
 		from gi.repository import GLib
@@ -134,10 +142,21 @@ class _Client:
 		try:
 			(self.clientPath,) = connection.call_finish(result).unpack()
 		except GLib.Error as e:
-			if not self._cancellable.is_cancelled():
-				log.warning(
-					f"Session manager: could not register with {BUS_NAME}, so NVDA runs unregistered: {e.message}"
+			if self._cancellable.is_cancelled():
+				return
+			if self._startupId and not self._retriedWithoutStartupId and "AlreadyRegistered" in e.message:
+				# On restart, a reused DESKTOP_AUTOSTART_ID or a still-exiting prior copy can cause
+				# AlreadyRegistered; retrying with an empty startup ID registers a fresh client.
+				self._retriedWithoutStartupId = True
+				log.debug(
+					f"Session manager: startup ID {self._startupId} is already registered; "
+					"retrying without a startup ID",
 				)
+				self._register("")
+				return
+			log.warning(
+				f"Session manager: could not register with {BUS_NAME}, so NVDA runs unregistered: {e.message}"
+			)
 			return
 		log.info(f"Session manager: registered as {self.clientPath}")
 

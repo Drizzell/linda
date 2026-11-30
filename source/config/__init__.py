@@ -14,6 +14,7 @@ from enum import Enum  # noqa: I001
 from typing import Any
 from addonAPIVersion import BACK_COMPAT_TO
 
+import io
 import os
 import errno
 import itertools
@@ -483,8 +484,17 @@ class ConfigManager:
 		self._dirtyProfiles.add(self.profiles[-1].name)
 
 	def _writeProfileToFile(self, filename: str, profile: ConfigObj):
+		data = io.BytesIO()
+		profile.write(data)
+		content = data.getvalue()
+		try:
+			with open(filename, "rb") as existing:
+				if existing.read() == content:
+					return
+		except OSError:
+			pass
 		with FaultTolerantFile(filename) as f:
-			profile.write(f)
+			f.write(content)
 
 	def save(self):
 		"""Save all modified profiles and the base configuration to disk."""

@@ -35,6 +35,8 @@ LEGACY_FOCUS_EVENT = "focus:"
 LEGACY_FOCUS_TOOLKITS = frozenset({"gtk", "gail"})
 #: Firefox's ToolkitName in lower case.
 GECKO_TOOLKIT = "gecko"
+#: Chromium's and Electron's ToolkitName in lower case.
+CHROMIUM_TOOLKIT = "chromium"
 #: The events that say an object has the focus, the state change only with detail1 set.
 _FOCUS_EVENTS = frozenset({"object:state-changed:focused", LEGACY_FOCUS_EVENT})
 
@@ -158,12 +160,19 @@ _queueLock = threading.Lock()
 liveObjects: "weakref.WeakValueDictionary[tuple[str, str], object]" = weakref.WeakValueDictionary()
 #: The last active descendant each container reported, by the container's key.
 _activeDescendants: dict[tuple[str, str], Node] = {}
+#: The node that last held focus in each top-level window, by the window's key: Chromium and Electron
+#: windows with several WebContentsViews leave the focused state set in every view, so activation
+#: returns to the view that last held the keyboard while its focus still holds.
+_windowFocus: dict[tuple[str, str], Node] = {}
 _listening = False
 _exiting = False
 _desktopNode: Node | None = None
 #: The top-level activated last, and whether it has deactivated since.
 _foreground: Node | None = None
 _foregroundActive = False
+#: True once _focusDesktop explicitly gave focus to the desktop after confirming no window is active,
+#: so doPreGainFocus does not immediately re-scan every application on the bus.
+_desktopForeground = False
 #: When the latest window activation or deactivation arrived, and the first of those still settling.
 _lastWindowEventAt = 0.0
 _settleStartedAt: float | None = None
@@ -348,6 +357,8 @@ def _focusDesktop() -> None:
 		pass
 	log.debug("AT-SPI focus: no window took the focus that went; the desktop has it")
 	_setForeground(None)
+	global _desktopForeground
+	_desktopForeground = True
 	eventHandler.queueEvent("gainFocus", api.getDesktopObject())
 
 
@@ -475,9 +486,15 @@ def _isSwitcher(window: Node) -> bool:
 
 
 def _setForeground(window: Node | None, active: bool = True) -> None:
-	global _foreground, _foregroundActive
+	global _foreground, _foregroundActive, _desktopForeground
 	_foreground = window
 	_foregroundActive = active and window is not None
+	_desktopForeground = False
+
+
+def isDesktopForeground() -> bool:
+	"""Whether the desktop was explicitly focused because no application window is active."""
+	return _foreground is None and _desktopForeground
 
 
 def activeWindow() -> Node | None:
@@ -569,12 +586,15 @@ def _ownsActiveWindow(node: Node) -> bool:
 	return True
 
 
-#: Focused objects read at most to find the one that has the keyboard, among those Qt leaves focused.
-FOCUS_CANDIDATES = 8
+#: Focused objects read at most to find the one that has the keyboard, among those Qt or
+#: Chromium/Electron leaves focused.
+FOCUS_CANDIDATES = 16
 #: Items Qt marks focused whenever they are current in their container, focused or not: the current tab
 #: of every tab bar and the current item of every combo box's hidden list.
 _QT_ITEM_ROLES = frozenset({"page tab", "list item", "tree item", "table cell"})
 _QT_MENU_ROLES = frozenset({"menu item", "check menu item", "radio menu item", "menu", "popup menu"})
+#: Document roles Chromium and Electron leave marked focused in inactive or empty WebContentsViews.
+_CHROMIUM_DOCUMENT_ROLES = frozenset({"document web", "document frame"})
 
 
 def _focusIn(window: Node) -> Node | None:
@@ -586,8 +606,11 @@ def _focusIn(window: Node) -> Node | None:
 	try:
 		if "focused" in c.states(window):
 			return window
-		if c.toolkit(window) == "Qt":
+		toolkit = c.toolkit(window)
+		if toolkit == "Qt":
 			focused = _qtFocusAmong(c.matchesWithState(window, "focused", FOCUS_CANDIDATES))
+		elif toolkit.lower() == CHROMIUM_TOOLKIT:
+			focused = _chromiumFocusAmong(window, c.matchesWithState(window, "focused", FOCUS_CANDIDATES))
 		else:
 			focused = c.firstMatchWithState(window, "focused")
 	except AppHung:
@@ -595,6 +618,39 @@ def _focusIn(window: Node) -> Node | None:
 	except NodeGone:
 		return None
 	return activeDescendant(focused) or focused if focused else None
+
+
+def _chromiumFocusAmong(window: Node, candidates: list[Node]) -> Node | None:
+	"""The object with the keyboard among the focused ones Chromium and Electron list in tree order:
+	each WebContentsView in a window leaves the focused state set on its own focus, including empty
+	overlay views, so the last focus seen in this window wins while it is still among them; else a
+	focused control wins over a bare document, and a populated or named document over an empty one."""
+	if not candidates:
+		return None
+	if len(candidates) == 1:
+		return candidates[0]
+	remembered = _windowFocus.get(window.key)
+	if remembered is not None:
+		for node in candidates:
+			if node == remembered:
+				return node
+	c = client()
+	document: Node | None = None
+	fallback: Node | None = None
+	for node in candidates:
+		try:
+			role = c.role(node)
+			if role not in _CHROMIUM_DOCUMENT_ROLES:
+				return node
+			if document is None and (c.childCount(node) > 0 or c.name(node)):
+				document = node
+			elif fallback is None:
+				fallback = node
+		except AppHung:
+			raise
+		except NodeGone:
+			continue
+	return document or fallback
 
 
 def _qtFocusAmong(candidates: list[Node]) -> Node | None:
@@ -756,7 +812,9 @@ def _onEvent(eventType: str, source: Node | None, detail1: int, detail2: int, an
 		return
 	if eventType == LEGACY_FOCUS_EVENT and not _takesLegacyFocus(source.busName):
 		return
-	_clientModule.heardFrom(source.busName)
+	# libatspi synthesizes state-changed:defunct locally when freeing a proxy, not from the app.
+	if eventType != "object:state-changed:defunct":
+		_clientModule.heardFrom(source.busName)
 	now = time.monotonic()
 	if eventType.startswith("object:state-changed:"):
 		state = eventType[len("object:state-changed:") :]
@@ -898,6 +956,7 @@ def terminate() -> None:
 	_probePumpAt = None
 	liveObjects.clear()
 	_activeDescendants.clear()
+	_windowFocus.clear()
 	_firstSeen.clear()
 	_retries.clear()
 	_rescans.clear()
@@ -1073,6 +1132,35 @@ def _focusBefore(event, earlier: list) -> bool:
 	)
 
 
+def _prefersFocusBeforeActivation(event, earlier: list) -> bool:
+	"""Whether a window's activation defers to an earlier focus event of the same application in the
+	same batch: always in a Wayland session, and for Chromium/Electron whose multiple WebContentsViews
+	each keep the focused state set."""
+	if not _focusBefore(event, earlier):
+		return False
+	if _waylandRules:
+		return True
+	toolkit = _clientModule.knownToolkit(event[1].busName)
+	if toolkit is None:
+		try:
+			toolkit = client().toolkit(event[1])
+		except (AppHung, NodeGone):
+			return False
+	return toolkit.lower() == CHROMIUM_TOOLKIT
+
+
+def _rememberWindowFocus(event, node: Node) -> None:
+	"""Remember the last focused node of the active top-level window so multi-view Chromium/Electron
+	windows return to the view that held the keyboard on activation."""
+	target = event[1] if event[0] == "object:active-descendant-changed" else node
+	window = event[1] if event[0] == "window:activate" else _foreground
+	if window is None or window.busName != target.busName or target == window:
+		return
+	if len(_windowFocus) >= MAX_QUEUED and window.key not in _windowFocus:
+		_windowFocus.clear()
+	_windowFocus[window.key] = target
+
+
 def _keepsFocusIn(window: Node) -> bool:
 	"""Whether a window activated with no focus found in it is to leave NVDA's focus where it is: inside
 	that window, on an object that still says it is focused. Plasma's lock screen activated its frame
@@ -1180,6 +1268,7 @@ def _processFocus(event, mayRetry: bool = True) -> bool:
 	# drops a repeat of the last queued focus in the same layer.
 	last = eventHandler.lastQueuedFocusObject
 	if getattr(last, "node", None) == node:
+		_rememberWindowFocus(event, node)
 		return True
 	try:
 		obj = eventObject(node)
@@ -1212,6 +1301,7 @@ def _processFocus(event, mayRetry: bool = True) -> bool:
 	if not _isSwitcher(source):
 		wineArbitrator.onAtspiNativeFocus(processIDOf(source))
 	_noteSelectionFocus(node, obj)
+	_rememberWindowFocus(event, node)
 	eventHandler.queueEvent("gainFocus", obj)
 	return True
 
@@ -1509,9 +1599,15 @@ def _coalesced(events: list) -> list:
 	kept = []
 	for event in reversed(events):
 		eventType = event[0]
+		if eventType in WINDOW_ACTIVATION_EVENTS:
+			# Both window:activate and object:state-changed:active map to the same window event in
+			# _asWindowEvent; collapse consecutive duplicates of the same (eventType, window).
+			if kept and kept[-1][0] == eventType and kept[-1][1] == event[1]:
+				continue
+			kept.append(event)
+			continue
 		if (
 			(_isFocusEvent(event) and eventType != "object:active-descendant-changed")
-			or eventType in WINDOW_ACTIVATION_EVENTS
 			or eventType.startswith("object:text-changed:")
 			or eventType == ANNOUNCEMENT_EVENT
 		):
@@ -2069,9 +2165,10 @@ def pumpAll() -> None:
 		activations: list = []
 		for index in range(len(focusEvents) - 1, -1, -1):
 			focusEvent = focusEvents[index]
-			if _waylandRules and _focusBefore(focusEvent, focusEvents[:index]):
+			if _prefersFocusBeforeActivation(focusEvent, focusEvents[:index]):
 				# Qt Quick's windows, KWin's switcher and Plasma's lock screen among them, cannot say what
-				# in them has the focus; the object that said so before the window was activated can.
+				# in them has the focus; and Chromium/Electron windows with several WebContentsViews leave
+				# every view focused, so an explicit focus event before activation is tried first.
 				activations.append(focusEvent)
 				continue
 			if _processFocus(focusEvent):
@@ -2081,6 +2178,15 @@ def pumpAll() -> None:
 				if _processFocus(focusEvent):
 					break
 		focusEvents.clear()
+
+	# When a batch holds a flood of focus events interleaved with non-focus events (such as a list
+	# emitting focused+selected for every row during filtering), defer flushing until after the last
+	# unblurred focus event so flushFocus probes newest-to-oldest once instead of checking every stale
+	# intermediate node; text-changed events still flush early so typedChars sees the right focus.
+	lastFocusIndex = -1
+	for index, event in enumerate(kept):
+		if (_isFocusEvent(event) or index in menuSelections) and index not in blurredAfter:
+			lastFocusIndex = index
 
 	for index, event in enumerate(kept):
 		eventType = event[0]
@@ -2092,7 +2198,7 @@ def pumpAll() -> None:
 			if index not in blurredAfter:
 				focusEvents.append(event)
 			continue
-		if not windowsChanged:
+		if not windowsChanged and (index > lastFocusIndex or eventType.startswith("object:text-changed:")):
 			flushFocus()
 		# What these speak goes past eventHandler, where NVDA withholds the rest while locked.
 		withheld = _isWithheldWhileLocked(event[1])

@@ -40,6 +40,11 @@ _isDocument: collections.OrderedDict[tuple[str, str], bool] = collections.Ordere
 ALERT_REPEAT_SECONDS = 1.0
 #: The alert spoken last, by key, and when.
 _lastAlert: tuple[tuple[str, str], float] | None = None
+#: Seconds within which identical live-region text from the same application is suppressed:
+#: Chromium emits object:text-changed:insert on both a live container and its child for one update.
+LIVE_REPEAT_SECONDS = 0.3
+#: The live-region text spoken last, as (busName, text, when).
+_lastLiveText: tuple[str, str, float] | None = None
 
 
 def _client():
@@ -253,8 +258,21 @@ def _textInserted(event) -> None:
 		)
 	text = gatherer.text()
 	if gotText and text:
+		if _isRepeatedLiveText(source.busName, text):
+			return
+		global _lastLiveText
+		_lastLiveText = (source.busName, text, time.monotonic())
 		log.debug(f"Live region, {politeness}: {text!r}")
 		_report(text, politeness)
+
+
+def _isRepeatedLiveText(busName: str, text: str) -> bool:
+	return (
+		_lastLiveText is not None
+		and _lastLiveText[0] == busName
+		and _lastLiveText[1] == text
+		and time.monotonic() - _lastLiveText[2] < LIVE_REPEAT_SECONDS
+	)
 
 
 def _isRepeatedAlert(source: Node) -> bool:
@@ -329,7 +347,8 @@ def handle(event) -> bool:
 
 
 def forget() -> None:
-	global _lastAlert
+	global _lastAlert, _lastLiveText
 	_parents.clear()
 	_isDocument.clear()
 	_lastAlert = None
+	_lastLiveText = None

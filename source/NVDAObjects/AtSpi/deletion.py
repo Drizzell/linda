@@ -45,7 +45,13 @@ class DeletionEcho:
 		if text is None or self.isProtected:
 			speech.speakSpelling(typedChars.PROTECTED_CHARACTER)
 			return
-		chunk = text.replace("\r\n", "\n").replace(typedChars.PARAGRAPH_SEPARATOR, "\n")
+		chunk = (
+			text.replace("\r\n", "\n")
+			.replace(typedChars.PARAGRAPH_SEPARATOR, "\n")
+			.replace(typedChars.EMBEDDED_OBJECT, "")
+		)
+		if not chunk:
+			return
 		if len(chunk) > 1 and not typedChars.isOneCharacter(chunk):
 			speech.speakMessage(chunk)
 		else:

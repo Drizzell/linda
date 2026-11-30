@@ -25,6 +25,7 @@ from linuxPlatform.atspi.roles import ROLES, mapStates
 from locationHelper import RectLTWH
 
 from NVDAObjects import NVDAObject
+from NVDAObjects.AtSpi.chromium import ChromiumObject, ChromiumRichTextEditor, WebLandmark
 from NVDAObjects.AtSpi.deletion import DeletionEcho, JavaTypedOver
 from NVDAObjects.AtSpi.terminal import VteTerminal
 from NVDAObjects.AtSpi.textInfo import AtspiTextInfo
@@ -320,6 +321,11 @@ class AtSpi(NVDAObject):
 		role = self.role
 		states = self.atspiStates
 		ifaces = self.atspiInterfaces
+		isChromium = not isinstance(self, Desktop) and self.toolkit == CHROMIUM
+		if isChromium:
+			clsList.append(ChromiumObject)
+			if role == Role.LANDMARK:
+				clsList.append(WebLandmark)
 		if role == Role.TOGGLEBUTTON and self._comboBoxAbove is not None:
 			clsList.append(ComboBoxButton)
 		if role == Role.SPINBUTTON and "Text" in ifaces and "Value" in ifaces:
@@ -333,6 +339,8 @@ class AtSpi(NVDAObject):
 				clsList.append(RichTextEditor)
 			elif self._isMonacoEditor:
 				clsList.append(MonacoEditor)
+			elif isChromium and self._isChromiumRichTextEditor:
+				clsList.append(ChromiumRichTextEditor)
 			if self.toolkit == JAVA:
 				clsList.append(JavaTypedOver)
 			elif self.toolkit in _END_OF_WORD_TOOLKITS:
@@ -388,6 +396,22 @@ class AtSpi(NVDAObject):
 	def _get__isMonacoEditor(self) -> bool:
 		return self.toolkit == CHROMIUM and not MONACO_INPUT_CLASSES.isdisjoint(
 			self.atspiAttributes.get("class", "").split(),
+		)
+
+	def _get__isChromiumRichTextEditor(self) -> bool:
+		"""Whether this is a Chromium/Electron editable element whose text spans child paragraphs,
+		such as a contenteditable chat/prompt box (even when given role="combobox" or no role)."""
+		states = self.atspiStates
+		ifaces = self.atspiInterfaces
+		return (
+			self.toolkit == CHROMIUM
+			and (self.role == Role.EDITABLETEXT or ("focusable" in states and self.role != Role.DOCUMENT))
+			and "editable" in states
+			and "Text" in ifaces
+			and (
+				"multi-line" in states
+				or ("Hypertext" in ifaces and self.atspiAttributes.get("tag") not in ("textarea", "input"))
+			)
 		)
 
 	def event_caret(self):
@@ -1149,7 +1173,9 @@ class AtSpi(NVDAObject):
 
 	def _get_TextInfo(self):
 		# Whatever its role, an object that is edited has its caret in its text: a page's text area
-		# made a combobox, or an editable element without a role.
+		# made a combobox, or an editable element without a role. A non-editable web document holds
+		# embedded-object placeholders for its children and is read via browse mode rather than its
+		# raw AT-SPI Text, so reading it with AtspiTextInfo would speak U+FFFC on focus.
 		if "Text" in self.atspiInterfaces and (
 			"editable" in self.atspiStates
 			or self.role
@@ -1157,10 +1183,10 @@ class AtSpi(NVDAObject):
 				Role.EDITABLETEXT,
 				Role.STATICTEXT,
 				Role.TERMINAL,
-				Role.DOCUMENT,
 				Role.SPINBUTTON,
 				Role.PASSWORDEDIT,
 			)
+			or (self.role == Role.DOCUMENT and self.atspiRole != "document web")
 		):
 			return AtspiTextInfo
 		return super().TextInfo
@@ -1685,6 +1711,11 @@ class Desktop(AtSpi):
 
 	def _get_states(self) -> set[State]:
 		return set()
+
+	def objectInForeground(self):
+		if handler.isDesktopForeground() and api.getFocusObject() is self:
+			return self
+		return super().objectInForeground()
 
 	def _get_location(self):
 		try:

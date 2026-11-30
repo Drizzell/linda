@@ -44,6 +44,12 @@ WAIT_BUDGET_SECONDS = 1.0
 BUDGET_WINDOW_SECONDS = 2.0
 #: How long a hung application that sends no event is left alone before one call may try it again.
 PROBE_AFTER_SECONDS = 2.0
+#: Shorter retry interval for the registry daemon itself so one slow reply does not blind window
+#: discovery for two full seconds.
+REGISTRY_PROBE_AFTER_SECONDS = 0.5
+#: Consecutive hung marks without a clean answer after which incoming signals can no longer clear
+#: _hungSince early, forcing full PROBE_AFTER_SECONDS backoff until a real probe answers.
+HUNG_SIGNAL_LIMIT = 2
 #: Children read from one accessible at most; one GetChildren on Caja's list view froze it 4 s.
 CHILDREN_LIMIT = 200
 #: Accessibles visited at most when walking for one that has a state, where Collection is missing.
@@ -170,6 +176,8 @@ callCount = 0
 callSeconds = 0.0
 #: When each application that stopped answering was last given up on, by bus name.
 _hungSince: dict[str, float] = {}
+#: Consecutive times each bus was marked hung without a clean call in between.
+_consecutiveHangs: dict[str, int] = {}
 #: Applications no longer asked anything, by bus name.
 _refused: set[str] = set()
 #: When each application last answered slowly, and how long it took, over the budget's window.
@@ -180,6 +188,13 @@ _mainThreadId = threading.main_thread().ident
 #: Whether libatspi could not connect to the accessibility bus. It then ends the whole process with
 #: abort() on the first call that needs the bus, so no call is made.
 _hasNoBus = False
+#: Nesting depth of synchronous AT-SPI calls in flight on the main thread. Signals delivered
+#: re-entrantly by libatspi while this is non-zero must not clear _hungSince.
+_inCall = 0
+
+
+def _probeAfter(busName: str) -> float:
+	return REGISTRY_PROBE_AFTER_SECONDS if busName == REGISTRY_BUS_NAME else PROBE_AFTER_SECONDS
 
 
 def _isPlainCallable(func: Callable) -> bool:
@@ -199,7 +214,7 @@ def call[T](node: Node, func: Callable[..., T], *args) -> T:
 	:raise NodeGone: The accessible is gone, or this is not the main thread.
 	:raise AppHung: Its application does not answer.
 	"""
-	global callCount, callSeconds
+	global callCount, callSeconds, _inCall
 	if threading.get_ident() != _mainThreadId:
 		raise NodeGone("AT-SPI is only read on the main thread")
 	if _hasNoBus:
@@ -210,7 +225,7 @@ def call[T](node: Node, func: Callable[..., T], *args) -> T:
 	since = _hungSince.get(busName)
 	if since is not None:
 		now = time.monotonic()
-		if now - since < PROBE_AFTER_SECONDS:
+		if now - since < _probeAfter(busName):
 			raise AppHung(busName)
 		# This call is the probe; until it answers, the application stays marked.
 		_hungSince[busName] = now
@@ -218,6 +233,7 @@ def call[T](node: Node, func: Callable[..., T], *args) -> T:
 		args = (node.ref, *args)
 	callCount += 1
 	start = time.monotonic()
+	_inCall += 1
 	try:
 		result = func(*args)
 	except GLib.Error as e:
@@ -225,6 +241,8 @@ def call[T](node: Node, func: Callable[..., T], *args) -> T:
 		result = None
 	else:
 		error = None
+	finally:
+		_inCall -= 1
 	elapsed = time.monotonic() - start
 	callSeconds += elapsed
 	if elapsed >= SLOW_ANSWER_SECONDS:
@@ -236,6 +254,8 @@ def call[T](node: Node, func: Callable[..., T], *args) -> T:
 		_hungSince.pop(busName, None)
 	if elapsed >= SLOW_ANSWER_SECONDS:
 		_noteSlowAnswer(busName, elapsed, getattr(func, "__name__", ""))
+	if busName not in _hungSince:
+		_consecutiveHangs.pop(busName, None)
 	if error is not None:
 		raise error
 	return result
@@ -247,6 +267,7 @@ def _markHung(busName: str, why: str) -> None:
 
 		log.debugWarning(f"AT-SPI: {busName} {why}; not asking it for now")
 	_hungSince[busName] = time.monotonic()
+	_consecutiveHangs[busName] = _consecutiveHangs.get(busName, 0) + 1
 	_slowAnswers.pop(busName, None)
 
 
@@ -277,7 +298,10 @@ def knownToolkit(busName: str) -> str | None:
 
 
 def heardFrom(busName: str) -> None:
-	"""An event came from busName, so it answers again."""
+	"""An event came from busName, so it answers again unless we are inside a synchronous call
+	(re-entrant signal dispatch) or busName already timed out consecutively despite signals."""
+	if _inCall > 0 or _consecutiveHangs.get(busName, 0) >= HUNG_SIGNAL_LIMIT:
+		return
 	_hungSince.pop(busName, None)
 
 
@@ -288,6 +312,7 @@ def refuse(busName: str) -> None:
 
 def forgetApplications() -> None:
 	_hungSince.clear()
+	_consecutiveHangs.clear()
 	_slowAnswers.clear()
 	_lastSlowAnswerAt.clear()
 	_toolkits.clear()
@@ -345,14 +370,16 @@ class Client:
 		the one that tries it again, so an application that went quiet as it recovered is not waited on
 		for ever."""
 		since = _hungSince.get(busName)
-		return since is not None and time.monotonic() - since < PROBE_AFTER_SECONDS
+		return since is not None and time.monotonic() - since < _probeAfter(busName)
 
 	def toolkit(self, node: Node) -> str:
 		"""The application's ToolkitName: "gtk" for GTK 3, "GTK" for GTK 4, "Qt", and so on."""
 		name = _toolkits.get(node.busName)
 		if name is None:
-			# Qt answers ToolkitName only on its application object.
-			name = call(node, lambda: (node.ref.get_application() or node.ref).get_toolkit_name()) or ""
+			# Qt answers ToolkitName only on its application object. Split into two calls so a hang
+			# does not stack two TIMEOUT_MS waits inside a single call().
+			appNode = self.node(call(node, Atspi.Accessible.get_application)) or node
+			name = call(appNode, Atspi.Accessible.get_toolkit_name) or ""
 			_toolkits[node.busName] = name
 		return name
 
@@ -382,6 +409,12 @@ class Client:
 		return dict(call(node, Atspi.Accessible.get_attributes) or {})
 
 	def interfaces(self, node: Node) -> frozenset[str]:
+		# libatspi's get_interfaces invokes all 14 is_* predicates sequentially. When GetInterfaces
+		# times out on a hung app, ATSPI_CACHE_INTERFACES stays unset and libatspi skips its own
+		# hung-process check while atspi_main_loop is NULL, blocking for 14 * TIMEOUT_MS (~4.2 s).
+		# Probing one predicate first populates the cache on success (making get_interfaces purely
+		# local) and raises AppHung after a single TIMEOUT_MS on failure.
+		call(node, Atspi.Accessible.is_action)
 		return frozenset(call(node, Atspi.Accessible.get_interfaces))
 
 	def processID(self, node: Node) -> int:
@@ -552,7 +585,7 @@ class Client:
 
 	def columnHeaderNames(self, node: Node) -> list[str]:
 		headers = call(node, Atspi.TableCell.get_column_header_cells) or []
-		return call(node, lambda: [h.get_name() or "" for h in headers])
+		return [self.name(header) for header in (self.node(h) for h in headers) if header is not None]
 
 	def text(self, node: Node, start: int = 0, end: int = -1) -> str:
 		return call(node, Atspi.Text.get_text, start, end) or ""
@@ -624,7 +657,7 @@ class Client:
 		"""The first count descendants of node, in tree order, that have state and are showing; for GTK 4,
 		which has no Collection, only the first, found by a walk of at most limit accessibles."""
 		# Showing too: Qt leaves a closed combo box's current item focused.
-		if "Collection" not in self.interfaces(node):
+		if not call(node, Atspi.Accessible.is_collection):
 			found = self._walkForState(node, state, limit)
 			return [found] if found is not None else []
 		stateSet = Atspi.StateSet.new(
