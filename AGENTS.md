@@ -13,6 +13,11 @@ Guidance for AI coding agents working on **Linda** (NVDA ported to Linux).
 3. **Verify changes with tests.**
    - Add regression tests under `tests/linux/` (or Rust unit tests in `engine/crates/vbufengine/`) whenever possible.
 
+4. **Commit and push incrementally in small, atomic commits.**
+   - Do not batch multiple unrelated fixes or features into one large commit.
+   - When working through a multi-item list, implement, verify (lint + relevant tests), commit, and push each logical change (with its regression tests) as its own focused commit before moving on to the next one.
+   - Keep pre-existing unrelated working-tree changes out of a fix's commit (commit them separately if asked to include them).
+
 ## Repository Layout
 
 - `source/linda.py`: Linux entry point.
