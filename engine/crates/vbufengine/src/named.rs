@@ -18,9 +18,8 @@ struct Named {
 
 static NAMED: LazyLock<Mutex<Named>> = LazyLock::new(Mutex::default);
 
-/// The ID of a path whose last part is not a number, given one if it has none yet.
-pub fn id(path: &str) -> i32 {
-    let mut n = NAMED.lock().unwrap();
+fn id_in(table: &Mutex<Named>, path: &str) -> i32 {
+    let mut n = crate::lock_recover(table);
     if let Some(&id) = n.ids.get(path) {
         return id;
     }
@@ -30,13 +29,24 @@ pub fn id(path: &str) -> i32 {
     id
 }
 
+fn path_in(table: &Mutex<Named>, id: i32) -> Option<String> {
+    crate::lock_recover(table).paths.get(&id).cloned()
+}
+
+/// The ID of a path whose last part is not a number, given one if it has none yet.
+pub fn id(path: &str) -> i32 {
+    id_in(&NAMED, path)
+}
+
 /// The path given the ID, if one was.
 pub fn path(id: i32) -> Option<String> {
-    NAMED.lock().unwrap().paths.get(&id).cloned()
+    path_in(&NAMED, id)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -50,5 +60,34 @@ mod tests {
         assert_eq!(path(ia).as_deref(), Some(a));
         assert_eq!(path(ib).as_deref(), Some(b));
         assert_eq!(path(5), None);
+    }
+
+    #[test]
+    fn poisoned_mutex_recovers_without_panicking() {
+        let table = Arc::new(Mutex::new(Named::default()));
+        let pre = id_in(&table, "/org/a11y/atspi/accessible/pre");
+        assert_ne!(pre, 0);
+
+        let poison_ref = table.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard = poison_ref.lock().unwrap();
+            panic!("intentional poison");
+        });
+        assert!(handle.join().is_err());
+        assert!(table.is_poisoned());
+
+        assert_eq!(id_in(&table, "/org/a11y/atspi/accessible/pre"), pre);
+        assert_eq!(
+            path_in(&table, pre).as_deref(),
+            Some("/org/a11y/atspi/accessible/pre")
+        );
+
+        let post = id_in(&table, "/org/a11y/atspi/accessible/post");
+        assert_ne!(post, pre);
+        assert_ne!(post, 0);
+        assert_eq!(
+            path_in(&table, post).as_deref(),
+            Some("/org/a11y/atspi/accessible/post")
+        );
     }
 }

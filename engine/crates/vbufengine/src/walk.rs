@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -281,8 +281,11 @@ pub struct Walk {
     /// never waits behind more than one of them.
     heavy: BinaryHeap<Reverse<(Vec<u32>, Field, String)>>,
     heavy_inflight: Option<u64>,
+    /// Timed-out calls waiting to be asked once more after all normal work has finished.
+    retries: VecDeque<(String, Field)>,
+    normal_inflight: usize,
     inflight: FuturesUnordered<LocalBoxFuture<'static, Reply>>,
-    pending: HashMap<u64, (String, Field)>,
+    pending: HashMap<u64, (String, Field, bool)>,
     retried: HashSet<(String, Field)>,
     next_id: u64,
     max_objects: usize,
@@ -322,6 +325,8 @@ impl Walk {
             heap: BinaryHeap::new(),
             heavy: BinaryHeap::new(),
             heavy_inflight: None,
+            retries: VecDeque::new(),
+            normal_inflight: 0,
             inflight: FuturesUnordered::new(),
             pending: HashMap::new(),
             retried: HashSet::new(),
@@ -387,7 +392,10 @@ impl Walk {
     }
 
     pub fn idle(&self) -> bool {
-        self.heap.is_empty() && self.heavy.is_empty() && self.inflight.is_empty()
+        self.heap.is_empty()
+            && self.heavy.is_empty()
+            && self.retries.is_empty()
+            && self.inflight.is_empty()
     }
 
     /// Sends calls up to the window and takes in one reply. False once nothing is left to do, or
@@ -399,7 +407,9 @@ impl Walk {
             }
             self.heap.clear();
             self.heavy.clear();
+            self.retries.clear();
             self.heavy_inflight = None;
+            self.normal_inflight = 0;
             self.inflight = FuturesUnordered::new();
             self.pending.clear();
             return false;
@@ -410,23 +420,33 @@ impl Walk {
                     .heavy
                     .peek()
                     .is_some_and(|h| self.heap.peek().is_none_or(|l| h.0.0 <= l.0.0));
-            let next = if heavy_next {
-                self.heavy.pop()
+            let (path, f, is_retry) = if heavy_next {
+                let Some(Reverse((_, f, path))) = self.heavy.pop() else {
+                    break;
+                };
+                (path, f, false)
+            } else if let Some(Reverse((_, f, path))) = self.heap.pop() {
+                (path, f, false)
+            } else if self.heavy.is_empty() && self.normal_inflight == 0 {
+                let Some((path, f)) = self.retries.pop_front() else {
+                    break;
+                };
+                (path, f, true)
             } else {
-                self.heap.pop()
-            };
-            let Some(Reverse((_, f, path))) = next else {
                 break;
             };
             let id = self.next_id;
             if heavy_next {
                 self.heavy_inflight = Some(id);
             }
+            if !is_retry {
+                self.normal_inflight += 1;
+            }
             self.next_id += 1;
             self.calls += 1;
             self.inflight
                 .push(issue(self.client.clone(), id, path.clone(), f));
-            self.pending.insert(id, (path, f));
+            self.pending.insert(id, (path, f, is_retry));
         }
         let Some((id, r, took)) = self.inflight.next().await else {
             return false;
@@ -434,7 +454,10 @@ impl Walk {
         if self.heavy_inflight == Some(id) {
             self.heavy_inflight = None;
         }
-        if let Some((path, f)) = self.pending.remove(&id) {
+        if let Some((path, f, is_retry)) = self.pending.remove(&id) {
+            if !is_retry {
+                self.normal_inflight -= 1;
+            }
             if took > self.slowest.0 {
                 self.slowest = (took, Some(f), path.clone());
             }
@@ -477,11 +500,9 @@ impl Walk {
                 if is_timeout(&e) {
                     self.timeouts += 1;
                     if self.retried.insert((path.clone(), f)) {
-                        // Asked again at the back of the queue, once.
-                        if let Some(o) = self.objs.get_mut(&path) {
-                            o.queued &= !bit(f);
-                        }
-                        self.queue(&path, f);
+                        // Asked again at the back of the queue, once. Leave o.queued set so
+                        // followups() cannot re-queue a duplicate into self.heap while it waits.
+                        self.retries.push_back((path, f));
                         return;
                     }
                 }
@@ -1131,4 +1152,408 @@ fn tree_entries(msg: &Message, app: &str) -> zbus::Result<Vec<Entry>> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
+    use std::task::Poll;
+
+    use zbus::message::Type;
+    use zbus::{Guid, MessageStream};
+
+    use super::*;
+
+    const APP_BUS: &str = ":1.walktest";
+    const ROLE_DOCUMENT_WEB: u32 = 95;
+    const ROLE_PARAGRAPH: u32 = 73;
+
+    enum Action {
+        Reply(Message),
+        Delay(Duration, Message),
+        Drop,
+    }
+
+    fn ok_reply<B: zbus::export::serde::Serialize + zbus::DynamicType>(
+        call: &Message,
+        body: &B,
+    ) -> Message {
+        Message::method_return(&call.header()).build(body).unwrap()
+    }
+
+    fn err_unknown(call: &Message) -> Message {
+        Message::error(&call.header(), "org.freedesktop.DBus.Error.UnknownMethod")
+            .build(&("not implemented",))
+            .unwrap()
+    }
+
+    fn timeout_err() -> zbus::Error {
+        zbus::Error::from(std::io::Error::new(ErrorKind::TimedOut, "timed out"))
+    }
+
+    struct P2pHarness {
+        client: Rc<Client>,
+        server: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for P2pHarness {
+        fn drop(&mut self) {
+            // Closing client connection triggers EOF on the server's MessageStream.
+            let conn = self.client.conn.clone();
+            let _ = zbus::block_on(conn.close());
+            if let Some(h) = self.server.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn start_p2p(
+        method_timeout: Duration,
+        handler: impl Fn(&Message) -> Action + Send + 'static,
+    ) -> P2pHarness {
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            zbus::block_on(async move {
+                let Ok(conn) = zbus::connection::Builder::unix_stream(server_sock)
+                    .server(Guid::generate())
+                    .p2p()
+                    .build()
+                    .await
+                else {
+                    return;
+                };
+                let mut stream = MessageStream::from(&conn);
+                let mut delayed: FuturesUnordered<LocalBoxFuture<'static, ()>> =
+                    FuturesUnordered::new();
+                loop {
+                    enum Event {
+                        Msg(Option<zbus::Result<Message>>),
+                        DelayedDone,
+                    }
+                    let ev = poll_fn(|cx| {
+                        if let Poll::Ready(Some(())) = delayed.poll_next_unpin(cx) {
+                            return Poll::Ready(Event::DelayedDone);
+                        }
+                        if let Poll::Ready(item) = stream.poll_next_unpin(cx) {
+                            return Poll::Ready(Event::Msg(item));
+                        }
+                        Poll::Pending
+                    })
+                    .await;
+                    match ev {
+                        Event::DelayedDone => {}
+                        Event::Msg(Some(Ok(call))) => {
+                            if call.message_type() != Type::MethodCall {
+                                continue;
+                            }
+                            match handler(&call) {
+                                Action::Reply(msg) => {
+                                    let _ = conn.send(&msg).await;
+                                }
+                                Action::Delay(dur, msg) => {
+                                    let c = conn.clone();
+                                    delayed.push(Box::pin(async move {
+                                        if let Ok(s) = mirror::time::sleep(dur) {
+                                            s.await;
+                                        }
+                                        let _ = c.send(&msg).await;
+                                    }));
+                                }
+                                Action::Drop => {}
+                            }
+                        }
+                        Event::Msg(_) => break,
+                    }
+                }
+            });
+        });
+
+        let client_conn = zbus::block_on(async move {
+            zbus::connection::Builder::unix_stream(client_sock)
+                .p2p()
+                .method_timeout(method_timeout)
+                .build()
+                .await
+                .unwrap()
+        });
+        P2pHarness {
+            client: Rc::new(Client::p2p(client_conn, APP_BUS)),
+            server: Some(server),
+        }
+    }
+
+    fn default_field_reply(call: &Message, children: &[&str]) -> Message {
+        let header = call.header();
+        let member = header.member().map(|m| m.as_str()).unwrap_or("");
+        match member {
+            "GetChildren" => {
+                let kids: Vec<(&str, ObjectPath<'_>)> = children
+                    .iter()
+                    .map(|p| (APP_BUS, ObjectPath::try_from(*p).unwrap()))
+                    .collect();
+                ok_reply(call, &kids)
+            }
+            "GetRole" => ok_reply(call, &ROLE_PARAGRAPH),
+            "GetState" => ok_reply(call, &vec![0u32, 0]),
+            "GetInterfaces" => ok_reply(call, &vec!["org.a11y.atspi.Accessible"]),
+            "GetAttributes" => ok_reply(call, &HashMap::<&str, &str>::new()),
+            "Get" => {
+                let (_, prop): (String, String) = call.body().deserialize().unwrap();
+                match prop.as_str() {
+                    "Name" | "Description" => ok_reply(call, &Variant::new("")),
+                    _ => err_unknown(call),
+                }
+            }
+            _ => err_unknown(call),
+        }
+    }
+
+    #[test]
+    fn timed_out_request_queues_behind_normal_work_and_retries_once() {
+        let harness = start_p2p(Duration::from_secs(1), |call| {
+            Action::Reply(default_field_reply(call, &[]))
+        });
+        let mut walk = Walk::new(harness.client.clone(), None, 1000, Duration::from_secs(10));
+        walk.start("/a", vec![0]);
+        walk.start("/b", vec![1]);
+
+        let Reverse((_, first_field, first_path)) = walk.heap.pop().unwrap();
+        assert_eq!(first_path, "/a");
+        assert_eq!(first_field, Field::Children);
+
+        // First timeout moves (/a, Children) into retries without re-inserting into heap or
+        // clearing o.queued (so followups() cannot duplicate-queue it).
+        walk.reply("/a".into(), Field::Children, Err(timeout_err()));
+        assert_eq!(walk.timeouts, 1);
+        assert_eq!(walk.retries.len(), 1);
+        assert_eq!(walk.retries.front(), Some(&("/a".to_owned(), Field::Children)));
+        assert_ne!(walk.objs["/a"].queued & bit(Field::Children), 0);
+        assert!(!walk.objs["/a"].known(Field::Children));
+        assert!(
+            !walk
+                .heap
+                .iter()
+                .any(|Reverse((_, f, p))| p == "/a" && *f == Field::Children),
+            "timed-out entry must not be re-inserted into normal heap"
+        );
+        // Calling queue() again while waiting in retries must be deduplicated.
+        walk.queue("/a", Field::Children);
+        assert!(
+            !walk
+                .heap
+                .iter()
+                .any(|Reverse((_, f, p))| p == "/a" && *f == Field::Children)
+        );
+        // Even if heap is empty, walk is NOT idle while a retry is queued.
+        walk.heap.clear();
+        assert!(!walk.idle());
+
+        // Second timeout gives up (at most once) and marks the field done.
+        let (retry_path, retry_field) = walk.retries.pop_front().unwrap();
+        walk.reply(retry_path, retry_field, Err(timeout_err()));
+        assert!(walk.retries.is_empty());
+        assert!(walk.heap.is_empty());
+        assert!(walk.idle());
+        assert_eq!(walk.timeouts, 2);
+        assert!(walk.objs["/a"].known(Field::Children));
+    }
+
+    #[test]
+    fn timed_out_request_executes_after_pending_normal_rpcs_over_p2p() {
+        let observed: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let obs = observed.clone();
+        let started = Instant::now();
+        let role_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = role_hits.clone();
+
+        let harness = start_p2p(Duration::from_millis(80), move |call| {
+            let header = call.header();
+            let path = header.path().map(|p| p.to_string()).unwrap_or_default();
+            let member = header.member().map(|m| m.to_string()).unwrap_or_default();
+            obs.lock().unwrap().push((path.clone(), member.clone()));
+
+            if path == "/n0" && member == "GetRole" {
+                let n = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    // Drop the 1st attempt to trigger a real 80ms zbus timeout.
+                    return Action::Drop;
+                }
+                return Action::Reply(ok_reply(call, &ROLE_PARAGRAPH));
+            }
+            let reply = default_field_reply(call, &[]);
+            // Pace early normal replies so plenty of normal RPCs remain queued when /n0 times out.
+            if started.elapsed() < Duration::from_millis(120) {
+                Action::Delay(Duration::from_millis(20), reply)
+            } else {
+                Action::Reply(reply)
+            }
+        });
+
+        let mut walk = Walk::new(harness.client.clone(), None, 1000, Duration::from_secs(10));
+        for i in 0..8u32 {
+            walk.start(&format!("/n{i}"), vec![i]);
+        }
+        zbus::block_on(async {
+            while walk.step().await {}
+        });
+
+        assert_eq!(walk.timeouts, 1);
+        assert_eq!(walk.errors, 1);
+        assert_eq!(walk.objs["/n0"].role, ROLE_PARAGRAPH);
+        for i in 0..8 {
+            assert!(
+                walk.objs[&format!("/n{i}")].complete(),
+                "/n{i} should be complete"
+            );
+        }
+
+        let obs = observed.lock().unwrap();
+        let role_indices: Vec<usize> = obs
+            .iter()
+            .enumerate()
+            .filter(|(_, (p, m))| p == "/n0" && m == "GetRole")
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(role_indices.len(), 2, "expected initial + 1 retry: {obs:?}");
+        assert_eq!(
+            role_indices[1],
+            obs.len() - 1,
+            "retry must run strictly after all pending normal RPCs, got index {} of {} ({obs:?})",
+            role_indices[1],
+            obs.len()
+        );
+    }
+
+    #[test]
+    fn repeatedly_timing_out_request_gives_up_after_one_retry() {
+        let observed: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let obs = observed.clone();
+
+        let harness = start_p2p(Duration::from_millis(60), move |call| {
+            let header = call.header();
+            let path = header.path().map(|p| p.to_string()).unwrap_or_default();
+            let member = header.member().map(|m| m.to_string()).unwrap_or_default();
+            obs.lock().unwrap().push((path.clone(), member.clone()));
+            if path == "/n0" && member == "GetRole" {
+                return Action::Drop;
+            }
+            Action::Reply(default_field_reply(call, &[]))
+        });
+
+        let mut walk = Walk::new(harness.client.clone(), None, 1000, Duration::from_secs(10));
+        walk.start("/n0", vec![0]);
+        zbus::block_on(async {
+            while walk.step().await {}
+        });
+
+        let obs = observed.lock().unwrap();
+        let role_calls = obs
+            .iter()
+            .filter(|(p, m)| p == "/n0" && m == "GetRole")
+            .count();
+        assert_eq!(role_calls, 2, "must try initial + at most 1 retry: {obs:?}");
+        assert_eq!(walk.timeouts, 2);
+        assert!(walk.objs["/n0"].complete());
+    }
+
+    #[test]
+    fn timeout_retry_waits_for_pending_heavy_subtrees() {
+        let observed: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let obs = observed.clone();
+        let p1_role_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = p1_role_hits.clone();
+
+        let harness = start_p2p(Duration::from_millis(100), move |call| {
+            let header = call.header();
+            let path = header.path().map(|p| p.to_string()).unwrap_or_default();
+            let member = header.member().map(|m| m.to_string()).unwrap_or_default();
+            obs.lock().unwrap().push((path.clone(), member.clone()));
+
+            match (path.as_str(), member.as_str()) {
+                ("/doc", "GetChildren") => {
+                    Action::Reply(default_field_reply(call, &["/p1", "/p2", "/p3", "/p4"]))
+                }
+                ("/doc", "GetRole") => Action::Reply(ok_reply(call, &ROLE_DOCUMENT_WEB)),
+                ("/p1", "GetRole") => {
+                    let n = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n == 0 {
+                        Action::Drop
+                    } else {
+                        Action::Reply(ok_reply(call, &ROLE_PARAGRAPH))
+                    }
+                }
+                (p @ ("/p1" | "/p2" | "/p3" | "/p4"), "GetMatches") => {
+                    let matches = vec![(APP_BUS, ObjectPath::try_from(p).unwrap())];
+                    let reply = ok_reply(call, &matches);
+                    if p == "/p1" {
+                        Action::Reply(reply)
+                    } else {
+                        Action::Delay(Duration::from_millis(35), reply)
+                    }
+                }
+                (p @ ("/p1" | "/p2" | "/p3" | "/p4"), "GetTree") => {
+                    let mut props: HashMap<&str, Variant<'_>> = HashMap::new();
+                    props.insert("Name", Variant::new(p));
+                    props.insert("Description", Variant::new(""));
+                    props.insert("ChildCount", Variant::new(0i32));
+                    let tree = vec![((APP_BUS, ObjectPath::try_from(p).unwrap()), props)];
+                    let reply = ok_reply(call, &tree);
+                    if p == "/p1" {
+                        Action::Reply(reply)
+                    } else {
+                        Action::Delay(Duration::from_millis(35), reply)
+                    }
+                }
+                _ => Action::Reply(default_field_reply(call, &[])),
+            }
+        });
+
+        let mut walk = Walk::new(harness.client.clone(), None, 1000, Duration::from_secs(10))
+            .by_subtrees();
+        walk.start("/doc", Vec::new());
+        zbus::block_on(async {
+            while walk.step().await {}
+        });
+
+        assert_eq!(walk.timeouts, 1);
+        for p in ["/doc", "/p1", "/p2", "/p3", "/p4"] {
+            assert!(walk.objs[p].complete(), "{p} should be complete");
+        }
+        assert_eq!(walk.objs["/p1"].role, ROLE_PARAGRAPH);
+        assert_eq!(walk.objs["/p4"].role, ROLE_PARAGRAPH);
+
+        let obs = observed.lock().unwrap();
+        let retry_idx = obs
+            .iter()
+            .enumerate()
+            .filter(|(_, (p, m))| p == "/p1" && m == "GetRole")
+            .map(|(idx, _)| idx)
+            .nth(1)
+            .expect("expected /p1 GetRole retry");
+
+        for needed in [
+            ("/p2", "GetMatches"),
+            ("/p2", "GetTree"),
+            ("/p2", "GetRole"),
+            ("/p3", "GetMatches"),
+            ("/p3", "GetTree"),
+            ("/p3", "GetRole"),
+            ("/p4", "GetMatches"),
+            ("/p4", "GetTree"),
+            ("/p4", "GetRole"),
+            ("/p4", "GetState"),
+        ] {
+            let idx = obs
+                .iter()
+                .position(|(p, m)| p == needed.0 && m == needed.1)
+                .unwrap_or_else(|| panic!("missing {needed:?} in {obs:?}"));
+            assert!(
+                retry_idx > idx,
+                "retry (/p1, GetRole) at {retry_idx} ran before {needed:?} at {idx}: {obs:?}"
+            );
+        }
+    }
 }

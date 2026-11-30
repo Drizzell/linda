@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use mirror::consts::ROOT_PATH;
@@ -107,11 +107,26 @@ async fn serve(
     address: String,
     calls: Arc<AtomicUsize>,
     close_after: Option<usize>,
+    stall_walk: bool,
 ) {
     let mut stream = MessageStream::from(&conn);
     while let Some(Ok(call)) = stream.next().await {
         if call.message_type() != Type::MethodCall {
             continue;
+        }
+        if stall_walk {
+            let header = call.header();
+            let path = header.path().map(|p| p.as_str()).unwrap_or("");
+            let member = header.member().map(|m| m.as_str()).unwrap_or("");
+            if path == DOC
+                && matches!(
+                    member,
+                    "GetChildren" | "GetRole" | "GetState" | "GetInterfaces"
+                )
+            {
+                calls.fetch_add(1, Ordering::SeqCst);
+                continue;
+            }
         }
         let _ = conn.send(&answer(&call, &me, &address)).await;
         if close_after.is_some_and(|n| calls.fetch_add(1, Ordering::SeqCst) + 1 >= n) {
@@ -130,11 +145,13 @@ enum Server {
     Refused,
     /// A server that answers this many calls and then closes.
     ClosesAfter(usize),
+    /// Offers no P2P server (uses the 10-second bus timeout) and stalls walk calls on /doc.
+    StallsOnBus,
 }
 
 struct Fake {
     bus_name: String,
-    /// Calls the server answered, and the connections it took.
+    /// Calls the server answered (or stalled walk calls for StallsOnBus), and the connections it took.
     p2p_calls: Arc<AtomicUsize>,
     p2p_connections: Arc<AtomicUsize>,
 }
@@ -150,9 +167,14 @@ fn start(name: &str, server: Server) -> Fake {
     let p2p_calls = Arc::new(AtomicUsize::new(0));
     let p2p_connections = Arc::new(AtomicUsize::new(0));
     let socket = scratch(name).join("socket");
-    let address = format!("unix:path={}", socket.display());
+    let stall_walk = matches!(server, Server::StallsOnBus);
+    let address = if stall_walk {
+        String::new()
+    } else {
+        format!("unix:path={}", socket.display())
+    };
     match server {
-        Server::Missing => {}
+        Server::Missing | Server::StallsOnBus => {}
         Server::Refused => drop(UnixListener::bind(&socket).unwrap()),
         Server::ClosesAfter(n) => {
             let listener = UnixListener::bind(&socket).unwrap();
@@ -174,7 +196,7 @@ fn start(name: &str, server: Server) -> Fake {
                             // Object references carry the application's name on the bus, which this
                             // connection does not know; the bus side tells it below.
                             let me = std::fs::read_to_string(socket_name(&address)).unwrap();
-                            serve(conn, me, address, calls, Some(n)).await
+                            serve(conn, me, address, calls, Some(n), false).await
                         })
                     });
                 }
@@ -183,6 +205,11 @@ fn start(name: &str, server: Server) -> Fake {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let bus_address = address.clone();
+    let bus_calls = if stall_walk {
+        p2p_calls.clone()
+    } else {
+        Arc::new(AtomicUsize::new(0))
+    };
     std::thread::spawn(move || {
         zbus::block_on(async move {
             let found = discovery::find_bus_address(timeouts()).await.unwrap();
@@ -190,9 +217,11 @@ fn start(name: &str, server: Server) -> Fake {
                 .await
                 .unwrap();
             let me = bus.unique_name().unwrap().to_string();
-            std::fs::write(socket_name(&bus_address), &me).unwrap();
+            if !bus_address.is_empty() {
+                std::fs::write(socket_name(&bus_address), &me).unwrap();
+            }
             tx.send(me.clone()).unwrap();
-            serve(bus, me, bus_address, Arc::new(AtomicUsize::new(0)), None).await
+            serve(bus, me, bus_address, bus_calls, None, stall_walk).await
         })
     });
     let bus_name = rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -257,8 +286,42 @@ fn assert_read_over_the_bus(fake: &Fake, why: &str) {
     assert_eq!(fake.p2p_connections.load(Ordering::SeqCst), connections);
 }
 
+static FFI_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn render_raw(bus_name: &str) -> (i32, String, Value) {
+    let bus = CString::new(bus_name).unwrap();
+    let doc = CString::new(DOC).unwrap();
+    let mut stream = std::ptr::null_mut();
+    let mut length = 0usize;
+    let mut info = std::ptr::null_mut();
+    let ok = unsafe {
+        crate::bre_vbuf_render(
+            bus.as_ptr(),
+            doc.as_ptr(),
+            1,
+            0,
+            &mut stream,
+            &mut length,
+            &mut info,
+        )
+    };
+    let details: Value =
+        serde_json::from_str(&unsafe { CStr::from_ptr(info) }.to_string_lossy()).unwrap();
+    let text = if ok == 1 {
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(stream, length) })
+    } else {
+        String::new()
+    };
+    unsafe {
+        crate::bre_vbuf_free_stream(stream, length);
+        crate::bre_vbuf_free_str(info);
+    }
+    (ok, text, details)
+}
+
 #[test]
 fn a_server_of_its_own_that_cannot_be_used_leaves_the_application_on_the_bus() {
+    let _guard = crate::lock_recover(&FFI_TEST_LOCK);
     rig();
     let missing = start("missing", Server::Missing);
     assert_read_over_the_bus(&missing, "No such file or directory");
@@ -270,4 +333,51 @@ fn a_server_of_its_own_that_cannot_be_used_leaves_the_application_on_the_bus() {
     assert_eq!(closing.p2p_connections.load(Ordering::SeqCst), 1);
     assert!(closing.p2p_calls.load(Ordering::SeqCst) >= 6);
     crate::bre_vbuf_shutdown();
+}
+
+#[test]
+fn unwatching_mid_hung_walk_aborts_render_immediately_over_ffi() {
+    let _guard = crate::lock_recover(&FFI_TEST_LOCK);
+    rig();
+    let stalling = start("stalling", Server::StallsOnBus);
+    let bus_for_worker = stalling.bus_name.clone();
+    let worker = std::thread::spawn(move || render_raw(&bus_for_worker));
+
+    let wait_start = Instant::now();
+    while stalling.p2p_calls.load(Ordering::SeqCst) < 4 {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "walk never parked all window slots on stalling fake application"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let t_cancel = Instant::now();
+    let bus_c = CString::new(stalling.bus_name.as_str()).unwrap();
+    let doc_c = CString::new(DOC).unwrap();
+    unsafe { crate::bre_vbuf_unwatch(bus_c.as_ptr(), doc_c.as_ptr()) };
+
+    let (ok, text, info) = worker.join().unwrap();
+    let cancel_elapsed = t_cancel.elapsed();
+    assert_eq!(ok, 0, "aborted render must return 0: {info}");
+    assert!(text.is_empty());
+    assert_eq!(info["error"], "unwatched", "{info}");
+    assert!(
+        cancel_elapsed < Duration::from_millis(500),
+        "FFI unwatch took {cancel_elapsed:?} to abort a 10s bus RPC"
+    );
+
+    // The engine remains healthy for subsequent renders and shuts down cleanly.
+    let healthy = start("healthy-after-unwatch", Server::Missing);
+    let (ok, text, info) = render_raw(&healthy.bus_name);
+    assert_eq!(ok, 1, "{info}");
+    assert!(text.contains(TEXT), "{text:?}");
+
+    let t_shutdown = Instant::now();
+    crate::bre_vbuf_shutdown();
+    assert!(
+        t_shutdown.elapsed() < Duration::from_secs(1),
+        "shutdown took {:?}",
+        t_shutdown.elapsed()
+    );
 }

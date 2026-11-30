@@ -9,12 +9,13 @@ use std::future::poll_fn;
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::task::Poll;
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
-use futures_util::future::LocalBoxFuture;
+use futures_util::future::{Either, LocalBoxFuture, select};
 use futures_util::stream::{FuturesUnordered, SelectAll, StreamExt};
 use mirror::client::{Client, Transport};
 use mirror::consts::{IFACE_ACCESSIBLE, IFACE_PROPERTIES, ROOT_PATH};
@@ -66,8 +67,12 @@ const FIRST_PART_OBJECTS: usize = 2_000;
 const FULL_RELOAD_OBJECTS: usize = FIRST_PART_OBJECTS;
 const FIRST_PART_TIME: Duration = Duration::from_millis(300);
 const MAX_OBJECTS: usize = 500_000;
-const MAX_WALK_TIME: Duration = Duration::from_secs(120);
+pub(crate) const MAX_WALK_TIME: Duration = Duration::from_secs(120);
 const SIGNAL_QUEUE: usize = 1 << 20;
+/// Upper bound on queued inbox requests drained during a single Wake::Request turn so back-to-back
+/// control sequences (such as Render followed immediately by Unwatch or a superseding Render)
+/// apply in strict FIFO order before newly-pushed tasks issue RPCs, without starving signals/tasks.
+const MAX_INBOX_BURST: usize = 32;
 
 /// Calls over the bus: activation can take a second and more on a large page.
 fn bus_timeouts() -> Timeouts {
@@ -144,6 +149,8 @@ struct Pending {
     load_complete: bool,
     /// The first few signals behind the next update, for its info.
     why: Vec<String>,
+    /// Wakes an in-flight or_cancel wait immediately when this document is unwatched or superseded.
+    cancel_waker: Option<Waker>,
 }
 
 struct Doc {
@@ -155,6 +162,8 @@ struct Doc {
     url: RefCell<String>,
     objs: Rc<RefCell<HashMap<String, Obj>>>,
     p: RefCell<Pending>,
+    /// Set by bre_vbuf_render when the caller gives up waiting (timeout or shutdown).
+    cancel: Arc<AtomicBool>,
 }
 
 struct State {
@@ -174,6 +183,80 @@ fn reply_error(reply: &mpsc::Sender<RenderReply>, mut info: Map<String, Value>, 
         stream: None,
         info: Value::Object(info).to_string(),
     });
+}
+
+fn mark_unwatched(d: &Doc) {
+    let waker = {
+        let mut p = d.p.borrow_mut();
+        p.unwatched = true;
+        p.cancel_waker.take()
+    };
+    if let Some(w) = waker {
+        w.wake();
+    }
+}
+
+fn is_aborted(st: &State, d: &Rc<Doc>) -> bool {
+    d.p.borrow().unwatched || !st.is_current(d) || d.cancel.load(Ordering::Acquire)
+}
+
+async fn cancelled(st: &State, d: &Rc<Doc>) {
+    poll_fn(|cx| {
+        if is_aborted(st, d) {
+            return Poll::Ready(());
+        }
+        d.p.borrow_mut().cancel_waker = Some(cx.waker().clone());
+        Poll::Pending
+    })
+    .await
+}
+
+async fn or_cancel<F: std::future::Future>(
+    st: &State,
+    d: &Rc<Doc>,
+    fut: F,
+) -> Option<F::Output> {
+    if is_aborted(st, d) {
+        return None;
+    }
+    let fut = std::pin::pin!(fut);
+    let cancel = std::pin::pin!(cancelled(st, d));
+    let out = match select(fut, cancel).await {
+        Either::Left((val, _)) => (!is_aborted(st, d)).then_some(val),
+        Either::Right(((), _)) => None,
+    };
+    d.p.borrow_mut().cancel_waker = None;
+    out
+}
+
+fn abort_render(
+    st: &State,
+    d: &Rc<Doc>,
+    first_sent: bool,
+    reply: &mpsc::Sender<RenderReply>,
+    info: Map<String, Value>,
+) {
+    let timed_out = d.cancel.load(Ordering::Acquire);
+    st.drop_doc(d);
+    {
+        let mut p = d.p.borrow_mut();
+        p.walking = false;
+        p.early.clear();
+        p.invalid.clear();
+        p.load_complete = false;
+        p.url_check = false;
+        p.since = None;
+        p.why.clear();
+        p.cancel_waker = None;
+    }
+    if !first_sent {
+        let reason = if timed_out {
+            "render timed out"
+        } else {
+            "unwatched"
+        };
+        reply_error(reply, info, reason.into());
+    }
 }
 
 impl State {
@@ -315,16 +398,18 @@ impl State {
     }
 
     fn is_current(&self, d: &Rc<Doc>) -> bool {
-        self.doc(&d.bus, &d.root).is_some_and(|c| Rc::ptr_eq(&c, d))
+        self.docs.borrow().values().any(|c| Rc::ptr_eq(c, d))
     }
 
     fn drop_doc(&self, d: &Rc<Doc>) {
-        d.p.borrow_mut().unwatched = true;
-        let key = (d.bus.clone(), d.root.clone());
-        let mut docs = self.docs.borrow_mut();
-        if docs.get(&key).is_some_and(|c| Rc::ptr_eq(c, d)) {
-            docs.remove(&key);
+        {
+            let key = (d.bus.clone(), d.root.clone());
+            let mut docs = self.docs.borrow_mut();
+            if docs.get(&key).is_some_and(|c| Rc::ptr_eq(c, d)) {
+                docs.remove(&key);
+            }
         }
+        mark_unwatched(d);
     }
 
     fn emit(
@@ -526,6 +611,19 @@ impl State {
 
     fn unwatch(&self, bus: &str, doc: &str) {
         if let Some(d) = self.doc(bus, doc) {
+            self.drop_doc(&d);
+        }
+    }
+
+    fn drop_cancelled(&self) {
+        let cancelled: Vec<Rc<Doc>> = self
+            .docs
+            .borrow()
+            .values()
+            .filter(|d| d.cancel.load(Ordering::Acquire))
+            .cloned()
+            .collect();
+        for d in cancelled {
             self.drop_doc(&d);
         }
     }
@@ -757,21 +855,19 @@ fn render_whole(
     (r.out, r.nodes, r.marks)
 }
 
-async fn render_task(
-    st: Rc<State>,
+fn begin_render(
+    st: &State,
     bus: String,
     root: String,
     handle: i32,
     flags: u32,
-    reply: mpsc::Sender<RenderReply>,
-) {
-    let t0 = Instant::now();
-    let mut info = Map::new();
-    let progressive = flags & 1 != 0;
-    let app = match st.app(&bus, &root, &mut info).await {
-        Ok(a) => a,
-        Err(e) => return reply_error(&reply, info, e),
-    };
+    cancel: Arc<AtomicBool>,
+    reply: &mpsc::Sender<RenderReply>,
+) -> Option<Rc<Doc>> {
+    if cancel.load(Ordering::Acquire) {
+        reply_error(reply, Map::new(), "render timed out".into());
+        return None;
+    }
     let d = Rc::new(Doc {
         bus: bus.clone(),
         root: root.clone(),
@@ -784,27 +880,72 @@ async fn render_task(
             walking: true,
             ..Pending::default()
         }),
+        cancel,
     });
-    if let Some(old) = st
-        .docs
-        .borrow_mut()
-        .insert((bus.clone(), root.clone()), d.clone())
-    {
-        old.p.borrow_mut().unwatched = true;
+    let replaced = st.docs.borrow_mut().insert((bus, root), d.clone());
+    if let Some(old) = replaced {
+        mark_unwatched(&old);
     }
+    Some(d)
+}
+
+async fn render_doc(
+    st: Rc<State>,
+    d: Rc<Doc>,
+    progressive: bool,
+    reply: mpsc::Sender<RenderReply>,
+) {
+    let t0 = Instant::now();
+    let mut info = Map::new();
+    if is_aborted(&st, &d) {
+        abort_render(&st, &d, false, &reply, info);
+        return;
+    }
+    let app = match or_cancel(&st, &d, st.app(&d.bus, &d.root, &mut info)).await {
+        Some(Ok(a)) => a,
+        Some(Err(e)) => {
+            st.drop_doc(&d);
+            {
+                let mut p = d.p.borrow_mut();
+                p.walking = false;
+                p.early.clear();
+                p.cancel_waker = None;
+            }
+            return reply_error(&reply, info, e);
+        }
+        None => {
+            abort_render(&st, &d, false, &reply, info);
+            return;
+        }
+    };
     let mut first_sent = false;
     let (client, mut walk, calls_before, t_walk) = loop {
+        if is_aborted(&st, &d) {
+            abort_render(&st, &d, first_sent, &reply, info);
+            return;
+        }
         let client = app.client();
         if !app.primed.get() {
             let t = Instant::now();
-            info.insert("primeCalls".into(), prime(&client, &root).await.into());
+            let Some(calls) = or_cancel(&st, &d, prime(&client, &d.root)).await else {
+                abort_render(&st, &d, first_sent, &reply, info);
+                return;
+            };
+            info.insert("primeCalls".into(), calls.into());
             info.insert("primeSeconds".into(), t.elapsed().as_secs_f64().into());
             app.primed.set(true);
         }
-        let url = doc_url(&client, &root).await;
+        let Some(url) = or_cancel(&st, &d, doc_url(&client, &d.root)).await else {
+            abort_render(&st, &d, first_sent, &reply, info);
+            return;
+        };
         *d.url.borrow_mut() = url.clone();
         info.insert("docURL".into(), url.into());
-        *d.frame.borrow_mut() = parent_of(&client, &root).await;
+        let Some(frame) = or_cancel(&st, &d, parent_of(&client, &d.root)).await else {
+            abort_render(&st, &d, first_sent, &reply, info);
+            return;
+        };
+        *d.frame.borrow_mut() = frame;
 
         let calls_before = client.counters().calls;
         let t_walk = Instant::now();
@@ -813,51 +954,75 @@ async fn render_task(
         if std::env::var("LINDA_VBUF_WALK").as_deref() != Ok("objects") {
             walk = walk.by_subtrees();
         }
-        walk.start(&root, Vec::new());
-        while walk.step().await {
+        walk.start(&d.root, Vec::new());
+        while let Some(more) = or_cancel(&st, &d, walk.step()).await {
+            if !more {
+                break;
+            }
             if progressive
                 && !first_sent
                 && client.lost().is_none()
-                && (walk.complete >= FIRST_PART_OBJECTS
-                    || (t_walk.elapsed() >= FIRST_PART_TIME
-                        && walk.objs.get(&root).is_some_and(Obj::complete)))
+                && walk.objs.get(&d.root).is_some_and(Obj::complete)
+                && (walk.complete >= FIRST_PART_OBJECTS || t_walk.elapsed() >= FIRST_PART_TIME)
             {
-                let (out, nodes, _) = render_whole(&walk.objs, &root, handle, true);
+                let (out, nodes, _) = render_whole(&walk.objs, &d.root, d.handle, true);
                 let mut part = info.clone();
                 app.take_note(&mut part);
                 part.insert("complete".into(), false.into());
-                part.insert("busy".into(), busy(&walk.objs, &root).into());
+                part.insert("busy".into(), busy(&walk.objs, &d.root).into());
                 part.insert("objects".into(), nodes.into());
                 part.insert("seconds".into(), t0.elapsed().as_secs_f64().into());
-                let _ = reply.send(RenderReply {
-                    stream: Some(out),
-                    info: Value::Object(part).to_string(),
-                });
+                if reply
+                    .send(RenderReply {
+                        stream: Some(out),
+                        info: Value::Object(part).to_string(),
+                    })
+                    .is_err()
+                {
+                    abort_render(&st, &d, true, &reply, Map::new());
+                    return;
+                }
                 first_sent = true;
             }
+        }
+        if is_aborted(&st, &d) {
+            abort_render(&st, &d, first_sent, &reply, info);
+            return;
         }
         // What the walk found after its connection went is holes, not the document: it is walked
         // again over the bus, and a top already sent is replaced whole when that walk is done.
         if client.transport == Transport::PeerToPeer
             && let Some(lost) = client.lost()
-            && st
-                .fall_back(
+        {
+            let Some(fb) = or_cancel(
+                &st,
+                &d,
+                st.fall_back(
                     &app,
                     &client,
                     format!("its peer-to-peer connection was lost during a render: {lost}"),
-                )
-                .await
-                .is_ok()
-        {
-            continue;
+                ),
+            )
+            .await
+            else {
+                abort_render(&st, &d, first_sent, &reply, info);
+                return;
+            };
+            if fb.is_ok() {
+                continue;
+            }
         }
         break (client, walk, calls_before, t_walk);
     };
-    if !d.p.borrow().unwatched
+    if !is_aborted(&st, &d)
         && !app.actions_primed.get()
         && let Some(link) = walk.first_link.clone()
     {
-        app.actions_primed.set(prime_actions(&client, &link).await);
+        let Some(primed) = or_cancel(&st, &d, prime_actions(&client, &link)).await else {
+            abort_render(&st, &d, first_sent, &reply, info);
+            return;
+        };
+        app.actions_primed.set(primed);
     }
     info.insert("walkSeconds".into(), t_walk.elapsed().as_secs_f64().into());
     info.insert(
@@ -876,13 +1041,21 @@ async fn render_task(
         ]),
     );
     info.insert("documentObjects".into(), walk.objs.len().into());
-    let still_busy = match busy_now(&client, &root).await {
+    let Some(busy_live) = or_cancel(&st, &d, busy_now(&client, &d.root)).await else {
+        abort_render(&st, &d, first_sent, &reply, info);
+        return;
+    };
+    let still_busy = match busy_live {
         Some(b) => b,
-        None => busy(&walk.objs, &root),
+        None => busy(&walk.objs, &d.root),
     } || d.p.borrow().load_complete;
     info.insert("busy".into(), still_busy.into());
     let t_render = Instant::now();
-    let (out, nodes, marks) = render_whole(&walk.objs, &root, handle, false);
+    let (out, nodes, marks) = render_whole(&walk.objs, &d.root, d.handle, false);
+    if is_aborted(&st, &d) {
+        abort_render(&st, &d, first_sent, &reply, info);
+        return;
+    }
     info.insert(
         "renderSeconds".into(),
         t_render.elapsed().as_secs_f64().into(),
@@ -896,32 +1069,58 @@ async fn render_task(
         apply_marks(&mut objs, marks, true);
     }
     if first_sent {
-        if st.is_current(&d) {
+        if !is_aborted(&st, &d) {
             let mut stream = vec![b'S' as u16];
             stream.extend(
-                format!("{handle},{};", crate::render::id_of(&root).unwrap_or(0)).encode_utf16(),
+                format!("{},{};", d.handle, crate::render::id_of(&d.root).unwrap_or(0))
+                    .encode_utf16(),
             );
             stream.extend(out);
             app.take_note(&mut info);
-            st.emit(&bus, &root, &["complete"], Some(stream), info);
+            st.emit(&d.bus, &d.root, &["complete"], Some(stream), info);
+        } else {
+            abort_render(&st, &d, true, &reply, Map::new());
+            return;
         }
     } else {
         app.take_note(&mut info);
-        let _ = reply.send(RenderReply {
-            stream: Some(out),
-            info: Value::Object(info).to_string(),
-        });
+        if reply
+            .send(RenderReply {
+                stream: Some(out),
+                info: Value::Object(info).to_string(),
+            })
+            .is_err()
+        {
+            abort_render(&st, &d, true, &reply, Map::new());
+            return;
+        }
     }
     let early = {
         let mut p = d.p.borrow_mut();
         p.walking = false;
+        p.cancel_waker = None;
         std::mem::take(&mut p.early)
     };
     let mut seen = HashSet::new();
     for (path, why) in early {
         if seen.insert(path.clone()) {
-            st.invalidate(&bus, &path, &why);
+            st.invalidate(&d.bus, &path, &why);
         }
+    }
+}
+
+#[cfg(test)]
+async fn render_task(
+    st: Rc<State>,
+    bus: String,
+    root: String,
+    handle: i32,
+    flags: u32,
+    cancel: Arc<AtomicBool>,
+    reply: mpsc::Sender<RenderReply>,
+) {
+    if let Some(d) = begin_render(&st, bus, root, handle, flags, cancel, &reply) {
+        render_doc(st, d, flags & 1 != 0, reply).await;
     }
 }
 
@@ -1038,14 +1237,21 @@ async fn full_rewalk(
     d: &Rc<Doc>,
     info: &mut Map<String, Value>,
 ) -> FullRewalk {
+    if is_aborted(st, d) {
+        return FullRewalk::Unwatched;
+    }
     let client = app.client();
     let mut walk = Walk::new(client.clone(), None, MAX_OBJECTS, MAX_WALK_TIME);
     if std::env::var("LINDA_VBUF_WALK").as_deref() != Ok("objects") {
         walk = walk.by_subtrees();
     }
     walk.start(&d.root, Vec::new());
-    while walk.step().await {}
-    if d.p.borrow().unwatched || !st.is_current(d) {
+    while let Some(more) = or_cancel(st, d, walk.step()).await {
+        if !more {
+            break;
+        }
+    }
+    if is_aborted(st, d) {
         return FullRewalk::Unwatched;
     }
     if client.transport == Transport::PeerToPeer
@@ -1103,6 +1309,10 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
             std::mem::take(&mut p.why),
         )
     };
+    if is_aborted(&st, &d) {
+        end_update(&st, &d);
+        return;
+    }
     let Some(app) = st.apps.borrow().get(&d.bus).cloned() else {
         end_update(&st, &d);
         return;
@@ -1124,7 +1334,11 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
                 return;
             }
             FullRewalk::Lost(client, why) => {
-                if st.fall_back(&app, &client, why).await.is_ok() {
+                if or_cancel(&st, &d, st.fall_back(&app, &client, why))
+                    .await
+                    .is_some_and(|r| r.is_ok())
+                    && !is_aborted(&st, &d)
+                {
                     let mut p = d.p.borrow_mut();
                     p.load_complete = true;
                     p.invalid.extend(invalid);
@@ -1154,8 +1368,12 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
             for t in &targets {
                 walk.start(t, Vec::new());
             }
-            while walk.step().await {}
-            if d.p.borrow().unwatched || !st.is_current(&d) {
+            while let Some(more) = or_cancel(&st, &d, walk.step()).await {
+                if !more {
+                    break;
+                }
+            }
+            if is_aborted(&st, &d) {
                 end_update(&st, &d);
                 return;
             }
@@ -1165,7 +1383,11 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
                 && let Some(lost) = client.lost()
             {
                 let why = format!("its peer-to-peer connection was lost during an update: {lost}");
-                if st.fall_back(&app, &client, why).await.is_ok() {
+                if or_cancel(&st, &d, st.fall_back(&app, &client, why))
+                    .await
+                    .is_some_and(|r| r.is_ok())
+                    && !is_aborted(&st, &d)
+                {
                     let mut p = d.p.borrow_mut();
                     p.load_complete |= load_complete;
                     p.invalid.extend(invalid);
@@ -1229,8 +1451,11 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
         }
     }
     if url_check || stream.is_some() {
-        let url = doc_url(&app.client(), &d.root).await;
-        if d.p.borrow().unwatched || !st.is_current(&d) {
+        let Some(url) = or_cancel(&st, &d, doc_url(&app.client(), &d.root)).await else {
+            end_update(&st, &d);
+            return;
+        };
+        if is_aborted(&st, &d) {
             end_update(&st, &d);
             return;
         }
@@ -1251,7 +1476,11 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
                     }
                     FullRewalk::Lost(client, why) => {
                         *d.url.borrow_mut() = old_url;
-                        if st.fall_back(&app, &client, why).await.is_ok() {
+                        if or_cancel(&st, &d, st.fall_back(&app, &client, why))
+                            .await
+                            .is_some_and(|r| r.is_ok())
+                            && !is_aborted(&st, &d)
+                        {
                             let mut p = d.p.borrow_mut();
                             p.url_check = true;
                             p.why.extend(signals);
@@ -1266,7 +1495,7 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
     }
     info.insert("seconds".into(), t0.elapsed().as_secs_f64().into());
     info.insert("signals".into(), json!(signals));
-    if (stream.is_some() || !events.is_empty()) && st.is_current(&d) {
+    if (stream.is_some() || !events.is_empty()) && !is_aborted(&st, &d) {
         app.take_note(&mut info);
         st.emit(&d.bus, &d.root, &events, stream, info);
     }
@@ -1275,9 +1504,20 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
 
 /// Ends an update: the changes that came while it walked are looked at now that its objects are in.
 fn end_update(st: &State, d: &Rc<Doc>) {
+    let aborted = is_aborted(st, d);
     let early = {
         let mut p = d.p.borrow_mut();
         p.updating = false;
+        p.cancel_waker = None;
+        if aborted {
+            p.early.clear();
+            p.invalid.clear();
+            p.load_complete = false;
+            p.url_check = false;
+            p.since = None;
+            p.why.clear();
+            return;
+        }
         std::mem::take(&mut p.early)
     };
     let mut seen = HashSet::new();
@@ -1294,6 +1534,37 @@ enum Wake {
     Nothing,
 }
 
+fn dispatch_request(
+    st: &Rc<State>,
+    tasks: &mut FuturesUnordered<LocalBoxFuture<'static, ()>>,
+    request: Request,
+) -> bool {
+    match request {
+        Request::Render {
+            bus,
+            doc,
+            handle,
+            flags,
+            cancel,
+            reply,
+        } => {
+            if let Some(d) = begin_render(st, bus, doc, handle, flags, cancel, &reply) {
+                tasks.push(Box::pin(render_doc(st.clone(), d, flags & 1 != 0, reply)));
+            }
+            true
+        }
+        Request::Unwatch { bus, doc } => {
+            st.unwatch(&bus, &doc);
+            true
+        }
+        Request::CancelRender => {
+            st.drop_cancelled();
+            true
+        }
+        Request::Shutdown => false,
+    }
+}
+
 pub async fn run(inbox: Arc<Inbox>, shared: Arc<Shared>) {
     let st = Rc::new(State {
         shared,
@@ -1305,11 +1576,15 @@ pub async fn run(inbox: Arc<Inbox>, shared: Arc<Shared>) {
         new_streams: RefCell::new(Vec::new()),
         spawned: RefCell::new(Vec::new()),
     });
+    run_with_state(st, inbox).await;
+}
+
+async fn run_with_state(st: Rc<State>, inbox: Arc<Inbox>) {
     let mut tasks: FuturesUnordered<LocalBoxFuture<'static, ()>> = FuturesUnordered::new();
     let mut signals: SelectAll<MessageStream> = SelectAll::new();
     let mut timer: Option<(Instant, LocalBoxFuture<'static, ()>)> = None;
     let mut turn = 0usize;
-    loop {
+    'run: loop {
         for s in st.new_streams.borrow_mut().drain(..) {
             signals.push(s);
         }
@@ -1366,22 +1641,19 @@ pub async fn run(inbox: Arc<Inbox>, shared: Arc<Shared>) {
         })
         .await;
         match wake {
-            Wake::Request(Request::Render {
-                bus,
-                doc,
-                handle,
-                flags,
-                reply,
-            }) => tasks.push(Box::pin(render_task(
-                st.clone(),
-                bus,
-                doc,
-                handle,
-                flags,
-                reply,
-            ))),
-            Wake::Request(Request::Unwatch { bus, doc }) => st.unwatch(&bus, &doc),
-            Wake::Request(Request::Shutdown) => break,
+            Wake::Request(r) => {
+                if !dispatch_request(&st, &mut tasks, r) {
+                    break 'run;
+                }
+                for _ in 0..MAX_INBOX_BURST {
+                    let Some(next) = inbox.try_recv() else {
+                        break;
+                    };
+                    if !dispatch_request(&st, &mut tasks, next) {
+                        break 'run;
+                    }
+                }
+            }
             Wake::Signal(m) => st.on_signal(&m),
             Wake::Nothing => {}
         }
@@ -1498,6 +1770,7 @@ mod tests {
                 walking: true,
                 ..Pending::default()
             }),
+            cancel: Arc::new(AtomicBool::new(false)),
         });
         st.docs
             .borrow_mut()
@@ -1619,6 +1892,7 @@ mod tests {
             url: RefCell::new(String::new()),
             objs: Rc::new(RefCell::new(objs)),
             p: RefCell::new(Pending::default()),
+            cancel: Arc::new(AtomicBool::new(false)),
         });
         st.docs
             .borrow_mut()
@@ -1643,5 +1917,1109 @@ mod tests {
         assert!(st.is_structural_negative_children_change(&make("remove:system", "/img")));
         assert!(!st.is_structural_negative_children_change(&make("add", "/section")));
         assert!(!st.is_structural_negative_children_change(&make("remove", "/unknown")));
+    }
+
+    const FAKE_BUS: &str = ":1.cancel";
+    const ROLE_DOCUMENT_WEB: u32 = 95;
+    const ROLE_PARAGRAPH: u32 = 73;
+
+    struct FakeP2pApp {
+        st: Rc<State>,
+        app: Rc<App>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        all_calls: Arc<std::sync::atomic::AtomicUsize>,
+        server: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for FakeP2pApp {
+        fn drop(&mut self) {
+            let conn = self.app.client().conn.clone();
+            let _ = zbus::block_on(conn.close());
+            if let Some(h) = self.server.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn fake_p2p_app(
+        child_count: usize,
+        reply_delay: Duration,
+        stall_walk: bool,
+        method_timeout: Duration,
+    ) -> FakeP2pApp {
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicUsize;
+        use zbus::{Guid, ObjectPath, Variant};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let all_calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = calls.clone();
+        let server_all_calls = all_calls.clone();
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+
+        let server = std::thread::spawn(move || {
+            zbus::block_on(async move {
+                let Ok(conn) = zbus::connection::Builder::unix_stream(server_sock)
+                    .server(Guid::generate())
+                    .p2p()
+                    .build()
+                    .await
+                else {
+                    return;
+                };
+                let mut stream = MessageStream::from(&conn);
+                let mut delayed: FuturesUnordered<LocalBoxFuture<'static, ()>> =
+                    FuturesUnordered::new();
+                let children: Vec<String> = (0..child_count)
+                    .map(|i| format!("/doc/p{i}"))
+                    .collect();
+
+                loop {
+                    enum Ev {
+                        Msg(Option<zbus::Result<Message>>),
+                        DelayedDone,
+                    }
+                    let ev = poll_fn(|cx| {
+                        if let Poll::Ready(Some(())) = delayed.poll_next_unpin(cx) {
+                            return Poll::Ready(Ev::DelayedDone);
+                        }
+                        if let Poll::Ready(item) = stream.poll_next_unpin(cx) {
+                            return Poll::Ready(Ev::Msg(item));
+                        }
+                        Poll::Pending
+                    })
+                    .await;
+                    match ev {
+                        Ev::DelayedDone => {}
+                        Ev::Msg(Some(Ok(call))) => {
+                            if call.message_type() != Type::MethodCall {
+                                continue;
+                            }
+                            server_all_calls.fetch_add(1, Ordering::SeqCst);
+                            let header = call.header();
+                            let path = header.path().map(|p| p.to_string()).unwrap_or_default();
+                            let member =
+                                header.member().map(|m| m.to_string()).unwrap_or_default();
+                            let iface = header
+                                .interface()
+                                .map(|i| i.to_string())
+                                .unwrap_or_default();
+
+                            // Let pre-walk doc_url/parent_of succeed fast even in stall_walk mode
+                            // so the stall specifically occurs inside walk.step().await.
+                            let is_pre_walk = (iface == IFACE_DOCUMENT
+                                && member == "GetAttributes")
+                                || (member == "Get"
+                                    && call
+                                        .body()
+                                        .deserialize::<(String, String)>()
+                                        .is_ok_and(|(_, p)| p == "Parent"));
+
+                            if !is_pre_walk {
+                                server_calls.fetch_add(1, Ordering::SeqCst);
+                                if stall_walk {
+                                    // Never reply: forces the walk RPC to sit pending.
+                                    continue;
+                                }
+                            }
+
+                            let reply = match (member.as_str(), path.as_str()) {
+                                ("GetAttributes", _) if iface == IFACE_DOCUMENT => {
+                                    Message::method_return(&header)
+                                        .build(&HashMap::from([("DocURL", "https://example.test/")]))
+                                        .unwrap()
+                                }
+                                ("GetAttributes", _) => Message::method_return(&header)
+                                    .build(&HashMap::from([("tag", "p")]))
+                                    .unwrap(),
+                                ("GetChildren", "/doc") => {
+                                    let kids: Vec<(&str, ObjectPath<'_>)> = children
+                                        .iter()
+                                        .map(|p| (FAKE_BUS, ObjectPath::try_from(p.as_str()).unwrap()))
+                                        .collect();
+                                    Message::method_return(&header).build(&kids).unwrap()
+                                }
+                                ("GetChildren", _) => Message::method_return(&header)
+                                    .build(&Vec::<(&str, ObjectPath<'_>)>::new())
+                                    .unwrap(),
+                                ("GetRole", "/doc") => {
+                                    Message::method_return(&header)
+                                        .build(&ROLE_DOCUMENT_WEB)
+                                        .unwrap()
+                                }
+                                ("GetRole", _) => {
+                                    Message::method_return(&header)
+                                        .build(&ROLE_PARAGRAPH)
+                                        .unwrap()
+                                }
+                                ("GetState", _) => {
+                                    Message::method_return(&header).build(&vec![0u32, 0]).unwrap()
+                                }
+                                ("GetInterfaces", _) => Message::method_return(&header)
+                                    .build(&vec!["org.a11y.atspi.Accessible"])
+                                    .unwrap(),
+                                ("Get", _) => {
+                                    let (_, prop): (String, String) =
+                                        call.body().deserialize().unwrap();
+                                    match prop.as_str() {
+                                        "Name" | "Description" => Message::method_return(&header)
+                                            .build(&Variant::new(""))
+                                            .unwrap(),
+                                        _ => Message::error(
+                                            &header,
+                                            "org.freedesktop.DBus.Error.UnknownMethod",
+                                        )
+                                        .build(&("unknown property",))
+                                        .unwrap(),
+                                    }
+                                }
+                                // Force object-by-object walk (GetMatches/GetTree unsupported).
+                                _ => Message::error(
+                                    &header,
+                                    "org.freedesktop.DBus.Error.UnknownMethod",
+                                )
+                                .build(&("unsupported",))
+                                .unwrap(),
+                            };
+
+                            if !is_pre_walk && !reply_delay.is_zero() {
+                                let c = conn.clone();
+                                delayed.push(Box::pin(async move {
+                                    if let Ok(s) = time::sleep(reply_delay) {
+                                        s.await;
+                                    }
+                                    let _ = c.send(&reply).await;
+                                }));
+                            } else {
+                                let _ = conn.send(&reply).await;
+                            }
+                        }
+                        Ev::Msg(_) => break,
+                    }
+                }
+            });
+        });
+
+        let client_conn = zbus::block_on(async move {
+            zbus::connection::Builder::unix_stream(client_sock)
+                .p2p()
+                .method_timeout(method_timeout)
+                .build()
+                .await
+                .unwrap()
+        });
+        let app = Rc::new(App {
+            client: RefCell::new(Rc::new(Client::p2p(client_conn, FAKE_BUS))),
+            name: "Fake".into(),
+            primed: Cell::new(true),
+            actions_primed: Cell::new(true),
+            note: RefCell::new(None),
+        });
+        let st = Rc::new(State {
+            shared: Arc::new(Shared::new_for_test()),
+            bus: RefCell::new(None),
+            bus_address: RefCell::new(None),
+            registered: Cell::new(true),
+            apps: RefCell::new(HashMap::from([(FAKE_BUS.to_owned(), app.clone())])),
+            docs: RefCell::new(HashMap::new()),
+            new_streams: RefCell::new(Vec::new()),
+            spawned: RefCell::new(Vec::new()),
+        });
+        FakeP2pApp {
+            st,
+            app,
+            calls,
+            all_calls,
+            server: Some(server),
+        }
+    }
+
+    fn make_test_doc(bus: &str, root: &str) -> Rc<Doc> {
+        Rc::new(Doc {
+            bus: bus.to_owned(),
+            root: root.to_owned(),
+            handle: 1,
+            reuse: false,
+            frame: RefCell::new(None),
+            url: RefCell::new(String::new()),
+            objs: Rc::new(RefCell::new(HashMap::new())),
+            p: RefCell::new(Pending::default()),
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    #[test]
+    fn render_task_aborts_mid_walk_on_unwatch() {
+        let fake = fake_p2p_app(60, Duration::from_millis(5), false, Duration::from_secs(2));
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let st = fake.st.clone();
+        let calls = fake.calls.clone();
+
+        zbus::block_on(async {
+            let render = render_task(
+                st.clone(),
+                FAKE_BUS.into(),
+                "/doc".into(),
+                1,
+                0,
+                cancel,
+                tx,
+            );
+            let trigger = async {
+                while calls.load(Ordering::SeqCst) < 15 {
+                    time::sleep(Duration::from_millis(2)).unwrap().await;
+                }
+                st.unwatch(FAKE_BUS, "/doc");
+            };
+            futures_util::future::join(render, trigger).await;
+        });
+
+        let reply = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(reply.stream.is_none());
+        let info: Value = serde_json::from_str(&reply.info).unwrap();
+        assert_eq!(info["error"], "unwatched", "{info}");
+        assert!(
+            fake.calls.load(Ordering::SeqCst) < 60,
+            "walk should have aborted early, made {} calls",
+            fake.calls.load(Ordering::SeqCst)
+        );
+        assert!(fake.st.doc(FAKE_BUS, "/doc").is_none());
+    }
+
+    #[test]
+    fn render_task_aborts_mid_walk_when_superseded() {
+        let fake = fake_p2p_app(60, Duration::from_millis(5), false, Duration::from_secs(2));
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let st = fake.st.clone();
+        let calls = fake.calls.clone();
+        let replacement = make_test_doc(FAKE_BUS, "/doc");
+        let rep = replacement.clone();
+
+        zbus::block_on(async {
+            let render = render_task(
+                st.clone(),
+                FAKE_BUS.into(),
+                "/doc".into(),
+                1,
+                0,
+                cancel,
+                tx,
+            );
+            let trigger = async {
+                while calls.load(Ordering::SeqCst) < 15 {
+                    time::sleep(Duration::from_millis(2)).unwrap().await;
+                }
+                // Replace st.docs entry WITHOUT marking old.unwatched so !st.is_current(&d) is exercised.
+                st.docs
+                    .borrow_mut()
+                    .insert((FAKE_BUS.to_owned(), "/doc".to_owned()), rep);
+            };
+            futures_util::future::join(render, trigger).await;
+        });
+
+        let reply = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(reply.stream.is_none());
+        let info: Value = serde_json::from_str(&reply.info).unwrap();
+        assert_eq!(info["error"], "unwatched", "{info}");
+        assert!(
+            fake.calls.load(Ordering::SeqCst) < 60,
+            "walk should have aborted early when superseded, made {} calls",
+            fake.calls.load(Ordering::SeqCst)
+        );
+        let current = fake.st.doc(FAKE_BUS, "/doc").expect("replacement doc must stay");
+        assert!(Rc::ptr_eq(&current, &replacement));
+    }
+
+    #[test]
+    fn render_task_aborts_mid_hung_rpc_immediately() {
+        let fake = fake_p2p_app(10, Duration::ZERO, true, Duration::from_secs(10));
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let st = fake.st.clone();
+        let calls = fake.calls.clone();
+
+        let elapsed = zbus::block_on(async {
+            let render = render_task(
+                st.clone(),
+                FAKE_BUS.into(),
+                "/doc".into(),
+                1,
+                0,
+                cancel,
+                tx,
+            );
+            let trigger = async {
+                while calls.load(Ordering::SeqCst) < 4 {
+                    time::sleep(Duration::from_millis(2)).unwrap().await;
+                }
+                let t = Instant::now();
+                st.unwatch(FAKE_BUS, "/doc");
+                t
+            };
+            let ((), t_cancel) = futures_util::future::join(render, trigger).await;
+            t_cancel.elapsed()
+        });
+
+        let reply = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(reply.stream.is_none());
+        let info: Value = serde_json::from_str(&reply.info).unwrap();
+        assert_eq!(info["error"], "unwatched", "{info}");
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "mid-RPC cancel waited too long: {elapsed:?} (method_timeout is 10s)"
+        );
+    }
+
+    #[test]
+    fn render_task_aborts_when_cancel_flag_is_set() {
+        let fake = fake_p2p_app(60, Duration::from_millis(5), false, Duration::from_secs(2));
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancel.clone();
+        let st = fake.st.clone();
+        let calls = fake.calls.clone();
+
+        zbus::block_on(async {
+            let render = render_task(
+                st.clone(),
+                FAKE_BUS.into(),
+                "/doc".into(),
+                1,
+                0,
+                cancel,
+                tx,
+            );
+            let trigger = async {
+                while calls.load(Ordering::SeqCst) < 15 {
+                    time::sleep(Duration::from_millis(2)).unwrap().await;
+                }
+                cancel_trigger.store(true, Ordering::Release);
+            };
+            futures_util::future::join(render, trigger).await;
+        });
+
+        let reply = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(reply.stream.is_none());
+        let info: Value = serde_json::from_str(&reply.info).unwrap();
+        assert_eq!(info["error"], "render timed out", "{info}");
+        assert!(fake.calls.load(Ordering::SeqCst) < 60);
+        assert!(
+            fake.st.doc(FAKE_BUS, "/doc").is_none(),
+            "timed-out doc must be removed from st.docs"
+        );
+    }
+
+    #[test]
+    fn full_rewalk_aborts_mid_walk_on_unwatch_and_when_superseded() {
+        // Case 1: unwatch mid-walk.
+        {
+            let fake = fake_p2p_app(60, Duration::from_millis(5), false, Duration::from_secs(2));
+            let d = make_test_doc(FAKE_BUS, "/doc");
+            fake.st
+                .docs
+                .borrow_mut()
+                .insert((FAKE_BUS.to_owned(), "/doc".to_owned()), d.clone());
+            let mut info = Map::new();
+            let st = fake.st.clone();
+            let app = fake.app.clone();
+            let calls = fake.calls.clone();
+
+            let res = zbus::block_on(async {
+                let walk = full_rewalk(&st, &app, &d, &mut info);
+                let trigger = async {
+                    while calls.load(Ordering::SeqCst) < 15 {
+                        time::sleep(Duration::from_millis(2)).unwrap().await;
+                    }
+                    st.unwatch(FAKE_BUS, "/doc");
+                };
+                futures_util::future::join(walk, trigger).await.0
+            });
+            assert!(matches!(res, FullRewalk::Unwatched));
+            assert!(
+                fake.calls.load(Ordering::SeqCst) < 60,
+                "full_rewalk should abort on unwatch, made {} calls",
+                fake.calls.load(Ordering::SeqCst)
+            );
+        }
+
+        // Case 2: superseded mid-walk (!st.is_current(&d) without unwatched=true).
+        {
+            let fake = fake_p2p_app(60, Duration::from_millis(5), false, Duration::from_secs(2));
+            let d = make_test_doc(FAKE_BUS, "/doc");
+            fake.st
+                .docs
+                .borrow_mut()
+                .insert((FAKE_BUS.to_owned(), "/doc".to_owned()), d.clone());
+            let mut info = Map::new();
+            let st = fake.st.clone();
+            let app = fake.app.clone();
+            let calls = fake.calls.clone();
+            let replacement = make_test_doc(FAKE_BUS, "/doc");
+
+            let res = zbus::block_on(async {
+                let walk = full_rewalk(&st, &app, &d, &mut info);
+                let trigger = async {
+                    while calls.load(Ordering::SeqCst) < 15 {
+                        time::sleep(Duration::from_millis(2)).unwrap().await;
+                    }
+                    st.docs
+                        .borrow_mut()
+                        .insert((FAKE_BUS.to_owned(), "/doc".to_owned()), replacement.clone());
+                };
+                futures_util::future::join(walk, trigger).await.0
+            });
+            assert!(matches!(res, FullRewalk::Unwatched));
+            assert!(
+                fake.calls.load(Ordering::SeqCst) < 60,
+                "full_rewalk should abort when superseded, made {} calls",
+                fake.calls.load(Ordering::SeqCst)
+            );
+        }
+    }
+
+    #[test]
+    fn update_task_partial_walk_aborts_mid_walk_on_unwatch() {
+        let fake = fake_p2p_app(60, Duration::from_millis(5), false, Duration::from_secs(2));
+        let d = make_test_doc(FAKE_BUS, "/doc");
+        d.objs.borrow_mut().insert(
+            "/doc".to_owned(),
+            Obj {
+                rendered: true,
+                ..Obj::default()
+            },
+        );
+        {
+            let mut p = d.p.borrow_mut();
+            p.invalid.insert("/doc".to_owned());
+            p.early.push(("/sibling".to_owned(), "text-changed".into()));
+        }
+        // Add a sibling doc on the same bus holding "/sibling" to verify end_update does NOT
+        // replay the aborted doc's stale p.early onto sibling documents.
+        let sibling = make_test_doc(FAKE_BUS, "/sibling");
+        sibling.objs.borrow_mut().insert(
+            "/sibling".to_owned(),
+            Obj {
+                rendered: true,
+                ..Obj::default()
+            },
+        );
+        {
+            let mut docs = fake.st.docs.borrow_mut();
+            docs.insert((FAKE_BUS.to_owned(), "/doc".to_owned()), d.clone());
+            docs.insert((FAKE_BUS.to_owned(), "/sibling".to_owned()), sibling.clone());
+        }
+
+        let st = fake.st.clone();
+        let calls = fake.calls.clone();
+        zbus::block_on(async {
+            let upd = update_task(st.clone(), d.clone());
+            let trigger = async {
+                while calls.load(Ordering::SeqCst) < 15 {
+                    time::sleep(Duration::from_millis(2)).unwrap().await;
+                }
+                st.unwatch(FAKE_BUS, "/doc");
+            };
+            futures_util::future::join(upd, trigger).await;
+        });
+
+        assert!(
+            fake.calls.load(Ordering::SeqCst) < 60,
+            "update_task partial walk should abort early, made {} calls",
+            fake.calls.load(Ordering::SeqCst)
+        );
+        assert!(!d.p.borrow().updating);
+        assert!(d.p.borrow().early.is_empty());
+        assert!(
+            sibling.p.borrow().invalid.is_empty(),
+            "aborted doc's stale early signals must not invalidate sibling docs"
+        );
+        assert_eq!(fake.st.shared.len_for_test(), 0);
+    }
+
+    #[test]
+    fn progressive_render_abort_after_first_paint_suppresses_complete_and_early_replay() {
+        let fake = fake_p2p_app(200, Duration::from_millis(5), false, Duration::from_secs(2));
+        let sibling = make_test_doc(FAKE_BUS, "/sibling");
+        sibling.objs.borrow_mut().insert(
+            "/sibling".to_owned(),
+            Obj {
+                rendered: true,
+                ..Obj::default()
+            },
+        );
+        fake.st.docs.borrow_mut().insert(
+            (FAKE_BUS.to_owned(), "/sibling".to_owned()),
+            sibling.clone(),
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let st = fake.st.clone();
+
+        let first = zbus::block_on(async {
+            let render = render_task(
+                st.clone(),
+                FAKE_BUS.into(),
+                "/doc".into(),
+                1,
+                1, // progressive
+                cancel,
+                tx,
+            );
+            let trigger = async {
+                let first = loop {
+                    if let Ok(reply) = rx.try_recv() {
+                        break reply;
+                    }
+                    time::sleep(Duration::from_millis(5)).unwrap().await;
+                };
+                if let Some(d) = st.doc(FAKE_BUS, "/doc") {
+                    d.p.borrow_mut()
+                        .early
+                        .push(("/sibling".to_owned(), "text-changed".into()));
+                }
+                st.unwatch(FAKE_BUS, "/doc");
+                first
+            };
+            let ((), first) = futures_util::future::join(render, trigger).await;
+            first
+        });
+
+        let stream = first.stream.expect("first paint should carry a stream");
+        assert!(!stream.is_empty(), "first paint stream must not be empty");
+        let info: Value = serde_json::from_str(&first.info).unwrap();
+        assert_eq!(info["complete"], false, "{info}");
+        assert!(
+            fake.calls.load(Ordering::SeqCst) < 1200,
+            "progressive walk should abort after unwatch, made {} calls",
+            fake.calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            fake.st.shared.len_for_test(),
+            0,
+            "aborted progressive render must not emit a stale complete batch"
+        );
+        assert!(
+            sibling.p.borrow().invalid.is_empty(),
+            "aborted progressive render must not replay stale early signals onto sibling docs"
+        );
+        assert!(fake.st.doc(FAKE_BUS, "/doc").is_none());
+    }
+
+    #[test]
+    fn pre_cancelled_render_does_not_evict_live_doc() {
+        let fake = fake_p2p_app(4, Duration::ZERO, false, Duration::from_secs(2));
+        let existing = make_test_doc(FAKE_BUS, "/doc");
+        fake.st.docs.borrow_mut().insert(
+            (FAKE_BUS.to_owned(), "/doc".to_owned()),
+            existing.clone(),
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(true));
+        zbus::block_on(render_task(
+            fake.st.clone(),
+            FAKE_BUS.into(),
+            "/doc".into(),
+            1,
+            0,
+            cancel,
+            tx,
+        ));
+
+        let reply = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(reply.stream.is_none());
+        let info: Value = serde_json::from_str(&reply.info).unwrap();
+        assert_eq!(info["error"], "render timed out", "{info}");
+        let current = fake.st.doc(FAKE_BUS, "/doc").expect("live doc must remain");
+        assert!(Rc::ptr_eq(&current, &existing));
+        assert!(!existing.p.borrow().unwatched);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn drop_cancelled_wakes_hung_render_without_touching_sibling() {
+        let fake = fake_p2p_app(10, Duration::ZERO, true, Duration::from_secs(10));
+        let sibling = make_test_doc(FAKE_BUS, "/sibling");
+        fake.st.docs.borrow_mut().insert(
+            (FAKE_BUS.to_owned(), "/sibling".to_owned()),
+            sibling.clone(),
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancel.clone();
+        let st = fake.st.clone();
+        let calls = fake.calls.clone();
+
+        let elapsed = zbus::block_on(async {
+            let render = render_task(
+                st.clone(),
+                FAKE_BUS.into(),
+                "/doc".into(),
+                1,
+                0,
+                cancel,
+                tx,
+            );
+            let trigger = async {
+                while calls.load(Ordering::SeqCst) < 4 {
+                    time::sleep(Duration::from_millis(2)).unwrap().await;
+                }
+                let t = Instant::now();
+                cancel_trigger.store(true, Ordering::Release);
+                st.drop_cancelled();
+                t
+            };
+            let ((), t_cancel) = futures_util::future::join(render, trigger).await;
+            t_cancel.elapsed()
+        });
+
+        let reply = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(reply.stream.is_none());
+        let info: Value = serde_json::from_str(&reply.info).unwrap();
+        assert_eq!(info["error"], "render timed out", "{info}");
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "drop_cancelled took {elapsed:?} to abort a 10s hung RPC"
+        );
+        assert!(fake.st.doc(FAKE_BUS, "/doc").is_none());
+        let sib = fake.st.doc(FAKE_BUS, "/sibling").expect("sibling must stay");
+        assert!(Rc::ptr_eq(&sib, &sibling));
+        assert!(!sibling.p.borrow().unwatched);
+    }
+
+    async fn recv_reply(rx: &mpsc::Receiver<RenderReply>) -> RenderReply {
+        let start = Instant::now();
+        loop {
+            if let Ok(r) = rx.try_recv() {
+                return r;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for RenderReply"
+            );
+            time::sleep(Duration::from_millis(2)).unwrap().await;
+        }
+    }
+
+    #[test]
+    fn run_back_to_back_render_then_unwatch_aborts_with_zero_rpcs_all_phases() {
+        // Subcase A: pre-queued burst `[dummy * phase, Render, Unwatch]` for all 4 turn % 4 phases.
+        for phase in 0..4 {
+            let fake = fake_p2p_app(10, Duration::ZERO, true, Duration::from_secs(10));
+            let existing = if phase >= 2 {
+                let d = make_test_doc(FAKE_BUS, "/doc");
+                fake.st
+                    .docs
+                    .borrow_mut()
+                    .insert((FAKE_BUS.to_owned(), "/doc".to_owned()), d.clone());
+                Some(d)
+            } else {
+                None
+            };
+
+            let inbox = Arc::new(Inbox::new());
+            for i in 0..phase {
+                assert!(inbox.send(Request::Unwatch {
+                    bus: FAKE_BUS.into(),
+                    doc: format!("/noop/{i}"),
+                }));
+            }
+            let (tx, rx) = mpsc::channel();
+            assert!(inbox.send(Request::Render {
+                bus: FAKE_BUS.into(),
+                doc: "/doc".into(),
+                handle: 1,
+                flags: 0,
+                cancel: Arc::new(AtomicBool::new(false)),
+                reply: tx,
+            }));
+            assert!(inbox.send(Request::Unwatch {
+                bus: FAKE_BUS.into(),
+                doc: "/doc".into(),
+            }));
+
+            let st = fake.st.clone();
+            let run_inbox = inbox.clone();
+            let reply = zbus::block_on(async {
+                let runner = run_with_state(st, run_inbox);
+                let driver = async {
+                    let reply = recv_reply(&rx).await;
+                    inbox.send(Request::Shutdown);
+                    reply
+                };
+                futures_util::future::join(runner, driver).await.1
+            });
+
+            assert!(reply.stream.is_none(), "pre-queued phase={phase}");
+            let info: Value = serde_json::from_str(&reply.info).unwrap();
+            assert_eq!(info["error"], "unwatched", "pre-queued phase={phase}: {info}");
+            assert_eq!(
+                fake.all_calls.load(Ordering::SeqCst),
+                0,
+                "pre-queued phase={phase}: unwatched render must issue 0 RPCs"
+            );
+            assert!(
+                fake.st.doc(FAKE_BUS, "/doc").is_none(),
+                "pre-queued phase={phase}: st.docs must have no zombie Doc"
+            );
+            if let Some(old) = existing {
+                assert!(old.p.borrow().unwatched);
+            }
+        }
+
+        // Subcase B: advance `turn` individually to every `turn % 4` phase before queuing
+        // `[Render, Unwatch]`.
+        for phase in 0..4 {
+            let fake = fake_p2p_app(10, Duration::ZERO, true, Duration::from_secs(10));
+            let inbox = Arc::new(Inbox::new());
+            let st = fake.st.clone();
+            let run_inbox = inbox.clone();
+
+            let reply = zbus::block_on(async {
+                let runner = run_with_state(st, run_inbox);
+                let driver = async {
+                    for i in 0..phase {
+                        let (ptx, prx) = mpsc::channel();
+                        assert!(inbox.send(Request::Render {
+                            bus: FAKE_BUS.into(),
+                            doc: format!("/advance/{i}"),
+                            handle: 1,
+                            flags: 0,
+                            cancel: Arc::new(AtomicBool::new(true)),
+                            reply: ptx,
+                        }));
+                        let _ = recv_reply(&prx).await;
+                    }
+                    let (tx, rx) = mpsc::channel();
+                    assert!(inbox.send(Request::Render {
+                        bus: FAKE_BUS.into(),
+                        doc: "/doc".into(),
+                        handle: 1,
+                        flags: 0,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        reply: tx,
+                    }));
+                    assert!(inbox.send(Request::Unwatch {
+                        bus: FAKE_BUS.into(),
+                        doc: "/doc".into(),
+                    }));
+                    let reply = recv_reply(&rx).await;
+                    inbox.send(Request::Shutdown);
+                    reply
+                };
+                futures_util::future::join(runner, driver).await.1
+            });
+
+            assert!(reply.stream.is_none(), "turn-aligned phase={phase}");
+            let info: Value = serde_json::from_str(&reply.info).unwrap();
+            assert_eq!(
+                info["error"], "unwatched",
+                "turn-aligned phase={phase}: {info}"
+            );
+            assert_eq!(
+                fake.all_calls.load(Ordering::SeqCst),
+                0,
+                "turn-aligned phase={phase}: unwatched render must issue 0 RPCs"
+            );
+            assert!(
+                fake.st.doc(FAKE_BUS, "/doc").is_none(),
+                "turn-aligned phase={phase}: st.docs must have no zombie Doc"
+            );
+        }
+    }
+
+    #[test]
+    fn run_back_to_back_renders_enforce_fifo_superseding_all_phases() {
+        for phase in 0..4 {
+            let fake = fake_p2p_app(3, Duration::ZERO, false, Duration::from_secs(2));
+            let inbox = Arc::new(Inbox::new());
+            for i in 0..phase {
+                assert!(inbox.send(Request::Unwatch {
+                    bus: FAKE_BUS.into(),
+                    doc: format!("/noop/{i}"),
+                }));
+            }
+            let (tx1, rx1) = mpsc::channel();
+            let (tx2, rx2) = mpsc::channel();
+            assert!(inbox.send(Request::Render {
+                bus: FAKE_BUS.into(),
+                doc: "/doc".into(),
+                handle: 101,
+                flags: 0,
+                cancel: Arc::new(AtomicBool::new(false)),
+                reply: tx1,
+            }));
+            assert!(inbox.send(Request::Render {
+                bus: FAKE_BUS.into(),
+                doc: "/doc".into(),
+                handle: 202,
+                flags: 0,
+                cancel: Arc::new(AtomicBool::new(false)),
+                reply: tx2,
+            }));
+
+            let st = fake.st.clone();
+            let run_inbox = inbox.clone();
+            let (r1, r2) = zbus::block_on(async {
+                let runner = run_with_state(st, run_inbox);
+                let driver = async {
+                    let r1 = recv_reply(&rx1).await;
+                    let r2 = recv_reply(&rx2).await;
+                    inbox.send(Request::Shutdown);
+                    (r1, r2)
+                };
+                futures_util::future::join(runner, driver).await.1
+            });
+
+            assert!(r1.stream.is_none(), "phase={phase}: older Render #1 must abort");
+            let info1: Value = serde_json::from_str(&r1.info).unwrap();
+            assert_eq!(info1["error"], "unwatched", "phase={phase}: {info1}");
+
+            let stream2 = r2
+                .stream
+                .expect("newer Render #2 must succeed and return a stream");
+            let info2: Value = serde_json::from_str(&r2.info).unwrap();
+            assert_eq!(info2["complete"], true, "phase={phase}: {info2}");
+            let rendered2 = String::from_utf16_lossy(&stream2);
+            assert!(
+                rendered2.contains("202"),
+                "phase={phase}: winning stream should carry Render #2 handle 202: {rendered2:?}"
+            );
+            assert!(
+                !rendered2.contains("101"),
+                "phase={phase}: winning stream must not carry superseded handle 101: {rendered2:?}"
+            );
+            let current = fake
+                .st
+                .doc(FAKE_BUS, "/doc")
+                .expect("winning Render #2 doc must remain watched");
+            assert_eq!(current.handle, 202, "phase={phase}");
+            assert!(!current.p.borrow().unwatched, "phase={phase}");
+        }
+
+        // Subcase B: advance `turn` individually to every `turn % 4` phase before queuing
+        // `[Render #1, Render #2]`.
+        for phase in 0..4 {
+            let fake = fake_p2p_app(3, Duration::ZERO, false, Duration::from_secs(2));
+            let inbox = Arc::new(Inbox::new());
+            let st = fake.st.clone();
+            let run_inbox = inbox.clone();
+
+            let (r1, r2) = zbus::block_on(async {
+                let runner = run_with_state(st, run_inbox);
+                let driver = async {
+                    for i in 0..phase {
+                        let (ptx, prx) = mpsc::channel();
+                        assert!(inbox.send(Request::Render {
+                            bus: FAKE_BUS.into(),
+                            doc: format!("/advance/{i}"),
+                            handle: 1,
+                            flags: 0,
+                            cancel: Arc::new(AtomicBool::new(true)),
+                            reply: ptx,
+                        }));
+                        let _ = recv_reply(&prx).await;
+                    }
+                    let (tx1, rx1) = mpsc::channel();
+                    let (tx2, rx2) = mpsc::channel();
+                    assert!(inbox.send(Request::Render {
+                        bus: FAKE_BUS.into(),
+                        doc: "/doc".into(),
+                        handle: 101,
+                        flags: 0,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        reply: tx1,
+                    }));
+                    assert!(inbox.send(Request::Render {
+                        bus: FAKE_BUS.into(),
+                        doc: "/doc".into(),
+                        handle: 202,
+                        flags: 0,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        reply: tx2,
+                    }));
+                    let r1 = recv_reply(&rx1).await;
+                    let r2 = recv_reply(&rx2).await;
+                    inbox.send(Request::Shutdown);
+                    (r1, r2)
+                };
+                futures_util::future::join(runner, driver).await.1
+            });
+
+            assert!(r1.stream.is_none(), "turn-aligned phase={phase}");
+            let info1: Value = serde_json::from_str(&r1.info).unwrap();
+            assert_eq!(info1["error"], "unwatched", "turn-aligned phase={phase}: {info1}");
+            let stream2 = r2.stream.expect("newer Render #2 must succeed");
+            let info2: Value = serde_json::from_str(&r2.info).unwrap();
+            assert_eq!(info2["complete"], true, "turn-aligned phase={phase}: {info2}");
+            let rendered2 = String::from_utf16_lossy(&stream2);
+            assert!(rendered2.contains("202"), "turn-aligned phase={phase}: {rendered2:?}");
+            assert!(!rendered2.contains("101"), "turn-aligned phase={phase}: {rendered2:?}");
+            let current = fake
+                .st
+                .doc(FAKE_BUS, "/doc")
+                .expect("winning Render #2 doc must remain watched");
+            assert_eq!(current.handle, 202, "turn-aligned phase={phase}");
+        }
+    }
+
+    #[test]
+    fn begin_render_aborted_before_first_poll_issues_zero_rpcs() {
+        // 1. Cross-turn Unwatch before render_doc is ever polled.
+        {
+            let fake = fake_p2p_app(10, Duration::ZERO, true, Duration::from_secs(10));
+            let (tx, rx) = mpsc::channel();
+            let d = begin_render(
+                &fake.st,
+                FAKE_BUS.into(),
+                "/doc".into(),
+                1,
+                0,
+                Arc::new(AtomicBool::new(false)),
+                &tx,
+            )
+            .expect("begin_render must register Doc");
+            fake.st.unwatch(FAKE_BUS, "/doc");
+            zbus::block_on(render_doc(fake.st.clone(), d, false, tx));
+
+            let reply = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(reply.stream.is_none());
+            let info: Value = serde_json::from_str(&reply.info).unwrap();
+            assert_eq!(info["error"], "unwatched", "{info}");
+            assert_eq!(fake.all_calls.load(Ordering::SeqCst), 0);
+            assert!(fake.st.doc(FAKE_BUS, "/doc").is_none());
+        }
+
+        // 2. Cross-turn NameOwnerChanged (app_gone) signal before render_doc is ever polled.
+        {
+            let fake = fake_p2p_app(10, Duration::ZERO, true, Duration::from_secs(10));
+            let (tx, rx) = mpsc::channel();
+            let d = begin_render(
+                &fake.st,
+                FAKE_BUS.into(),
+                "/doc".into(),
+                1,
+                0,
+                Arc::new(AtomicBool::new(false)),
+                &tx,
+            )
+            .expect("begin_render must register Doc");
+            let sig = Message::signal(
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+            )
+            .build(&(FAKE_BUS, FAKE_BUS, ""))
+            .unwrap();
+            fake.st.on_signal(&sig);
+            zbus::block_on(render_doc(fake.st.clone(), d, false, tx));
+
+            let reply = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(reply.stream.is_none());
+            let info: Value = serde_json::from_str(&reply.info).unwrap();
+            assert_eq!(info["error"], "unwatched", "{info}");
+            assert_eq!(fake.all_calls.load(Ordering::SeqCst), 0);
+            assert!(fake.st.doc(FAKE_BUS, "/doc").is_none());
+        }
+
+        // 3. Cross-turn StateChanged("defunct") signal before render_doc is ever polled.
+        {
+            let fake = fake_p2p_app(10, Duration::ZERO, true, Duration::from_secs(10));
+            let (tx, rx) = mpsc::channel();
+            let d = begin_render(
+                &fake.st,
+                FAKE_BUS.into(),
+                "/doc".into(),
+                1,
+                0,
+                Arc::new(AtomicBool::new(false)),
+                &tx,
+            )
+            .expect("begin_render must register Doc");
+            let props: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
+            let sig = Message::signal("/doc", EVENT_OBJECT, "StateChanged")
+                .sender(FAKE_BUS)
+                .build(&("defunct", 1i32, 0i32, zbus::Variant::new(0i32), props))
+                .unwrap();
+            fake.st.on_signal(&sig);
+            zbus::block_on(render_doc(fake.st.clone(), d, false, tx));
+
+            let reply = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(reply.stream.is_none());
+            let info: Value = serde_json::from_str(&reply.info).unwrap();
+            assert_eq!(info["error"], "unwatched", "{info}");
+            assert_eq!(fake.all_calls.load(Ordering::SeqCst), 0);
+            assert!(fake.st.doc(FAKE_BUS, "/doc").is_none());
+        }
+
+        // 4. Cross-turn CancelRender (drop_cancelled) before render_doc is ever polled.
+        {
+            let fake = fake_p2p_app(10, Duration::ZERO, true, Duration::from_secs(10));
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let d = begin_render(
+                &fake.st,
+                FAKE_BUS.into(),
+                "/doc".into(),
+                1,
+                0,
+                cancel.clone(),
+                &tx,
+            )
+            .expect("begin_render must register Doc");
+            cancel.store(true, Ordering::Release);
+            fake.st.drop_cancelled();
+            zbus::block_on(render_doc(fake.st.clone(), d, false, tx));
+
+            let reply = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(reply.stream.is_none());
+            let info: Value = serde_json::from_str(&reply.info).unwrap();
+            assert_eq!(info["error"], "render timed out", "{info}");
+            assert_eq!(fake.all_calls.load(Ordering::SeqCst), 0);
+            assert!(fake.st.doc(FAKE_BUS, "/doc").is_none());
+        }
+
+        // 5. Cross-turn [Render #1, Unwatch, Render #2] before Render #1 is polled:
+        //    Render #1 aborts with 0 RPCs and must NOT drop Render #2 from st.docs.
+        {
+            let fake = fake_p2p_app(10, Duration::ZERO, true, Duration::from_secs(10));
+            let (tx1, rx1) = mpsc::channel();
+            let (tx2, _rx2) = mpsc::channel();
+            let d1 = begin_render(
+                &fake.st,
+                FAKE_BUS.into(),
+                "/doc".into(),
+                101,
+                0,
+                Arc::new(AtomicBool::new(false)),
+                &tx1,
+            )
+            .unwrap();
+            fake.st.unwatch(FAKE_BUS, "/doc");
+            let d2 = begin_render(
+                &fake.st,
+                FAKE_BUS.into(),
+                "/doc".into(),
+                202,
+                0,
+                Arc::new(AtomicBool::new(false)),
+                &tx2,
+            )
+            .unwrap();
+            zbus::block_on(render_doc(fake.st.clone(), d1, false, tx1));
+
+            let reply1 = rx1.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(reply1.stream.is_none());
+            let info1: Value = serde_json::from_str(&reply1.info).unwrap();
+            assert_eq!(info1["error"], "unwatched", "{info1}");
+            assert_eq!(fake.all_calls.load(Ordering::SeqCst), 0);
+            let current = fake.st.doc(FAKE_BUS, "/doc").expect("d2 must stay in st.docs");
+            assert!(Rc::ptr_eq(&current, &d2));
+            assert!(!d2.p.borrow().unwatched);
+        }
     }
 }
