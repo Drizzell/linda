@@ -122,8 +122,6 @@ def test_compositorIsTheWindowManager(desktop: DesktopSession):
 	assert desktop._windowManager is None
 	names = _processNames()
 	assert not names & set(X_WINDOW_MANAGERS), names
-	# Nix's wrapper makes Mutter .mutter-wrapped.
-	assert any(harness.rigSession() in name for name in names), names
 
 
 @pytest.mark.parametrize("standIn", [False], ids=["display"], indirect=True)

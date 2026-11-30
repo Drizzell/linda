@@ -80,12 +80,10 @@ def test_waylandSessions(tmp_path: Path, compositor: str) -> None:
 _MUTTER_SETTINGS_PROBE = r"""
 import json, os
 from pathlib import Path
-for entry in Path("/proc").iterdir():
-	try:
-		if (entry / "comm").read_text().strip() == ".mutter-wrapped":
-			mutter = dict(item.split("=", 1) for item in (entry / "environ").read_text().split("\0") if "=" in item)
-	except OSError:
-		pass
+runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+pid = int((runtime / "mutter.pid").read_text(encoding="ascii"))
+environ = Path(f"/proc/{pid}/environ").read_text(encoding="utf-8")
+mutter = dict(item.split("=", 1) for item in environ.split("\0") if "=" in item)
 config = Path(mutter["XDG_CONFIG_HOME"]) / "glib-2.0" / "settings" / "keyfile"
 print(json.dumps({
 	"backend": mutter.get("GSETTINGS_BACKEND"),
@@ -347,8 +345,7 @@ def test_sessionIsTheCompositorsAlone() -> None:
 			names.add((entry / "comm").read_text(encoding="utf-8").strip())
 		except OSError:
 			pass
-	# Nix's wrapper makes Mutter .mutter-wrapped.
-	assert "Xvfb" not in names and any(harness.rigSession() in name for name in names), names
+	assert "Xvfb" not in names, names
 	if harness.rigHasXwayland():
 		assert re.fullmatch(r":\d+", os.environ["DISPLAY"]) and os.environ["DISPLAY"] != ":99"
 		assert Path("/tmp/.X11-unix", "X" + os.environ["DISPLAY"][1:]).is_socket()

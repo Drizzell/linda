@@ -195,6 +195,7 @@ if [ "${1:-}" = --inside ]; then
 			fi
 			env "${settings[@]}" "$mutter" --headless --wayland "${x11[@]}" --wayland-display=wayland-rig \
 				--virtual-monitor 1280x1024 >"$XDG_RUNTIME_DIR/mutter.log" 2>&1 &
+			mutterPid=$!
 			for _ in $(seq 200); do
 				[ -S "$XDG_RUNTIME_DIR/wayland-rig" ] && break
 				sleep 0.05
@@ -203,6 +204,7 @@ if [ "${1:-}" = --inside ]; then
 				cat "$XDG_RUNTIME_DIR/mutter.log" >&2
 				fail "Mutter did not start"
 			fi
+			printf '%s\n' "$mutterPid" >"$XDG_RUNTIME_DIR/mutter.pid"
 			socket=wayland-rig
 			if [ -n "$xwayland" ]; then
 				# Mutter gives the display and its cookie only to programs it starts.
