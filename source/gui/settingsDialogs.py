@@ -35,6 +35,7 @@ import keyboardHandler
 import languageHandler
 from linuxPlatform import keyRouteChoice, nvdaAddonStore
 from linuxPlatform.files import startfile
+from linuxPlatform.resourceMonitor import gui as resourceMonitorGui
 from linuxPlatform.soundThemes import gui as soundThemesGui
 import logHandler
 import platformFeatures
@@ -3443,6 +3444,17 @@ class SoundThemesPanel(SettingsPanel):
 		self._soundThemes.save()
 
 
+class ResourceMonitorPanel(SettingsPanel):
+	# Translators: This is the label for the Resource Monitor settings panel.
+	title = _("Resource Monitor")
+
+	def makeSettings(self, settingsSizer: wx.BoxSizer) -> None:
+		self._resourceMonitor = resourceMonitorGui.ResourceMonitorControls(self, settingsSizer)
+
+	def onSave(self) -> None:
+		self._resourceMonitor.save()
+
+
 class AddonStorePanel(SettingsPanel):
 	# Translators: This is the label for the addon navigation settings panel.
 	title = nvdaAddonStore.storeName()
@@ -5723,6 +5735,7 @@ class NVDASettingsDialog(MultiCategorySettingsDialog):
 		DocumentFormattingPanel,
 		DocumentNavigationPanel,
 		RemoteSettingsPanel,
+		ResourceMonitorPanel,
 	]
 	# Visual Highlight is the only vision enhancement provider Linda comes with.
 	if not platformFeatures.isSupported(Feature.VISUAL_HIGHLIGHT):
@@ -5750,6 +5763,7 @@ class NVDASettingsDialog(MultiCategorySettingsDialog):
 			or isinstance(self.currentCategory, GeneralSettingsPanel)
 			or isinstance(self.currentCategory, AddonStorePanel)
 			or isinstance(self.currentCategory, RemoteSettingsPanel)
+			or isinstance(self.currentCategory, ResourceMonitorPanel)
 			or isinstance(self.currentCategory, MathSettingsPanel)
 			or isinstance(self.currentCategory, PrivacyAndSecuritySettingsPanel)
 		):

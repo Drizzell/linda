@@ -590,6 +590,13 @@ confspec.merge(
 	theme = string(default="onj")
 	[[sounds]]
 		__many__ = string(default="theme")
+
+# Linux Resource Monitor settings; see linuxPlatform.resourceMonitor.
+[resourceMonitor]
+	lockLayerOnFirstPress = boolean(default=true)
+	temperatureUnit = option("celsius", "fahrenheit", default="celsius")
+	wifiStatusNotification = option("off", "message", "sound", "both", default="both")
+	memorySizeUnit = option("traditional", "alternative", "verbose", "iec", "si", default="alternative")
 """,
 		),
 		list_values=False,

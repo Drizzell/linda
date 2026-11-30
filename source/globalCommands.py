@@ -122,6 +122,9 @@ SCRCAT_DOCUMENTFORMATTING = _("Document formatting")
 SCRCAT_REMOTE = pgettext("remote", "Remote Access")
 # Translators: The name of the category of math navigation commands in the Input Gestures dialog.
 SCRCAT_MATH_NAV = _("Math navigation")
+#: Script category for Resource Monitor commands.
+# Translators: The name of the category of Resource Monitor commands in the Input Gestures dialog.
+SCRCAT_RESOURCE_MONITOR = _("Resource Monitor")
 
 # Translators: Reported when there are no settings to configure in synth settings ring
 # (example: when there is no setting for language).
@@ -5089,6 +5092,152 @@ class GlobalCommands(ScriptableObject):
 			return
 		lastSpeechText = CHUNK_SEPARATOR.join(item for item in lastSpeech[0] if isinstance(item, str))
 		api.copyToClip(lastSpeechText, notify=True)
+
+	@script(
+		description=_(
+			# Translators: Input help mode message for entering the Resource Monitor command layer.
+			"Enter the Resource Monitor command layer.",
+		),
+		category=SCRCAT_RESOURCE_MONITOR,
+		gesture="kb:NVDA+shift+e",
+		speakOnDemand=True,
+	)
+	def script_resourceMonitorLayer(self, gesture: "inputCore.InputGesture") -> None:
+		from linuxPlatform import resourceMonitor
+
+		resourceMonitor.enterLayer()
+
+	@script(allowInSleepMode=True)
+	def script_resourceMonitorExitLayer(self, gesture: "inputCore.InputGesture") -> None:
+		from linuxPlatform import resourceMonitor
+
+		resourceMonitor.exitLayer()
+
+	@script(
+		description=_(
+			# Translators: Input help mode message for the Resource Monitor overall summary command.
+			"Presents used RAM, average CPU load, and load average. "
+			"If pressed twice, copies the information to the clipboard.",
+		),
+		category=SCRCAT_RESOURCE_MONITOR,
+		speakOnDemand=True,
+	)
+	def script_resourceMonitorSummary(self, gesture: "inputCore.InputGesture") -> None:
+		from linuxPlatform import resourceMonitor
+
+		resourceMonitor.reportOrCopy("summary", resourceMonitor.getSummaryReport)
+
+	@script(
+		description=_(
+			# Translators: Input help mode message for the Resource Monitor CPU usage command.
+			"Presents the average CPU load, load averages, CPU temperature if available, and the load of each core. "
+			"If pressed twice, copies the information to the clipboard.",
+		),
+		category=SCRCAT_RESOURCE_MONITOR,
+		speakOnDemand=True,
+	)
+	def script_resourceMonitorCpu(self, gesture: "inputCore.InputGesture") -> None:
+		from linuxPlatform import resourceMonitor
+
+		resourceMonitor.reportOrCopy("cpu", resourceMonitor.getCpuReport)
+
+	@script(
+		description=_(
+			# Translators: Input help mode message for the Resource Monitor memory usage command.
+			"Presents the used and total RAM and swap space. "
+			"If pressed twice, copies the information to the clipboard.",
+		),
+		category=SCRCAT_RESOURCE_MONITOR,
+		speakOnDemand=True,
+	)
+	def script_resourceMonitorMemory(self, gesture: "inputCore.InputGesture") -> None:
+		from linuxPlatform import resourceMonitor
+
+		resourceMonitor.reportOrCopy("memory", resourceMonitor.getMemoryReport)
+
+	@script(
+		description=_(
+			# Translators: Input help mode message for the Resource Monitor storage usage command.
+			"Presents the used and total space of mounted local, removable, and network filesystems. "
+			"If pressed twice, copies the information to the clipboard.",
+		),
+		category=SCRCAT_RESOURCE_MONITOR,
+		speakOnDemand=True,
+	)
+	def script_resourceMonitorStorage(self, gesture: "inputCore.InputGesture") -> None:
+		from linuxPlatform import resourceMonitor
+
+		resourceMonitor.reportOrCopy("storage", resourceMonitor.getStorageReport)
+
+	@script(
+		description=_(
+			# Translators: Input help mode message for the Resource Monitor Wi-Fi status command.
+			"Announces the wireless network name (SSID), signal strength, and security type. "
+			"If pressed twice, copies the information to the clipboard.",
+		),
+		category=SCRCAT_RESOURCE_MONITOR,
+		speakOnDemand=True,
+	)
+	def script_resourceMonitorWifi(self, gesture: "inputCore.InputGesture") -> None:
+		from linuxPlatform import resourceMonitor
+
+		resourceMonitor.reportOrCopy("wifi", resourceMonitor.getWifiReport)
+
+	@script(
+		description=_(
+			# Translators: Input help mode message for the Resource Monitor Linux operating system info command.
+			"Announces the Linux distribution, CPU architecture, kernel version, and desktop session. "
+			"If pressed twice, copies the information to the clipboard.",
+		),
+		category=SCRCAT_RESOURCE_MONITOR,
+		speakOnDemand=True,
+	)
+	def script_resourceMonitorSystem(self, gesture: "inputCore.InputGesture") -> None:
+		from linuxPlatform import resourceMonitor
+
+		resourceMonitor.reportOrCopy("system", resourceMonitor.getOsReport)
+
+	@script(
+		description=_(
+			# Translators: Input help mode message for the Resource Monitor uptime command.
+			"Announces the system's uptime. "
+			"If pressed twice, copies the information to the clipboard.",
+		),
+		category=SCRCAT_RESOURCE_MONITOR,
+		speakOnDemand=True,
+	)
+	def script_resourceMonitorUptime(self, gesture: "inputCore.InputGesture") -> None:
+		from linuxPlatform import resourceMonitor
+
+		resourceMonitor.reportOrCopy("uptime", resourceMonitor.getUptimeReportSafe)
+
+	@script(
+		description=_(
+			# Translators: Input help mode message for the Resource Monitor GPU info command.
+			"Announces GPU usage and temperature. "
+			"If pressed twice, copies the information to the clipboard.",
+		),
+		category=SCRCAT_RESOURCE_MONITOR,
+		speakOnDemand=True,
+	)
+	def script_resourceMonitorGpu(self, gesture: "inputCore.InputGesture") -> None:
+		from linuxPlatform import resourceMonitor
+
+		resourceMonitor.reportOrCopy("gpu", resourceMonitor.getGpuReport)
+
+	@script(
+		description=_(
+			# Translators: Input help mode message for the Resource Monitor GPU memory command.
+			"Announces GPU memory usage. "
+			"If pressed twice, copies the information to the clipboard.",
+		),
+		category=SCRCAT_RESOURCE_MONITOR,
+		speakOnDemand=True,
+	)
+	def script_resourceMonitorGpuMemory(self, gesture: "inputCore.InputGesture") -> None:
+		from linuxPlatform import resourceMonitor
+
+		resourceMonitor.reportOrCopy("gpuMemory", resourceMonitor.getGpuMemoryReport)
 
 
 platformFeatures.hideUnsupportedScripts(

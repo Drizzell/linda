@@ -260,6 +260,7 @@ class ConfigManager:
 		"remote",
 		"math",
 		"screenCurtain",
+		"resourceMonitor",
 	}
 	"""
 	Sections that only apply to the base configuration;

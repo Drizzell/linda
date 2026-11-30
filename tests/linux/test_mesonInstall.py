@@ -164,6 +164,7 @@ def test_installsTheLayoutAndNothingElse(installed: Installed):
 		"waves/start.wav",
 		"linuxPlatform/soundThemes/onj/start.wav",
 		"linuxPlatform/soundThemes/onj/browseMode.wav",
+		"linuxPlatform/resourceMonitor/__init__.py",
 		"images",
 	):
 		assert (appDir / relative).exists(), relative

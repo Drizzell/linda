@@ -825,6 +825,10 @@ def main():
 	import inputCore
 
 	inputCore.initialize()
+	from linuxPlatform import resourceMonitor
+
+	log.debug("Initializing Linux resource monitor")
+	resourceMonitor.initialize()
 	import keyboardHandler
 	import watchdog
 
@@ -987,6 +991,7 @@ def main():
 	_terminate(tones)
 	_terminate(keyboardHandler, name="keyboard handler")
 	_terminate(mouseHandler)
+	_terminate(resourceMonitor, name="Linux resource monitor")
 	_terminate(inputCore)
 	_terminate(screenCurtain)
 	_terminate(vision)

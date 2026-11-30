@@ -76,7 +76,7 @@ def test_swapSettingIsExposedAndSavedInDocumentNavigation(desktop: DesktopSessio
 		"Return",
 		"Linda Settings: General (normal configuration) dialog",
 		"Categories: list",
-		"General 1 of 18",
+		"General 1 of 19",
 	)
 	for index, category in enumerate(
 		(
@@ -96,7 +96,7 @@ def test_swapSettingIsExposedAndSavedInDocumentNavigation(desktop: DesktopSessio
 		),
 		start=2,
 	):
-		_step(desktop, "Down", f"{category} {index} of 18")
+		_step(desktop, "Down", f"{category} {index} of 19")
 
 	_step(desktop, "Tab", "Paragraph style: combo box…")
 	_step(desktop, "Tab", "Swap line and paragraph navigation check box not checked Alt plus S")

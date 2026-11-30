@@ -498,7 +498,7 @@ def test_theSettingsCheckBoxMakesTheScreenBlackAfterTheWarning(desktop: DesktopS
 		"Return",
 		"Linda Settings: General (normal configuration) dialog",
 		"Categories: list",
-		"General 1 of 18",
+		"General 1 of 19",
 	)
 	for category in ("Speech", "Braille", "Audio", "Sound Themes", "Privacy and Security"):
 		say(desktop, "Down", f"{category}…")

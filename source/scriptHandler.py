@@ -179,6 +179,11 @@ def _yieldObjectsForFindScript(
 
 	# Gesture specific scriptable object
 	yield gesture.scriptableObject, None
+	# Active Resource Monitor command layer (must precede browse mode and app modules).
+	from linuxPlatform import resourceMonitor
+
+	if (layerCommands := resourceMonitor.activeLayerCommands()) is not None:
+		yield layerCommands, None
 	# Global plugins
 	yield from ((p, None) for p in globalPluginHandler.runningPlugins)
 	# App module

@@ -261,9 +261,9 @@ def test_soundThemesSettingsPanelChangesThemeOverridesPreviewsAndSaves(
 		desktop,
 		"Return",
 		"Linda Settings: General (normal configuration) dialog",
-		"General 1 of 18",
+		"General 1 of 19",
 	)
-	for category in ("Speech 2 of 18", "Braille 3 of 18", "Audio 4 of 18", "Sound Themes 5 of 18"):
+	for category in ("Speech 2 of 19", "Braille 3 of 19", "Audio 4 of 19", "Sound Themes 5 of 19"):
 		_step(desktop, "Down", category)
 
 	# Theme choice defaults to Onj and includes Legacy and the discovered user theme Retro.
