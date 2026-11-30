@@ -59,6 +59,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 #: other skip fails: the rig supplies everything a test needs, so a skip there hides a test that
 #: stopped running.
 EXPECTED_SKIPS = {
+	"test_mathcat.py::test_mathcatRegistersAndPresentsMath": "MathCAT is an optional runtime dependency",
 	"test_processIdentity.py::test_processFacts": "the expected architecture is spelled out only for "
 	"x86_64 and aarch64, so on any other machine the test cannot say what to expect",
 }
