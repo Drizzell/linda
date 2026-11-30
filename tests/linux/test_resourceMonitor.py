@@ -802,3 +802,212 @@ def test_layerPrecedenceOverBrowseModeAndSecureModeBlocksCopy(tmp_path: Path):
 	assert done.value["after"] == "fakeCombo"
 	assert done.value["copied"] == []
 	assert done.value["spoken"] == ["Action unavailable in secure context"]
+
+
+def _gtkEntryState() -> tuple[str, int]:
+	"""Return (text, caretOffset) of the GTK fixture's editable Name entry via AT-SPI."""
+	Atspi = desktopSession._atspi()
+	desktop = Atspi.get_desktop(0)
+
+	def findEntry(node):
+		if node.get_role_name() == "text" and node.get_state_set().contains(Atspi.StateType.EDITABLE):
+			return node
+		for index in range(node.get_child_count()):
+			child = node.get_child_at_index(index)
+			if child is not None and (found := findEntry(child)) is not None:
+				return found
+		return None
+
+	for appIndex in range(desktop.get_child_count()):
+		app = desktop.get_child_at_index(appIndex)
+		for index in range(app.get_child_count() if app else 0):
+			window = app.get_child_at_index(index)
+			if window is not None and window.get_name() == GTK[1]:
+				entry = findEntry(window)
+				assert entry is not None, "the GTK fixture has no editable text field"
+				return Atspi.Text.get_text(entry, 0, -1), Atspi.Text.get_caret_offset(entry)
+	raise AssertionError("GTK fixture window not found on AT-SPI desktop")
+
+
+def _waitForEntryText(expected: str, timeout: float = STEP_BOUND) -> None:
+	deadline = time.monotonic() + timeout
+	while (state := _gtkEntryState())[0] != expected:
+		assert time.monotonic() < deadline, f"expected entry text {expected!r}, got {state!r}"
+		time.sleep(0.05)
+
+
+def test_layerKeyCaptureTracksActiveState(tmp_path: Path):
+	"""inputHook binds Resource Monitor layer keys only while the layer is active and wakes the
+	watcher immediately on enter, exit, unmapped-key passthrough, and report-once expiration."""
+	done = harness.runChild(
+		tmp_path,
+		"""
+		import config
+		import languageHandler
+		from NVDAState import WritePaths
+
+		WritePaths.configDir = {configDir!r}
+		config.initConfigPath()
+		config.initialize()
+		languageHandler.setLanguage("en")
+		import NVDAHelper  # noqa: F401
+		import braille
+		import inputCore
+		import tones
+		import vision
+		from linuxPlatform import inputHook, resourceMonitor
+
+		braille.handler = type("B", (), {{"display": None, "message": lambda self, text: None}})()
+		vision.handler = type("V", (), {{"getActiveProviderInstances": lambda self: []}})()
+		tones.beep = lambda *_a, **_kw: None
+		inputCore.initialize()
+
+		class FakeGesture(inputCore.InputGesture):
+			isModifier = False
+			def __init__(self, ident):
+				self._ident = ident
+			def _get_identifiers(self):
+				return [self._ident]
+
+		inputHook._findLayerBound()
+		inactiveIds = resourceMonitor.activeLayerGestureIdentifiers()
+		inactiveBound = len(inputHook._layerBound[1])
+
+		# Entering the layer wakes inputHook and populates all 10 layer GestureKeys.
+		inputHook._changed.clear()
+		resourceMonitor.enterLayer()
+		wokeOnEnter = inputHook._changed.is_set()
+		activeIds = resourceMonitor.activeLayerGestureIdentifiers()
+		inputHook._findLayerBound()
+		activeBound = sorted((sorted(mods), vk, ext) for mods, vk, ext in inputHook._layerBound[1])
+
+		# Exiting via exitLayer wakes inputHook and clears the layer GestureKeys.
+		inputHook._changed.clear()
+		resourceMonitor.controller.exitLayer(playTone=False)
+		wokeOnExit = inputHook._changed.is_set()
+		inputHook._findLayerBound()
+		afterExitBound = len(inputHook._layerBound[1])
+
+		# Unmapped key deactivation wakes inputHook and clears the layer GestureKeys.
+		resourceMonitor.enterLayer()
+		inputHook._findLayerBound()
+		inputHook._changed.clear()
+		resourceMonitor.controller.decideExecuteGesture(FakeGesture("kb:x"))
+		wokeOnUnmapped = inputHook._changed.is_set()
+		inputHook._findLayerBound()
+		afterUnmappedBound = len(inputHook._layerBound[1])
+
+		# Report-once expiration timer wakes inputHook and clears the layer GestureKeys.
+		config.conf["resourceMonitor"]["lockLayerOnFirstPress"] = False
+		config.conf["keyboard"]["multiPressTimeout"] = 100
+		resourceMonitor.enterLayer()
+		inputHook._findLayerBound()
+		activeReportOnce = len(inputHook._layerBound[1])
+		resourceMonitor.controller.decideExecuteGesture(FakeGesture("kb:c"))
+		inputHook._changed.clear()
+		wokeOnExpire = inputHook._changed.wait(1.0)
+		inputHook._findLayerBound()
+		afterExpireBound = len(inputHook._layerBound[1])
+
+		result = {{
+			"inactiveIds": list(inactiveIds),
+			"inactiveBound": inactiveBound,
+			"wokeOnEnter": wokeOnEnter,
+			"activeIdCount": len(activeIds),
+			"activeBound": activeBound,
+			"wokeOnExit": wokeOnExit,
+			"afterExitBound": afterExitBound,
+			"wokeOnUnmapped": wokeOnUnmapped,
+			"afterUnmappedBound": afterUnmappedBound,
+			"activeReportOnce": activeReportOnce,
+			"wokeOnExpire": wokeOnExpire,
+			"afterExpireBound": afterExpireBound,
+		}}
+		inputCore.terminate()
+		""".format(configDir=str(tmp_path / "cfg")),
+		prepare="appDir",
+	)
+	done.assertClean()
+	v = done.value
+	assert v["inactiveIds"] == []
+	assert v["inactiveBound"] == 0
+	assert v["wokeOnEnter"] is True
+	assert v["activeIdCount"] == 10
+	assert len(v["activeBound"]) == 10
+	# Space, Escape, 'c', 'o', 'g', and Shift+G are all present.
+	assert [[], 0x20, False] in v["activeBound"]
+	assert [[], 0x1B, False] in v["activeBound"]
+	assert [[], ord("C"), False] in v["activeBound"]
+	assert [[], ord("O"), False] in v["activeBound"]
+	assert [[], ord("G"), False] in v["activeBound"]
+	assert [["shift"], ord("G"), False] in v["activeBound"]
+	assert v["wokeOnExit"] is True
+	assert v["afterExitBound"] == 0
+	assert v["wokeOnUnmapped"] is True
+	assert v["afterUnmappedBound"] == 0
+	assert v["activeReportOnce"] == 10
+	assert v["wokeOnExpire"] is True
+	assert v["afterExpireBound"] == 0
+
+
+def test_layerKeysDoNotLeakIntoEditableTextField(desktop: DesktopSession, tmp_path: Path):
+	"""Active Resource Monitor layer keys are captured by Linda instead of typing into the focused
+	editable field, and normal typing resumes once the layer exits."""
+	configDir = _configWithResourceMonitor(tmp_path / "config")
+	app = desktop.startApp(desktop.fixture(GTK[0]), title=GTK[1])
+	assert app.stdout.readline() == "ready\n"
+	desktopSession.activate(GTK[1])
+	nvda = desktop.startNVDA(configDir)
+	desktop.expect(*AT_START, since=0, timeout=STARTUP_BOUND)
+
+	# Focus the GTK fixture's editable Name entry ("Alice") and place the caret at the end.
+	mark = desktop.mark()
+	desktop.press("Tab", "Tab", "Tab", "Tab")
+	desktop.expect("Name: edit\N{HORIZONTAL ELLIPSIS}", since=mark)
+	desktop.press("End")
+	time.sleep(SETTLE)
+	assert _gtkEntryState() == ("Alice", 5)
+
+	# Enter locked Resource Monitor layer and invoke layer commands while focused in the text field.
+	desktop.press("Insert+shift+e")
+	time.sleep(SETTLE)
+
+	summaryText = _stepSpoken(desktop, "space")
+	assert "RAM used" in summaryText and "CPU at" in summaryText, summaryText
+	assert _gtkEntryState() == ("Alice", 5)
+
+	cpuText = _stepSpoken(desktop, "c")
+	assert "CPU load" in cpuText, cpuText
+	assert _gtkEntryState() == ("Alice", 5)
+
+	memText = _stepSpoken(desktop, "m")
+	assert "RAM:" in memText, memText
+	assert _gtkEntryState() == ("Alice", 5)
+
+	osText = _stepSpoken(desktop, "o")
+	assert "kernel" in osText, osText
+	assert _gtkEntryState() == ("Alice", 5)
+
+	gpuMemText = _stepSpoken(desktop, "shift+g")
+	assert "GPU" in gpuMemText, gpuMemText
+	assert _gtkEntryState() == ("Alice", 5)
+
+	# Escape exits the layer without altering the text field; normal typing then reaches it again.
+	desktop.press("Escape")
+	time.sleep(SETTLE)
+	assert _gtkEntryState() == ("Alice", 5)
+	desktop.press("o")
+	_waitForEntryText("Aliceo")
+
+	# Re-enter layer; an unmapped key passes through AND releases the layer grabs so 'c' types again.
+	desktop.press("Insert+shift+e")
+	time.sleep(SETTLE)
+	desktop.press("q")
+	_waitForEntryText("Aliceoq")
+	time.sleep(SETTLE)
+	desktop.press("c")
+	_waitForEntryText("Aliceoqc")
+
+	desktop.close()
+	assert nvda.process.returncode == 0, nvda.describe()
+	nvda.assertClean(logNames=("nvda.log",))

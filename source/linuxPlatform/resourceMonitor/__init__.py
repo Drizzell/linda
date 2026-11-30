@@ -92,6 +92,7 @@ __all__ = [
 	"WifiConnection",
 	"WifiSnapshot",
 	"activeLayerCommands",
+	"activeLayerGestureIdentifiers",
 	"collectGpuTelemetry",
 	"controller",
 	"decodeNmSecurity",
@@ -273,6 +274,14 @@ class _LayerCommands:
 		return getattr(globalCommands.commands, f"script_{scriptName}", None)
 
 
+def _notifyKeyCapture() -> None:
+	"""Wake linuxPlatform.inputHook's watcher when layer key capture changes."""
+	with contextlib.suppress(ImportError):
+		from linuxPlatform import inputHook
+
+		inputHook.notifyCaptureChanged()
+
+
 def _isLayerEntryGesture(gesture) -> bool:
 	import globalCommands
 	import scriptHandler
@@ -338,19 +347,24 @@ class ResourceMonitorLayerController:
 
 	def _onTimerExpired(self, generation: int) -> None:
 		with self._lock:
-			if generation == self._timerGeneration and self._isActive:
-				self._finishLocked()
+			changed = generation == self._timerGeneration and self._isActive and self._finishLocked()
+		if changed:
+			_notifyKeyCapture()
 
-	def _finishLocked(self) -> None:
+	def _finishLocked(self) -> bool:
+		wasActive = self._isActive
 		self._isActive = False
 		self._layerLevel = 0
 		self._lastExecutedLayerScript = None
 		self._cancelTimerLocked()
+		return wasActive
 
 	def finishLayer(self) -> None:
 		"""Deactivate the command layer without playing a tone."""
 		with self._lock:
-			self._finishLocked()
+			changed = self._finishLocked()
+		if changed:
+			_notifyKeyCapture()
 
 	def enterLayer(self) -> None:
 		"""Enter (or escalate to locked) the Resource Monitor command layer."""
@@ -360,12 +374,15 @@ class ResourceMonitorLayerController:
 		with self._lock:
 			if self._isActive and self._layerLevel == 2:
 				return
+			wasActive = self._isActive
 			lockOnFirst = bool(getConfigValue("lockLayerOnFirstPress", True))
 			self._isActive = True
 			self._layerLevel = 2 if lockOnFirst else min(2, self._layerLevel + 1)
 			self._lastExecutedLayerScript = None
 			self._cancelTimerLocked()
 			level = self._layerLevel
+		if not wasActive:
+			_notifyKeyCapture()
 		tones.beep(100 * level, 10)
 		if braille.handler:
 			# Translators: Shown on a braille display when entering the Resource Monitor command layer.
@@ -383,6 +400,7 @@ class ResourceMonitorLayerController:
 		"""Handle layer lifetime transitions before NVDA resolves a gesture's script."""
 		if gesture.isModifier:
 			return True
+		deactivated = False
 		with self._lock:
 			if not self._isActive:
 				return True
@@ -390,24 +408,30 @@ class ResourceMonitorLayerController:
 				from winAPI.sessionTracking import isLockScreenModeActive
 
 				if isLockScreenModeActive():
-					self._finishLocked()
+					deactivated = self._finishLocked()
+			if not deactivated:
+				layerScript = self._layerCommands.scriptNameForGesture(gesture)
+				if layerScript == _LAYER_EXIT_SCRIPT:
 					return True
-			layerScript = self._layerCommands.scriptNameForGesture(gesture)
-			if layerScript == _LAYER_EXIT_SCRIPT:
-				return True
-			if layerScript is not None:
-				if self._layerLevel == 2:
+				if layerScript is not None:
+					if self._layerLevel == 2:
+						return True
+					if (
+						self._lastExecutedLayerScript is not None
+						and self._lastExecutedLayerScript != layerScript
+					):
+						deactivated = self._finishLocked()
+					else:
+						self._lastExecutedLayerScript = layerScript
+						self._scheduleExpirationLocked()
+						return True
+				elif _isLayerEntryGesture(gesture):
 					return True
-				if self._lastExecutedLayerScript is not None and self._lastExecutedLayerScript != layerScript:
-					self._finishLocked()
-					return True
-				self._lastExecutedLayerScript = layerScript
-				self._scheduleExpirationLocked()
-				return True
-			if _isLayerEntryGesture(gesture):
-				return True
-			self._finishLocked()
-			return True
+				else:
+					deactivated = self._finishLocked()
+		if deactivated:
+			_notifyKeyCapture()
+		return True
 
 
 controller = ResourceMonitorLayerController()
@@ -416,6 +440,11 @@ controller = ResourceMonitorLayerController()
 def activeLayerCommands() -> _LayerCommands | None:
 	"""Return the active layer script provider, or ``None`` when the layer is inactive."""
 	return controller.activeLayerCommands()
+
+
+def activeLayerGestureIdentifiers() -> tuple[str, ...]:
+	"""Return gesture identifiers active in the command layer, or ``()`` when inactive."""
+	return tuple(LAYER_GESTURES) if controller.isActive else ()
 
 
 def enterLayer() -> None:

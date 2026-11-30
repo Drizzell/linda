@@ -79,6 +79,9 @@ _captureBound = False
 #: (what they follow, the keys) bound in every program by the running global plugins, and the user's
 #: own bindings of NVDA's global commands, as the keyboard watcher last found them.
 _bound: tuple[tuple, frozenset[GestureKey]] = ((), frozenset())
+#: ((active layer identifiers, keyboardLayout), GestureKeys) for active transient command layers
+#: (such as the Resource Monitor layer), captured on both X11 and Wayland while active.
+_layerBound: tuple[tuple, frozenset[GestureKey]] = ((), frozenset())
 
 
 def initialize() -> None:
@@ -221,20 +224,29 @@ def _watch(source: KeySource) -> None:
 					core.requestPump()
 			focus = api.getFocusObject()
 			_findBound()
-			if _captureBound and _bound[1] != bound and (setBound := getattr(source, "setBoundKeys", None)):
+			_findLayerBound()
+			layerKeys = frozenset() if watchdog.isAttemptingRecovery else _layerBound[1]
+			setBound = getattr(source, "setBoundKeys", None)
+			wantedBound = (_bound[1] if _captureBound else frozenset()) | layerKeys
+			if wantedBound != bound and setBound is not None:
 				# Kept apart from a document's keys, whose grabs stay with its window while the focus is
 				# away: these follow the focus to every window.
-				setBound(_bound[1])
-				bound = _bound[1]
+				setBound(wantedBound)
+				bound = wantedBound
 			capture = "off" if watchdog.isAttemptingRecovery else captureModeFor(focus)
 			if capture != "off":
 				try:
 					interceptor = focus.treeInterceptor
-					signature = (_gestureSignature(interceptor), _bound[0])
+					extra = _bound[1] if setBound is not None else (_bound[1] | layerKeys)
+					signature = (
+						_gestureSignature(interceptor),
+						_bound[0],
+						() if setBound is not None else _layerBound[0],
+					)
 					if gestures is None or gestures[0] != signature:
 						own = _gesturesFor(interceptor)
 						# Global plugins answer before the document does, in either of its modes.
-						gestures = (signature, own[0] | _bound[1], own[1] | _bound[1])
+						gestures = (signature, own[0] | extra, own[1] | extra)
 						source.setCaptureGestures(gestures[1], gestures[2])
 				# This thread must go on whatever a focus going away or an add-on's gesture map raises: it
 				# lets the keyboard go during recovery. The keys captured anyway are browse mode's own.
@@ -263,6 +275,8 @@ def _watch(source: KeySource) -> None:
 		_holding = False
 	if captured != "off":
 		source.setCapture("off")
+	if bound and (setBound := getattr(source, "setBoundKeys", None)):
+		setBound(frozenset())
 
 
 def captureModeFor(focus) -> CaptureMode:
@@ -406,6 +420,58 @@ def _findBound() -> None:
 	_bound = (signature, frozenset(found))
 
 
+def _findLayerBound() -> None:
+	"""Find the GestureKeys for any active transient command layer (e.g. Resource Monitor)."""
+	global _layerBound
+	import config
+
+	from linuxPlatform import resourceMonitor
+
+	identifiers = resourceMonitor.activeLayerGestureIdentifiers()
+	if not identifiers:
+		if _layerBound[0]:
+			_layerBound = ((), frozenset())
+		return
+	layout = config.conf["keyboard"]["keyboardLayout"]
+	signature = (identifiers, layout)
+	if signature == _layerBound[0]:
+		return
+	found = frozenset(
+		key
+		for identifier in identifiers
+		if (key := _gestureKeyFromIdentifier(identifier, layout)) is not None
+		and key[1] not in _NEVER_CAPTURED
+		and not (key[1] in _NUMPAD_KEYS and not key[2])
+	)
+	_layerBound = (signature, found)
+
+
+def _gestureKeyFromIdentifier(identifier: str, layout: str) -> GestureKey | None:
+	import keyboardHandler
+
+	match = _KEYBOARD_GESTURE.match(identifier)
+	if match is None or match[1] not in (None, layout):
+		return None
+	# inputCore keeps a gesture's keys sorted by name, "kb:f12+shift", where fromName takes the last
+	# as the main key: the modifiers go first, and a gesture of modifiers alone is never captured.
+	parts = match[2].split("+")
+	if "nvda" in parts:
+		return None
+	modifiers = [part for part in parts if part.lower() in _MODIFIER_NAMES]
+	main = [part for part in parts if part.lower() not in _MODIFIER_NAMES]
+	if len(main) != 1:
+		return None
+	try:
+		gesture = keyboardHandler.KeyboardInputGesture.fromName("+".join(modifiers + main))
+	# A name for a key this keyboard does not have.
+	except (LookupError, ValueError, NoLinuxImplementation):
+		return None
+	names = frozenset(_GESTURE_MODIFIERS.get(vk) for vk, _extended in gesture.generalizedModifiers)
+	if None in names:
+		return None
+	return (names, gesture.vkCode, bool(gesture.isExtended))
+
+
 def _gesturesFor(interceptor, userOnly: bool = False) -> tuple[frozenset[GestureKey], frozenset[GestureKey]]:
 	"""The keys bound to scripts of interceptor without the NVDA key, by its classes and by the gesture
 	maps of the locale and the user, add-ons' included: (all of them, those that work in focus mode).
@@ -414,7 +480,6 @@ def _gesturesFor(interceptor, userOnly: bool = False) -> tuple[frozenset[Gesture
 	"""
 	import config
 	import inputCore
-	import keyboardHandler
 
 	layout = config.conf["keyboard"]["keyboardLayout"]
 	scripts = {} if userOnly else dict(interceptor._gestureMap)
@@ -437,27 +502,11 @@ def _gesturesFor(interceptor, userOnly: bool = False) -> tuple[frozenset[Gesture
 	browse: set[GestureKey] = set()
 	focus: set[GestureKey] = set()
 	for identifier, script in scripts.items():
-		match = _KEYBOARD_GESTURE.match(identifier)
-		if script is None or match is None or match[1] not in (None, layout):
+		if script is None:
 			continue
-		# inputCore keeps a gesture's keys sorted by name, "kb:f12+shift", where fromName takes the last
-		# as the main key: the modifiers go first, and a gesture of modifiers alone is never captured.
-		parts = match[2].split("+")
-		if "nvda" in parts:
+		key = _gestureKeyFromIdentifier(identifier, layout)
+		if key is None:
 			continue
-		modifiers = [part for part in parts if part.lower() in _MODIFIER_NAMES]
-		main = [part for part in parts if part.lower() not in _MODIFIER_NAMES]
-		if len(main) != 1:
-			continue
-		try:
-			gesture = keyboardHandler.KeyboardInputGesture.fromName("+".join(modifiers + main))
-		# A name for a key this keyboard does not have.
-		except (LookupError, ValueError, NoLinuxImplementation):
-			continue
-		names = frozenset(_GESTURE_MODIFIERS.get(vk) for vk, _extended in gesture.generalizedModifiers)
-		if None in names:
-			continue
-		key = (names, gesture.vkCode, bool(gesture.isExtended))
 		browse.add(key)
 		if getattr(script, "ignoreTreeInterceptorPassThrough", False):
 			focus.add(key)
