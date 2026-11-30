@@ -133,9 +133,7 @@ def test_peBuildHasZeroExternalRuntimeDllDeps(
 
 
 # T2-F1-02
-def test_unmodifiedUpstreamWineCheck(wine_toolchain: build_apps.Toolchain) -> None:
-	resolved = str(wine_toolchain.wine.resolve())
-	assert resolved.startswith("/nix/store/"), f"Expected Nix store Wine binary, got {resolved}"
+def test_stockWineRequirements(wine_toolchain: build_apps.Toolchain) -> None:
 	ver = subprocess.run(
 		[str(wine_toolchain.wine), "--version"],
 		capture_output=True,

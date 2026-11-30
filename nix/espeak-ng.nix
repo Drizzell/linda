@@ -50,9 +50,7 @@ let
 in
 stdenv.mkDerivation (finalAttrs: {
   pname = "espeak-ng-nvda";
-  # Named after the commit fetchTree fetched and checked, which
-  # tests/linux/test_devShell.py holds to upstream's pin through the
-  # library's path.
+  # Name the build after the commit fetched and verified by fetchTree.
   version = "1.53.0-unstable-${lib.substring 0 8 finalAttrs.src.rev}";
   src = builtins.fetchTree {
     type = "github";

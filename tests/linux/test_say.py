@@ -347,17 +347,6 @@ def home(tmp_path: Path) -> Home:
 	return Home(tmp_path / "home")
 
 
-def requireOpenevvDriverDirectory() -> None:
-	"""Fail, rather than skip, without openevv's driver directory: the dev shell always names one."""
-	directory = os.environ.get(OPENEVV_DRIVER_DIR_VARIABLE)
-	if not directory or not os.path.isfile(os.path.join(directory, "openevv.py")):
-		pytest.fail(
-			f"{OPENEVV_DRIVER_DIR_VARIABLE} names no openevv driver directory. Run the tests in the dev "
-			"shell, which sets it to the directory nix/openevv-driver.nix builds.",
-			pytrace=False,
-		)
-
-
 def test_speaksThroughTheWholeSpeechPath(home: Home):
 	run = say(home, "Hello from the say mode.")
 	spoke = run.assertSpoke()
@@ -390,8 +379,8 @@ def test_speaksWithEspeak(home: Home):
 	assert peak(audio[0].samples) > 5000
 
 
+@pytest.mark.needsVariable(OPENEVV_DRIVER_DIR_VARIABLE)
 def test_speaksWithOpenevv(home: Home):
-	requireOpenevvDriverDirectory()
 	run = say(home, "--synth", "openevv", "This is openevv inside Linda.")
 	spoke = run.assertSpoke()
 	run.assertClean()

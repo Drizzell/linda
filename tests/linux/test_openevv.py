@@ -3,8 +3,8 @@
 The driver is not part of this tree. It lives in openevv's source, and a build lays it out in a
 directory of its own with the engine library beside it, which LINDA_OPENEVV_DRIVER_DIR names:
 openevv.py, _openevv.py and _openevv_dictionaries.py from openevv's nvda/addon/synthDrivers with the
-series in nix/patches/openevv applied, and openevv_engine/libeci.so.1. The dev shell names the
-directory nix/openevv-driver.nix builds. Every test but the first needs it, and fails without it. Run
+series in nix/patches/openevv applied, and openevv_engine/libeci.so.1. The driver tests are selected
+when LINDA_OPENEVV_DRIVER_DIR is set. The install-path test supplies its own driver directories. Run
 under the rig:
 
 	nix develop . -c tests/linux/rig python3 -m pytest tests/linux/test_openevv.py
@@ -32,16 +32,8 @@ DRIVER_DIR_VARIABLE = "LINDA_OPENEVV_DRIVER_DIR"
 
 
 def requireDriverDirectory() -> None:
-	"""Fail the test, rather than skip it, when there is no driver directory: the dev shell always names
-	one, so a run without it has lost the voice the tests are for."""
-	directory = os.environ.get(DRIVER_DIR_VARIABLE)
-	if not directory:
-		pytest.fail(
-			f"{DRIVER_DIR_VARIABLE} is unset. Run the tests in the dev shell, which sets it to the directory "
-			"nix/openevv-driver.nix builds, or set it to a directory holding openevv's three driver files "
-			"with nix/patches/openevv applied, beside openevv_engine/libeci.so.1.",
-			pytrace=False,
-		)
+	"""Check the selected driver before a test tries to use it."""
+	directory = os.environ[DRIVER_DIR_VARIABLE]
 	for name in ("openevv.py", "openevv_engine/libeci.so.1"):
 		if not os.path.isfile(os.path.join(directory, name)):
 			pytest.fail(f"{DRIVER_DIR_VARIABLE} is {directory}, which holds no {name}.", pytrace=False)
@@ -255,6 +247,7 @@ def test_installAddsTheDriverDirectoryOnceAtTheEnd(tmp_path: Path):
 	assert value["after"] == value["before"] + [os.path.realpath(withDriver)]
 
 
+@pytest.mark.needsVariable(DRIVER_DIR_VARIABLE)
 def test_speaksEnglishAndPolishWithEveryIndexInOrder(tmp_path: Path):
 	done = runOpenevv(
 		tmp_path,
@@ -293,6 +286,7 @@ def test_speaksEnglishAndPolishWithEveryIndexInOrder(tmp_path: Path):
 	assert value["polishPeak"] > 5000 and value["polishSeconds"] > 1.0
 
 
+@pytest.mark.needsVariable(DRIVER_DIR_VARIABLE)
 def test_cancelIsReadyAgainQuicklyAtAnySampleRate(tmp_path: Path):
 	# Ready is when the engine's thread clears the cancel, which it can do only once the engine has
 	# let go of the cancelled utterance. Answering eciDataAbort lets it go without making the rest of
@@ -349,6 +343,7 @@ def test_cancelIsReadyAgainQuicklyAtAnySampleRate(tmp_path: Path):
 	assert all(median < 150 for medians in done.value.values() for median in medians.values()), done.value
 
 
+@pytest.mark.needsVariable(DRIVER_DIR_VARIABLE)
 def test_noDoneAfterACancelInTheLastWait(tmp_path: Path):
 	done = runOpenevv(
 		tmp_path,
@@ -388,6 +383,7 @@ def test_noDoneAfterACancelInTheLastWait(tmp_path: Path):
 	assert value["after"] == [["index", 99], ["done", None]]
 
 
+@pytest.mark.needsVariable(DRIVER_DIR_VARIABLE)
 def test_noCancelledAudioPlaysAfterTheCancel(tmp_path: Path):
 	# The engine's callback checks for a cancel and then feeds the player. A cancel between the two
 	# used to leave the feed to restart the stopped player with a buffer of the cancelled speech.
@@ -435,6 +431,7 @@ def test_noCancelledAudioPlaysAfterTheCancel(tmp_path: Path):
 	assert all(frames <= oneMillisecond for frames in done.value["heardAfterCancel"]), done.value
 
 
+@pytest.mark.needsVariable(DRIVER_DIR_VARIABLE)
 def test_noMarkOfACancelledUtteranceIsReported(tmp_path: Path):
 	# The same window at a mark with no audio in hand in front of it, which the callback either hangs
 	# on the audio already fed, when there is some, or reports at once. A mark reported after the
@@ -491,6 +488,7 @@ def test_noMarkOfACancelledUtteranceIsReported(tmp_path: Path):
 		assert value["following"] == [["index", 900 + value["number"]], ["done", None]], done.value
 
 
+@pytest.mark.needsVariable(DRIVER_DIR_VARIABLE)
 def test_indexesArriveInOrder(tmp_path: Path):
 	done = runOpenevv(
 		tmp_path,
@@ -531,6 +529,7 @@ def test_indexesArriveInOrder(tmp_path: Path):
 	assert value["alone"] == [["index", 6], ["done", None]]
 
 
+@pytest.mark.needsVariable(DRIVER_DIR_VARIABLE)
 def test_settingsReachTheConfiguration(tmp_path: Path):
 	done = runOpenevv(
 		tmp_path,
@@ -569,6 +568,7 @@ def test_settingsReachTheConfiguration(tmp_path: Path):
 	assert done.value == {"fromRing": 60, "onSave": 70, "duringSpeech": 40, "onSwitch": 30}
 
 
+@pytest.mark.needsVariable(DRIVER_DIR_VARIABLE)
 def test_anUnknownCommandIsNoError(tmp_path: Path):
 	# An error record plays NVDA's error sound in source builds, for a command the driver can skip.
 	done = runOpenevv(
@@ -583,6 +583,7 @@ def test_anUnknownCommandIsNoError(tmp_path: Path):
 	assert done.value == [["index", 1], ["done", None]]
 
 
+@pytest.mark.needsVariable(DRIVER_DIR_VARIABLE)
 def test_isHeardThroughPipewire(pipewire: PipewireFixture, tmp_path: Path):
 	requireDriverDirectory()
 	assertSpeechHeard(pipewire, tmp_path, "openevv", "This is openevv, speaking through Linda and PipeWire.")

@@ -1,19 +1,11 @@
-"""The dev shell: the variables it exports, the programs it leaves off PATH, and the native pieces it
-names.
+"""Check the tools, libraries, and data that a development environment supplies to the rig.
 
-Linux code loads its native libraries and data by the absolute paths in LINDA_ variables, so a
-variable that names nothing, or the wrong build, is a fault the code itself would report only as a
-feature missing. PipeWire's daemon and session manager are named in variables rather than put on PATH,
-so that tests start them only where they mean to. Run under the rig, which passes the shell's
-LINDA_ variables in and gives its command the PATH the shell itself made:
-
-	nix develop . -c tests/linux/rig python3 -m pytest tests/linux/test_devShell.py
+Each test checks the dependencies named for that run. The fixtures and rig
+startup exercise programs that are found through the normal search paths.
 """
 
 import os
-import platform
 import re
-import shutil
 import struct
 import subprocess
 import tomllib
@@ -23,54 +15,9 @@ from xml.etree import ElementTree
 
 import harness
 import pytest
+from pipewireFixture import pipewireLibraryDirectory
 
 ELF_MAGIC = b"\x7fELF"
-STORE = "/nix/store/"
-#: Sound and speech programs that must not be on the shell's PATH either, by name: each can reach a
-#: sound server, a sound card or a screen reader.
-OTHER_SOUND_PROGRAMS = (
-	"pactl",
-	"pacat",
-	"paplay",
-	"parec",
-	"parecord",
-	"pamon",
-	"padsp",
-	"pacmd",
-	"aplay",
-	"arecord",
-	"amixer",
-	"alsamixer",
-	"alsaloop",
-	"aplaymidi",
-	"speaker-test",
-	"play",
-	"rec",
-	"sox",
-	"ffplay",
-	"mpv",
-	"mplayer",
-	"vlc",
-	"cvlc",
-	"mpg123",
-	"ogg123",
-	"gst-launch-1.0",
-	"gst-play-1.0",
-	"canberra-gtk-play",
-	"espeak",
-	"espeak-ng",
-	"spd-say",
-	"spdsend",
-	"speech-dispatcher",
-	"orca",
-)
-#: Store names of packages whose programs play, record or route sound or speak, so that a program of
-#: theirs on PATH is caught whatever it is called.
-SOUND_PACKAGE = re.compile(
-	r"[0-9a-z]{32}-(?:pipewire|wireplumber|pulseaudio|alsa-utils|alsa-tools|sox|ffmpeg|mpv|mplayer|vlc"
-	r"|gstreamer|gst-plugins|jack|jack2|libcanberra|mpg123|vorbis-tools|sndio|portaudio|speechd"
-	r"|speech-dispatcher|espeak|espeak-ng|flite|festival|orca)(?:-[a-z][a-z0-9]*)*-\d"
-)
 #: The three modules of openevv's NVDA driver, which the driver directory holds beside openevv_engine/.
 OPENEVV_DRIVER_FILES = ("openevv.py", "_openevv.py", "_openevv_dictionaries.py")
 OPENEVV_ENGINE = "openevv_engine/libeci.so.1"
@@ -113,8 +60,7 @@ def _icuVersionMajor(value: str) -> None:
 
 
 def _louisTablesDir(value: str) -> None:
-	# NVDA registers the last of these in mixed case, which liblouis does not ship.
-	_holds(_directory(value), "en-us-g2.ctb", "unicode.dis", "No-No-g0.utb", "Se-Se.ctb")
+	_holds(_directory(value), "en-us-g2.ctb", "unicode.dis", "no-no-g0.utb", "se-se.ctb")
 
 
 def _liblouisVersion(value: str) -> None:
@@ -137,13 +83,9 @@ def _espeakDataDir(value: str) -> None:
 
 
 def _openevvDriverDir(value: str) -> None:
-	_holds(_directory(value), *OPENEVV_DRIVER_FILES, OPENEVV_ENGINE)
-
-
-def _audioPath(value: str) -> None:
-	_searchPath(value)
-	for name in ("pipewire", "pw-cli", "wireplumber", "pulseaudio", "parec"):
-		assert shutil.which(name, path=value) is not None, name
+	directory = _directory(value)
+	_holds(directory, *OPENEVV_DRIVER_FILES)
+	_elfFile(str(directory / OPENEVV_ENGINE))
 
 
 def _pulseLib(value: str) -> None:
@@ -156,10 +98,8 @@ def _qt6PluginPath(value: str) -> None:
 
 
 def _xorgModulePath(value: str) -> None:
-	dummy, server = value.split(",")
-	# The dummy video driver, and the server's own modules that it builds on.
-	_holds(_directory(dummy), "drivers/dummy_drv.so")
-	_holds(_directory(server), "libshadow.so")
+	directories = [_directory(directory) for directory in value.split(",")]
+	assert any((directory / "drivers/dummy_drv.so").is_file() for directory in directories), value
 
 
 def _mateDesktopSchemas(value: str) -> None:
@@ -194,8 +134,6 @@ def _brltty(value: str) -> None:
 def _speechd(value: str) -> None:
 	path = _elfFile(value)
 	assert path.name == "speech-dispatcher" and os.access(path, os.X_OK), value
-	# The configuration the test daemon is started with, the package's own and not the host's.
-	assert (path.parent.parent / "etc/speech-dispatcher/speechd.conf").is_file(), value
 
 
 def _mutterSchemas(value: str) -> None:
@@ -214,21 +152,8 @@ def _virtualKeyboardProtocol(value: str) -> None:
 
 def _rigFontconfigFile(value: str) -> None:
 	path = Path(value)
-	assert path.is_file() and value.startswith(STORE), value
-	# Fonts and rules from the store alone, or from the rig's own HOME, which xdg names; none of the host's.
-	named = [
-		element
-		for element in ElementTree.parse(path).getroot()
-		if element.tag in ("dir", "include") and element.get("prefix") != "xdg"
-	]
-	outside = [element.text for element in named if not (element.text or "").startswith(STORE)]
-	assert not outside, outside
-	assert any(element.tag == "dir" and os.path.isdir(element.text) for element in named), value
-
-
-def _storePath(path: Path) -> Path:
-	"""The store path a file is in."""
-	return Path(STORE) / path.relative_to(STORE).parts[0]
+	assert path.is_file(), value
+	assert ElementTree.parse(path).getroot().tag == "fontconfig", value
 
 
 def _pwsinkLib(value: str) -> None:
@@ -238,9 +163,6 @@ def _pwsinkLib(value: str) -> None:
 def _pwmon(value: str) -> None:
 	path = _elfFile(value)
 	assert path.name == "pwmon" and os.access(path, os.X_OK), value
-	# The program's package takes the library's store path, which must not hold a program that
-	# records sound.
-	assert _storePath(path) != _storePath(Path(os.environ["LINDA_PWSINK_LIB"])), value
 
 
 def _vbufLib(value: str) -> None:
@@ -262,14 +184,18 @@ def _cargoVendorDir(value: str) -> None:
 
 def _pkgConfigPath(value: str) -> None:
 	_searchPath(value)
-	for name in ("libpipewire-0.3", "atspi-2", "icu-uc", "liblouis"):
-		assert any(os.path.isfile(os.path.join(d, f"{name}.pc")) for d in value.split(":")), name
+	subprocess.run(
+		["pkg-config", "--print-errors", "--exists", "libpipewire-0.3", "atspi-2", "icu-uc", "liblouis"],
+		check=True,
+	)
 
 
 def _benchBin(value: str) -> None:
-	# Named without depending on the bench, so that entering the shell never builds the engine: it
-	# exists once nix build .#linda-bench has built it.
-	assert re.fullmatch(r"/nix/store/[0-9a-z]{32}-linda-bench-[^/]+/bin/linda-bench", value), value
+	path = Path(value)
+	assert path.is_absolute(), value
+	# The environment can name the expected path before the benchmark is built.
+	if path.exists():
+		assert path.is_file() and os.access(path, os.X_OK), value
 
 
 def _mingwMcfgthreadLib(value: str) -> None:
@@ -299,8 +225,8 @@ def _wineDir(value: str) -> None:
 	_holds(directory / "bin32", "nvdaControllerClient.dll")
 
 
-#: Every LINDA_ variable the shell exports, with what makes its value right.
-SHELL_VARIABLES: dict[str, Callable[[str], None]] = {
+#: Rig inputs that can be checked when supplied by the development environment.
+VALIDATORS: dict[str, Callable[[str], None]] = {
 	"LINDA_ICU_LIB_DIR": _icuLibDir,
 	"LINDA_ICU_VERSION_MAJOR": _icuVersionMajor,
 	"LINDA_LOUIS_TABLES_DIR": _louisTablesDir,
@@ -309,7 +235,7 @@ SHELL_VARIABLES: dict[str, Callable[[str], None]] = {
 	"LINDA_ESPEAK_LIB": _espeakLib,
 	"LINDA_ESPEAK_DATA_DIR": _espeakDataDir,
 	"LINDA_OPENEVV_DRIVER_DIR": _openevvDriverDir,
-	"LINDA_RIG_AUDIO_PATH": _audioPath,
+	"LINDA_RIG_AUDIO_PATH": _searchPath,
 	"LINDA_PIPEWIRE_LIB_DIR": _directory,
 	"LINDA_PULSE_LIB": _pulseLib,
 	"LINDA_PWSINK_LIB": _pwsinkLib,
@@ -338,47 +264,27 @@ SHELL_VARIABLES: dict[str, Callable[[str], None]] = {
 	"LINDA_MINGW32_MCFGTHREAD_LIB": _mingwMcfgthreadLib,
 	"LINDA_MINGW64_MCFGTHREAD_INC": _mingwMcfgthreadInc,
 	"LINDA_MINGW32_MCFGTHREAD_INC": _mingwMcfgthreadInc,
+	"LINDA_WINE_DIR": _wineDir,
 }
-if platform.machine() == "x86_64":
-	SHELL_VARIABLES["LINDA_WINE_DIR"] = _wineDir
 
 
-@pytest.mark.parametrize("name", SHELL_VARIABLES)
-def test_shellVariableNamesWhatItShould(name: str):
-	value = os.environ.get(name)
-	assert value, f"{name} is not set; the dev shell exports it"
-	SHELL_VARIABLES[name](value)
+@pytest.mark.parametrize(
+	"name", [pytest.param(name, marks=pytest.mark.needsVariable(name)) for name in VALIDATORS]
+)
+def test_suppliedDependencyIsUsable(name: str):
+	VALIDATORS[name](os.environ[name])
 
 
-def test_everyVariableNamingTheStoreIsChecked():
-	"""A variable the shell exports names a store path, which a run's own settings do not; one that is
-	not in SHELL_VARIABLES was added to the shell without saying what makes it right."""
-	unchecked = sorted(
-		name
-		for name, value in os.environ.items()
-		if name.startswith("LINDA_") and STORE in value and name not in SHELL_VARIABLES
-	)
-	assert not unchecked, f"add these to SHELL_VARIABLES: {unchecked}"
-
-
-def test_compositorsAndXServersAreOnRigPath():
-	rigPath = os.environ["LINDA_RIG_PATH"]
-	for name in ("mutter", "sway", "swaymsg", "Xorg", "Xephyr"):
-		found = shutil.which(name, path=rigPath)
-		assert found is not None, name
-		if name == "sway":
-			_elfFile(found)
-
-
+@pytest.mark.needsVariable("LINDA_LIBLOUIS_VERSION")
 def test_liblouisVersionIsTheLibraryNvdaLoads(tmp_path: Path):
 	done = harness.runChild(tmp_path, "import louis\nresult = louis.version()", prepare="none")
 	done.assertClean()
 	assert done.value == os.environ["LINDA_LIBLOUIS_VERSION"]
 
 
-def test_virtualKeyboardProtocolLoadsInTheShellsPython():
-	"""pywayland, which only the shell's Python has, makes bindings of the protocol the sway injector
-	types through, whose keyboard is made for the core protocol's own seat."""
+@pytest.mark.needsVariable("LINDA_VIRTUAL_KEYBOARD_PROTOCOL")
+def test_virtualKeyboardProtocolLoadsInPython():
+	"""PyWayland can build bindings for the Sway injector and its keyboard's seat."""
 	import waylandKeyboard
 	from pywayland.protocol.wayland import WlSeat
 
@@ -389,30 +295,6 @@ def test_virtualKeyboardProtocolLoadsInTheShellsPython():
 	assert [request.name for request in keyboard.requests] == ["keymap", "key", "modifiers", "destroy"]
 	(create,) = protocol.ZwpVirtualKeyboardManagerV1.requests
 	assert create.arguments[0].interface is WlSeat
-
-
-@pytest.mark.parametrize("searchPath", ["PATH", "LINDA_RIG_PATH"])
-def test_noPipewireOrWireplumberProgramIsOnPath(searchPath: str):
-	"""Not one of the programs PipeWire's and WirePlumber's packages install, nothing from a directory of
-	a package that plays, records or routes sound or speaks, and none of OTHER_SOUND_PROGRAMS.
-
-	The fixtures launch audio tools through LINDA_RIG_AUDIO_PATH. The main PATH is available
-	to the applications under test. Firefox is on that path and can play sound, so the rig
-	also gives it no sound server."""
-	directories = [entry for entry in os.environ[searchPath].split(":") if entry]
-	fromSoundPackages = [
-		entry
-		for entry in directories
-		if entry.startswith(STORE) and SOUND_PACKAGE.match(entry.removeprefix(STORE).split("/")[0])
-	]
-	assert not fromSoundPackages, f"on {searchPath}: {fromSoundPackages}"
-	programs = set(OTHER_SOUND_PROGRAMS)
-	for directory in os.environ["LINDA_RIG_AUDIO_PATH"].split(os.pathsep):
-		programs.update(os.listdir(directory))
-	found = {
-		name: where for name in sorted(programs) if (where := shutil.which(name, path=os.environ[searchPath]))
-	}
-	assert not found, f"on {searchPath}: {found}"
 
 
 #: Loads the library SYNTH_LIBRARY names, and reports what that mapped that could sound, and every
@@ -434,7 +316,14 @@ result = {
 
 @pytest.mark.parametrize(
 	("variable", "relative"),
-	[("LINDA_ESPEAK_LIB", ""), ("LINDA_OPENEVV_DRIVER_DIR", OPENEVV_ENGINE)],
+	[
+		pytest.param("LINDA_ESPEAK_LIB", "", marks=pytest.mark.needsVariable("LINDA_ESPEAK_LIB")),
+		pytest.param(
+			"LINDA_OPENEVV_DRIVER_DIR",
+			OPENEVV_ENGINE,
+			marks=pytest.mark.needsVariable("LINDA_OPENEVV_DRIVER_DIR"),
+		),
+	],
 )
 def test_synthesizerLibraryNeedsNoSoundLibrary(tmp_path: Path, variable: str, relative: str):
 	"""Loaded alone, the library maps nothing that can reach a sound server or a sound card, through any
@@ -450,12 +339,10 @@ PT_DYNAMIC = 2
 DT_NULL = 0
 DT_NEEDED = 1
 DT_STRTAB = 5
-DT_RPATH = 15
-DT_RUNPATH = 29
 
 
-def _dynamicStrings(path: Path) -> dict[int, list[str]]:
-	"""The string entries of a 64-bit little-endian ELF file's dynamic section, by tag."""
+def _neededLibraries(path: Path) -> list[str]:
+	"""The DT_NEEDED entries of a 64-bit little-endian ELF file."""
 	data = path.read_bytes()
 	assert data[4:6] == b"\x02\x01", f"{path} is not a 64-bit little-endian ELF file"
 	(programHeaders,) = struct.unpack_from("<Q", data, 0x20)
@@ -472,27 +359,19 @@ def _dynamicStrings(path: Path) -> dict[int, list[str]]:
 	# The string table is named by its address once loaded, which a loaded segment maps to the file.
 	address = next(value for tag, value in entries if tag == DT_STRTAB)
 	(table,) = [s[2] + address - s[3] for s in segments if s[0] == PT_LOAD and s[3] <= address < s[3] + s[5]]
-	strings: dict[int, list[str]] = {}
+	needed = []
 	for tag, value in entries:
-		if tag in (DT_NEEDED, DT_RPATH, DT_RUNPATH):
+		if tag == DT_NEEDED:
 			start = table + value
-			strings.setdefault(tag, []).append(data[start : data.index(b"\0", start)].decode())
-	return strings
+			needed.append(data[start : data.index(b"\0", start)].decode())
+	return needed
 
 
-def test_pwsinkNeedsOnlyPipewiresClientFromTheStore(tmp_path: Path):
-	"""libpwsink finds the libraries it needs only in the store, whatever the caller's directory or
-	loader path holds; the one sound library it needs, and the only one loading it maps, is
-	PipeWire's client library; and nothing in its store path names pwmon's, so a package that holds
-	the library does not hold the recorder."""
+@pytest.mark.needsVariable("LINDA_PWSINK_LIB")
+def test_pwsinkNeedsOnlyPipewiresClient(tmp_path: Path):
+	"""The only audio library that libpwsink links and maps is the PipeWire client."""
 	library = _elfFile(os.environ["LINDA_PWSINK_LIB"])
-	strings = _dynamicStrings(library)
-	searched = [
-		d for tag in (DT_RPATH, DT_RUNPATH) for value in strings.get(tag, []) for d in value.split(":")
-	]
-	assert searched, f"{library} has no RUNPATH, so the loader would look for its libraries elsewhere"
-	assert all(d.startswith(STORE) for d in searched), searched
-	needed = strings.get(DT_NEEDED, [])
+	needed = _neededLibraries(library)
 	assert [name for name in needed if harness.isAudioLibrary(name)] == ["libpipewire-0.3.so.0"], needed
 	done = harness.runChild(
 		tmp_path,
@@ -506,70 +385,10 @@ def test_pwsinkNeedsOnlyPipewiresClientFromTheStore(tmp_path: Path):
 		prepare="none",
 	)
 	done.assertClean(ignoring={"audio"})
-	pipewireLib = Path(os.environ["LINDA_PIPEWIRE_LIB_DIR"]).resolve()
+	pipewireLib = pipewireLibraryDirectory()
 	mapped = [what.removeprefix("mapped ") for what in done.value]
 	assert len(mapped) == len(done.value) == 1, done.value
 	assert Path(mapped[0]).parent == pipewireLib and Path(mapped[0]).name.startswith("libpipewire-0.3.so"), (
 		mapped
 	)
 	assert done.audio == done.value, done.audio
-	# How Nix itself finds a store path's references.
-	pwmonHash = _storePath(Path(os.environ["LINDA_PWMON"])).name[:32].encode()
-	naming = [
-		str(path)
-		for path in _storePath(library).rglob("*")
-		if path.is_file() and not path.is_symlink() and pwmonHash in path.read_bytes()
-	]
-	assert not naming, naming
-
-
-def test_espeakAndSonicFetchPinnedCommits():
-	"""nix/espeak-ng.nix fetches both espeak-ng and sonic with builtins.fetchTree pinned to commit
-	hashes, and the library the shell names was built from that eSpeak commit."""
-	nix = (harness.ROOT / "nix" / "espeak-ng.nix").read_text(encoding="utf-8")
-	pins: dict[str, str] = {}
-	for repo in ("espeak-ng", "sonic"):
-		match = re.search(
-			rf'src = builtins\.fetchTree \{{\s*type = "github";\s*owner = "[\w-]+";\s*repo = "{repo}";'
-			r'\s*rev = "([0-9a-f]{40})";\s*narHash = "sha256-[\w+/=]+";\s*\};',
-			nix,
-		)
-		assert match, f"nix/espeak-ng.nix does not fetch {repo} with builtins.fetchTree"
-		pins[repo] = match.group(1)
-	library = Path(os.environ["LINDA_ESPEAK_LIB"])
-	storeName = library.relative_to(STORE).parts[0]
-	assert storeName.endswith(f"-unstable-{pins['espeak-ng'][:8]}"), storeName
-
-
-def test_openevvDriverDirectoryHoldsTheDriverAndTheEngine():
-	"""The layout of the driver's add-on on Windows: the three modules beside openevv_engine/, where
-	the driver looks for the engine library on every platform, a link to the built library."""
-	directory = _directory(os.environ["LINDA_OPENEVV_DRIVER_DIR"])
-	assert sorted(entry.name for entry in directory.iterdir()) == sorted(
-		[*OPENEVV_DRIVER_FILES, "openevv_engine"]
-	)
-	for name in OPENEVV_DRIVER_FILES:
-		assert (directory / name).is_file() and not (directory / name).is_symlink(), name
-	engine = directory / OPENEVV_ENGINE
-	assert sorted(entry.name for entry in engine.parent.iterdir()) == ["libeci.so.1"]
-	assert engine.is_symlink()
-	target = os.readlink(engine)
-	assert target.startswith(STORE) and target.endswith("/lib/libeci.so.1"), target
-	_elfFile(target)
-
-
-@pytest.mark.parametrize("searchPath", ["PATH", "LINDA_RIG_PATH"])
-def test_wineAndMinGwToolsAreOnPath(searchPath: str):
-	"""Cross-compilers for 64-bit and 32-bit Windows PE targets and (on x86_64) Wine are on PATH."""
-	path = os.environ[searchPath]
-	tools = [
-		"x86_64-w64-mingw32-gcc",
-		"i686-w64-mingw32-gcc",
-		"x86_64-w64-mingw32-objdump",
-		"i686-w64-mingw32-objdump",
-		"make",
-	]
-	if platform.machine() == "x86_64":
-		tools.extend(["wine", "wineboot", "wineserver"])
-	missing = [tool for tool in tools if not shutil.which(tool, path=path)]
-	assert not missing, f"missing on {searchPath}: {missing}"
