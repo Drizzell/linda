@@ -558,14 +558,38 @@ def nested(depth: int, firstID: int = 1) -> str:
 	return "".join(f"C1,{ID},0,0;" for ID in range(firstID, firstID + depth)) + text("Bottom.") + "E" * depth
 
 
-def runScript(tmp_path: Path, library: Path, body: str) -> dict:
+def runScript(
+	tmp_path: Path,
+	library: Path,
+	body: str,
+	*,
+	env: dict | None = None,
+	timeout: int = 60,
+) -> dict:
 	"""Run body in a process of its own, where vbuf is the binding, the stream writers are defined and
 	result is printed at the end, so that a crash or a hang fails the test rather than ending it.
 
 	:return: result.
 	"""
 	script = tmp_path / "script.py"
-	writers = (units, string, attributes, control, text, replace, reuse, nested, Stream, loadBinding)
+	writers = (
+		units,
+		string,
+		attributes,
+		control,
+		text,
+		replace,
+		reuse,
+		nested,
+		Stream,
+		loadBinding,
+		textOf,
+		lineAt,
+		findSpec,
+		find,
+		document,
+		largeDocument,
+	)
 	script.write_text(
 		"\n\n".join(inspect.getsource(f) for f in writers)
 		+ "\n\nimport ctypes, importlib.util, json, sys\n"
@@ -579,11 +603,13 @@ def runScript(tmp_path: Path, library: Path, body: str) -> dict:
 		[sys.executable, "-I", str(script), str(library)],
 		capture_output=True,
 		text=True,
-		timeout=60,
+		timeout=timeout,
+		env={**os.environ, **(env or {})},
 		check=False,
 	)
 	assert done.returncode == 0, f"{harness.describeExit(done.returncode)}:\n{done.stderr[-4000:]}"
-	return json.loads(done.stdout)
+	assert "Sanitizer" not in done.stderr and "runtime error" not in done.stderr, done.stderr[-6000:]
+	return json.loads(done.stdout.strip().splitlines()[-1])
 
 
 def test_nestingTooDeepForTheStackIsRefused(tmp_path: Path, library: Path):
@@ -718,6 +744,522 @@ def test_readerAndUpdaterConcurrently(tmp_path: Path, library: Path):
 	runWorkload(tmp_path, library, 10_000)
 
 
+def _destroyAndAdoptWorkload(
+	binding: str,
+	library: str,
+	destroyRounds: int,
+	adoptSwapIterations: int,
+	adoptDestroyRounds: int,
+) -> dict:
+	"""Exercises concurrent read+update+double-destroy on one handle, opposite-order adopt(A, B) /
+	adopt(B, A) deadlock freedom, and concurrent adopt + destroy races."""
+	import threading
+	import time
+
+	vbuf = loadBinding(binding, library)
+	lib = vbuf.lib()
+	errors: list[str] = []
+	oldHook = threading.excepthook
+
+	def onThreadError(args) -> None:
+		errors.append(f"{args.exc_type.__name__}: {args.exc_value}")
+
+	threading.excepthook = onThreadError
+	try:
+		if destroyRounds > 0:
+			paragraphs = 20
+			page = control(
+				1,
+				*(
+					control(
+						10 + i,
+						text(f"Paragraph {i} body. " * (1 + i % 3)),
+						block=True,
+						attrs={"role": "40"} if i % 5 == 0 else None,
+					)
+					for i in range(paragraphs)
+				),
+				block=True,
+			)
+			updateStream = Stream(replace(10, control(10, text("Updated paragraph. " * 3), block=True)))
+
+			def runDestroyRound(roundIndex: int) -> None:
+				handle = vbuf.create()
+				vbuf.build(handle, Stream(page))
+				barrier = threading.Barrier(4)
+
+				def reader() -> None:
+					start, end, docHandle, ID = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+					node = ctypes.c_uint64()
+					barrier.wait()
+					for j in range(30):
+						length = lib.VBuf_getTextLength(handle)
+						vbuf.VBuf_getTextInRange(handle, 0, min(length, 40), False)
+						lineAt(vbuf, handle, 0)
+						lib.VBuf_locateControlFieldNodeAtOffset(
+							handle,
+							0,
+							ctypes.byref(start),
+							ctypes.byref(end),
+							ctypes.byref(docHandle),
+							ctypes.byref(ID),
+							ctypes.byref(node),
+						)
+						find(vbuf, handle, 0, j % 2, {"role": ["40"]})
+						lib.VBuf_setSelectionOffsets(handle, 0, 0)
+
+				def updater() -> None:
+					barrier.wait()
+					for _ in range(10):
+						vbuf.update(handle, updateStream)
+
+				def destroyer(spins: int) -> None:
+					barrier.wait()
+					for _ in range(spins):
+						time.sleep(0)
+					vbuf.destroy(handle)
+
+				threads = [
+					threading.Thread(target=reader),
+					threading.Thread(target=updater),
+					threading.Thread(target=destroyer, args=(roundIndex % 5,)),
+					threading.Thread(target=destroyer, args=((roundIndex + 2) % 5,)),
+				]
+				for thread in threads:
+					thread.start()
+				for thread in threads:
+					thread.join()
+				assert lib.VBuf_getTextLength(handle) == 0
+				assert vbuf.VBuf_getTextInRange(handle, 0, 5, False) is None
+				assert not vbuf.update(handle, updateStream)
+				vbuf.destroy(handle)
+
+			for roundIndex in range(destroyRounds):
+				runDestroyRound(roundIndex)
+
+		adoptSwaps = 0
+		if adoptSwapIterations > 0:
+			first = vbuf.create()
+			second = vbuf.create()
+			vbuf.build(first, Stream(document("Alpha.")))
+			vbuf.build(second, Stream(document("Beta.")))
+			barrier = threading.Barrier(2)
+			counts = [0, 0]
+
+			def swapper(slot: int, target: int, replacement: int) -> None:
+				barrier.wait()
+				ok = 0
+				for _ in range(adoptSwapIterations):
+					ok += lib.VBufLinux_adopt(target, replacement, 1, 1)
+				counts[slot] = ok
+
+			threads = [
+				threading.Thread(target=swapper, args=(0, first, second)),
+				threading.Thread(target=swapper, args=(1, second, first)),
+			]
+			for thread in threads:
+				thread.start()
+			for thread in threads:
+				thread.join()
+			adoptSwaps = counts[0] + counts[1]
+			assert {textOf(vbuf, first), textOf(vbuf, second)} == {"Alpha.HeadingLast.", "Beta.HeadingLast."}
+			vbuf.destroy(first)
+			vbuf.destroy(second)
+
+		if adoptDestroyRounds > 0:
+
+			def runAdoptDestroyRound(roundIndex: int) -> None:
+				target = vbuf.create()
+				replacement = vbuf.create()
+				vbuf.build(target, Stream(document("Target.")))
+				vbuf.build(replacement, Stream(document("Replacement.")))
+				destroyTarget = (roundIndex % 2) == 1
+				barrier = threading.Barrier(2)
+				adoptOutcome = [-1]
+
+				def adopter() -> None:
+					barrier.wait()
+					adoptOutcome[0] = lib.VBufLinux_adopt(target, replacement, 1, 1)
+
+				def killer() -> None:
+					barrier.wait()
+					vbuf.destroy(target if destroyTarget else replacement)
+
+				threads = [
+					threading.Thread(target=adopter),
+					threading.Thread(target=killer),
+				]
+				for thread in threads:
+					thread.start()
+				for thread in threads:
+					thread.join()
+				assert adoptOutcome[0] in (0, 1)
+				destroyed = target if destroyTarget else replacement
+				survivor = replacement if destroyTarget else target
+				assert lib.VBuf_getTextLength(destroyed) == 0
+				assert textOf(vbuf, survivor) in ("Target.HeadingLast.", "Replacement.HeadingLast.")
+				vbuf.destroy(survivor)
+
+			for roundIndex in range(adoptDestroyRounds):
+				runAdoptDestroyRound(roundIndex)
+	finally:
+		threading.excepthook = oldHook
+
+	return {
+		"destroyRounds": destroyRounds,
+		"adoptSwaps": adoptSwaps,
+		"adoptDestroyRounds": adoptDestroyRounds,
+		"errors": errors,
+	}
+
+
+def runDestroyAndAdoptWorkload(
+	tmp_path: Path,
+	library: Path,
+	*,
+	destroyRounds: int,
+	adoptSwapIterations: int,
+	adoptDestroyRounds: int,
+	env: dict | None = None,
+	timeout: int = 120,
+) -> dict:
+	script = tmp_path / "destroy_adopt_workload.py"
+	parts = [
+		"import ctypes",
+		"import importlib.util",
+		"import json",
+		"import sys",
+		*(
+			inspect.getsource(f)
+			for f in (
+				units,
+				string,
+				attributes,
+				control,
+				text,
+				replace,
+				reuse,
+				Stream,
+				loadBinding,
+				textOf,
+				lineAt,
+				findSpec,
+				find,
+				document,
+				_destroyAndAdoptWorkload,
+			)
+		),
+		(
+			f"print(json.dumps(_destroyAndAdoptWorkload("
+			f"{str(BINDING)!r}, sys.argv[1], {destroyRounds}, {adoptSwapIterations}, {adoptDestroyRounds})))"
+		),
+	]
+	script.write_text("\n\n".join(parts), encoding="utf-8")
+	done = subprocess.run(
+		[sys.executable, "-I", str(script), str(library)],
+		capture_output=True,
+		text=True,
+		timeout=timeout,
+		env={**os.environ, **(env or {})},
+		check=False,
+	)
+	assert done.returncode == 0, (
+		f"destroy/adopt workload ended with {harness.describeExit(done.returncode)}:\n{done.stderr[-6000:]}"
+	)
+	assert "Sanitizer" not in done.stderr and "runtime error" not in done.stderr, done.stderr[-6000:]
+	counts = json.loads(done.stdout.strip().splitlines()[-1])
+	assert counts["errors"] == []
+	assert counts["destroyRounds"] == destroyRounds
+	assert counts["adoptSwaps"] == adoptSwapIterations * 2
+	assert counts["adoptDestroyRounds"] == adoptDestroyRounds
+	return counts
+
+
+def _selectionAndDirectionWorkload(binding: str, library: str, concurrentIterations: int) -> dict:
+	"""Verifies selection bounds (C1/C2), concurrent adopt+setSelection invariant, and invalid
+	findNodeByAttributes directions (C3)."""
+	import threading
+
+	vbuf = loadBinding(binding, library)
+	lib = vbuf.lib()
+	errors: list[str] = []
+	oldHook = threading.excepthook
+
+	def onThreadError(args) -> None:
+		errors.append(f"{args.exc_type.__name__}: {args.exc_value}")
+
+	def selOf(handle: int) -> tuple[int, int]:
+		start, end = ctypes.c_int(), ctypes.c_int()
+		assert lib.VBuf_getSelectionOffsets(handle, ctypes.byref(start), ctypes.byref(end)) == 1
+		return start.value, end.value
+
+	def shortDoc(aText: str = "12345", bText: str = "67890") -> str:
+		return control(
+			1,
+			control(2, text(aText), block=True),
+			control(3, text(bText), block=True),
+			block=True,
+		)
+
+	threading.excepthook = onThreadError
+	try:
+		# 1. Invalid setSelectionOffsets rejected; out-of-range clamped cleanly; adopt/update at end.
+		a = vbuf.create()
+		b = vbuf.create()
+		vbuf.build(a, Stream(shortDoc()))
+		vbuf.build(b, Stream(shortDoc("AB", "CD")))
+		assert lib.VBuf_setSelectionOffsets(a, -1, 0) == 0
+		assert lib.VBuf_setSelectionOffsets(a, 0, -1) == 0
+		assert lib.VBuf_setSelectionOffsets(a, 5, 2) == 0
+		assert lib.VBuf_setSelectionOffsets(a, 100, 105) == 1
+		s, e = selOf(a)
+		length = lib.VBuf_getTextLength(a)
+		assert length == 10 and (s, e) == (10, 10)
+		# C1: adopt when selectionStart == getTextLength() (>= length) must not read uninitialized stack.
+		assert lib.VBufLinux_adopt(a, b, 1, 1) == 1
+		sA, eA = selOf(a)
+		lenA = lib.VBuf_getTextLength(a)
+		assert lenA == 4 and 0 <= sA <= eA <= lenA
+		sB, eB = selOf(b)
+		lenB = lib.VBuf_getTextLength(b)
+		assert lenB == 10 and 0 <= sB <= eB <= lenB
+		# Also update when selectionStart == getTextLength().
+		assert lib.VBuf_setSelectionOffsets(a, 100, 105) == 1
+		assert selOf(a) == (4, 4)
+		assert vbuf.update(a, Stream(replace(1, shortDoc("12345", "67890"))))
+		sU, eU = selOf(a)
+		lenU = lib.VBuf_getTextLength(a)
+		assert lenU == 10 and 0 <= sU <= eU <= lenU
+		vbuf.destroy(a)
+		vbuf.destroy(b)
+
+		# 2. C2 (B1): (1, INT_MAX) selection followed by shifting and shrinking VBufLinux_adopt.
+		a = vbuf.create()
+		b = vbuf.create()
+		c = vbuf.create()
+		vbuf.build(a, Stream(shortDoc()))
+		shifted = control(
+			1,
+			control(9, text("PREFX"), block=True),
+			control(2, text("12345"), block=True),
+			control(3, text("67890"), block=True),
+			block=True,
+		)
+		vbuf.build(b, Stream(shifted))
+		vbuf.build(c, Stream(shortDoc("X", "Y")))
+		assert lib.VBuf_setSelectionOffsets(a, 1, 2_147_483_647) == 1
+		assert selOf(a) == (1, 10)
+		assert lib.VBufLinux_adopt(a, b, 1, 1) == 1
+		sShift, eShift = selOf(a)
+		lenShift = lib.VBuf_getTextLength(a)
+		assert lenShift == 15 and 0 <= sShift <= eShift <= lenShift
+		assert (sShift, eShift) == (6, 15)
+		sOld, eOld = selOf(b)
+		assert 0 <= sOld <= eOld <= lib.VBuf_getTextLength(b)
+		assert lib.VBuf_setSelectionOffsets(a, 1, 2_147_483_647) == 1
+		assert lib.VBufLinux_adopt(a, c, 1, 1) == 1
+		sShrink, eShrink = selOf(a)
+		lenShrink = lib.VBuf_getTextLength(a)
+		assert lenShrink == 2 and 0 <= sShrink <= eShrink <= lenShrink
+		vbuf.destroy(a)
+		vbuf.destroy(b)
+		vbuf.destroy(c)
+
+		# 3. C2 (B2): (1, INT_MAX) selection followed by shifting and shrinking VBufLinux_update.
+		a = vbuf.create()
+		vbuf.build(a, Stream(shortDoc()))
+		assert lib.VBuf_setSelectionOffsets(a, 1, 2_147_483_647) == 1
+		assert selOf(a) == (1, 10)
+		shiftedUpd = control(
+			1,
+			control(9, text("PREF"), block=True),
+			control(2, text("12345"), block=True),
+			control(3, text("67890"), block=True),
+			block=True,
+		)
+		assert vbuf.update(a, Stream(replace(1, shiftedUpd)))
+		sUpd, eUpd = selOf(a)
+		lenUpd = lib.VBuf_getTextLength(a)
+		assert lenUpd == 14 and 0 <= sUpd <= eUpd <= lenUpd
+		assert (sUpd, eUpd) == (5, 14)
+		assert lib.VBuf_setSelectionOffsets(a, 1, 2_147_483_647) == 1
+		assert vbuf.update(a, Stream(replace(1, shortDoc("A", "B"))))
+		sUpdShrink, eUpdShrink = selOf(a)
+		assert 0 <= sUpdShrink <= eUpdShrink <= lib.VBuf_getTextLength(a)
+		vbuf.destroy(a)
+
+		# 4. C2 (Probe 2b): Concurrent len-1 setSelectionOffsets racing shrinking VBufLinux_adopt.
+		longDoc = control(1, control(2, text("Long text " * 43), block=True), block=True)
+		smallDoc = control(1, control(2, text("Short text" * 4), block=True), block=True)
+		a = vbuf.create()
+		b = vbuf.create()
+		vbuf.build(a, Stream(longDoc))
+		vbuf.build(b, Stream(smallDoc))
+		maxLen = max(lib.VBuf_getTextLength(a), lib.VBuf_getTextLength(b))
+		barrier = threading.Barrier(3)
+		stop = threading.Event()
+		stats = {"checks": 0, "inverted": 0, "outOfBounds": 0, "adopts": 0}
+
+		def adopter() -> None:
+			barrier.wait()
+			ok = 0
+			for _ in range(concurrentIterations):
+				ok += lib.VBufLinux_adopt(a, b, 1, 1)
+			stats["adopts"] = ok
+			stop.set()
+
+		def setter() -> None:
+			barrier.wait()
+			step = 0
+			while not stop.is_set():
+				curLen = lib.VBuf_getTextLength(a)
+				if step % 8 == 0:
+					lib.VBuf_setSelectionOffsets(a, 1, 2_147_483_647)
+				else:
+					last = max(curLen - 1, 0)
+					lib.VBuf_setSelectionOffsets(a, last, last)
+				step += 1
+
+		def checker() -> None:
+			start, end = ctypes.c_int(), ctypes.c_int()
+			barrier.wait()
+			count = 0
+			inverted = 0
+			outOfBounds = 0
+			while count < concurrentIterations or not stop.is_set():
+				if lib.VBuf_getSelectionOffsets(a, ctypes.byref(start), ctypes.byref(end)) == 1:
+					if start.value > end.value:
+						inverted += 1
+					if start.value < 0 or end.value < 0 or end.value > maxLen:
+						outOfBounds += 1
+				count += 1
+			stats["checks"] = count
+			stats["inverted"] = inverted
+			stats["outOfBounds"] = outOfBounds
+
+		threads = [
+			threading.Thread(target=adopter),
+			threading.Thread(target=setter),
+			threading.Thread(target=checker),
+		]
+		for thread in threads:
+			thread.start()
+		for thread in threads:
+			thread.join()
+		vbuf.destroy(a)
+		vbuf.destroy(b)
+
+		# 5. C3: Invalid direction values in VBuf_findNodeByAttributes return 0 and zero *foundNode.
+		a = vbuf.create()
+		vbuf.build(a, Stream(document()))
+		names, regexp = findSpec({"role": ["40"]})
+		namesBuf = (ctypes.c_uint16 * len(names)).from_buffer_copy(names.encode("utf-16-le"))
+		regexpBuf = (ctypes.c_uint16 * len(regexp)).from_buffer_copy(regexp.encode("utf-16-le"))
+		start, end = ctypes.c_int(), ctypes.c_int()
+		badDirectionsRejected = 0
+		for badDir in (-2_147_483_648, -1, 3, 99, 2_147_483_647):
+			for off in (-1, 0):
+				node = ctypes.c_uint64(0xDEAD)
+				ret = lib.VBuf_findNodeByAttributes(
+					a,
+					off,
+					badDir,
+					namesBuf,
+					len(names),
+					regexpBuf,
+					len(regexp),
+					ctypes.byref(start),
+					ctypes.byref(end),
+					ctypes.byref(node),
+				)
+				assert ret == 0 and node.value == 0, (badDir, off, ret, node.value)
+				badDirectionsRejected += 1
+		# Sanity-check valid directions 0 (forward), 1 (back), and 2 (up).
+		fwd = find(vbuf, a, -1, 0, {"role": ["40"]})
+		assert fwd is not None
+		back = find(vbuf, a, lib.VBuf_getTextLength(a) - 1, 1, {"role": ["40"]})
+		assert back is not None and back[0] == fwd[0]
+		up = find(vbuf, a, fwd[1], 2, {"role": ["40"]})
+		assert up is not None and up[0] == fwd[0]
+		vbuf.destroy(a)
+	finally:
+		threading.excepthook = oldHook
+
+	return {
+		"errors": errors,
+		"adopts": stats["adopts"],
+		"checks": stats["checks"],
+		"inverted": stats["inverted"],
+		"outOfBounds": stats["outOfBounds"],
+		"badDirectionsRejected": badDirectionsRejected,
+	}
+
+
+def runSelectionAndDirectionWorkload(
+	tmp_path: Path,
+	library: Path,
+	*,
+	concurrentIterations: int,
+	env: dict | None = None,
+	timeout: int = 120,
+) -> dict:
+	script = tmp_path / "selection_direction_workload.py"
+	parts = [
+		"import ctypes",
+		"import importlib.util",
+		"import json",
+		"import sys",
+		*(
+			inspect.getsource(f)
+			for f in (
+				units,
+				string,
+				attributes,
+				control,
+				text,
+				replace,
+				reuse,
+				Stream,
+				loadBinding,
+				findSpec,
+				find,
+				document,
+				_selectionAndDirectionWorkload,
+			)
+		),
+		(
+			f"print(json.dumps(_selectionAndDirectionWorkload("
+			f"{str(BINDING)!r}, sys.argv[1], {concurrentIterations})))"
+		),
+	]
+	script.write_text("\n\n".join(parts), encoding="utf-8")
+	done = subprocess.run(
+		[sys.executable, "-I", str(script), str(library)],
+		capture_output=True,
+		text=True,
+		timeout=timeout,
+		env={**os.environ, **(env or {})},
+		check=False,
+	)
+	assert done.returncode == 0, (
+		f"selection/direction workload ended with {harness.describeExit(done.returncode)}:\n"
+		f"{done.stderr[-6000:]}"
+	)
+	assert "Sanitizer" not in done.stderr and "runtime error" not in done.stderr, done.stderr[-6000:]
+	counts = json.loads(done.stdout.strip().splitlines()[-1])
+	assert counts["errors"] == []
+	assert counts["adopts"] == concurrentIterations
+	assert counts["checks"] >= concurrentIterations
+	assert counts["inverted"] == 0
+	assert counts["outOfBounds"] == 0
+	assert counts["badDirectionsRejected"] == 10
+	return counts
+
+
+def test_selectionClampingAndFindDirectionBounds(tmp_path: Path, library: Path):
+	runSelectionAndDirectionWorkload(tmp_path, library, concurrentIterations=400)
+
+
 def test_sanitizerBuild(tmp_path: Path):
 	library = buildLibrary(tmp_path / "libnvdaVbuf-asan.so", "asan")
 	runtime = subprocess.run(
@@ -725,16 +1267,28 @@ def test_sanitizerBuild(tmp_path: Path):
 	)
 	preload = runtime.stdout.strip()
 	assert os.path.isabs(preload), f"g++ does not know where libasan is: {preload!r}"
-	runWorkload(
+	asanEnv = {
+		"LD_PRELOAD": preload,
+		# CPython frees little at exit by design; its leaks are not ours to report.
+		"ASAN_OPTIONS": "detect_leaks=0:abort_on_error=0:halt_on_error=1",
+		"UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
+	}
+	runWorkload(tmp_path, library, 2_000, env=asanEnv)
+	runDestroyAndAdoptWorkload(
 		tmp_path,
 		library,
-		2_000,
-		env={
-			"LD_PRELOAD": preload,
-			# CPython frees little at exit by design; its leaks are not ours to report.
-			"ASAN_OPTIONS": "detect_leaks=0:abort_on_error=0:halt_on_error=1",
-			"UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
-		},
+		destroyRounds=60,
+		adoptSwapIterations=100,
+		adoptDestroyRounds=50,
+		env=asanEnv,
+		timeout=300,
+	)
+	runSelectionAndDirectionWorkload(
+		tmp_path,
+		library,
+		concurrentIterations=150,
+		env=asanEnv,
+		timeout=300,
 	)
 
 
@@ -983,3 +1537,1114 @@ def test_theRestOfALargePageIsBuiltOffTheMainThread(tmp_path: Path, library: Pat
 	assert len(text) > LARGE_PARAGRAPHS * 20
 	# The caret stays as far into its paragraph as it was.
 	assert caret == len("Paragraph 0 of the whole page. Paragraph 1 of ")
+
+
+def test_heavyReplacementBuildDoesNotStallOtherBufferReadsOrLifecycle(tmp_path: Path, library: Path):
+	result = runScript(
+		tmp_path,
+		library,
+		"""
+		import threading
+		import time
+
+		lib = vbuf.lib()
+		paragraphs = 30_000
+		while True:
+			batchText = replace(1, largeDocument(paragraphs, "of the whole page"))
+			largeStream = Stream(batchText)
+			probe = vbuf.create()
+			docHandle, ID = ctypes.c_int(), ctypes.c_int()
+			t0 = time.perf_counter()
+			ok = lib.VBufLinux_buildReplacement(
+				probe, largeStream.pointer, largeStream.length, ctypes.byref(docHandle), ctypes.byref(ID)
+			)
+			calibration = time.perf_counter() - t0
+			vbuf.destroy(probe)
+			assert ok == 1
+			if calibration >= 0.08 or paragraphs >= 120_000:
+				break
+			paragraphs *= 2
+
+		bufferA = vbuf.create()
+		vbuf.build(bufferA, Stream(document()))
+		bufferB = vbuf.create()
+
+		buildStarted = threading.Event()
+		buildDone = threading.Event()
+		buildInfo = {}
+		lifecycleStats = {"ops": 0, "maxLatency": 0.0}
+		readStats = {"ops": 0, "maxLatency": 0.0}
+		errors = []
+
+		def heavyBuilder() -> None:
+			try:
+				docHandle, ID = ctypes.c_int(), ctypes.c_int()
+				buildStarted.set()
+				t0 = time.perf_counter()
+				res = lib.VBufLinux_buildReplacement(
+					bufferB,
+					largeStream.pointer,
+					largeStream.length,
+					ctypes.byref(docHandle),
+					ctypes.byref(ID),
+				)
+				buildInfo["duration"] = time.perf_counter() - t0
+				buildInfo["result"] = res
+				buildInfo["docHandle"] = docHandle.value
+				buildInfo["ID"] = ID.value
+			except Exception as exc:
+				errors.append(f"builder: {exc}")
+			finally:
+				buildDone.set()
+
+		def lifecycleChurn() -> None:
+			try:
+				buildStarted.wait()
+				time.sleep(0.005)
+				while not buildDone.is_set():
+					t0 = time.perf_counter()
+					handle = vbuf.create()
+					vbuf.destroy(handle)
+					dt = time.perf_counter() - t0
+					lifecycleStats["ops"] += 1
+					if dt > lifecycleStats["maxLatency"]:
+						lifecycleStats["maxLatency"] = dt
+			except Exception as exc:
+				errors.append(f"lifecycle: {exc}")
+
+		def reader() -> None:
+			try:
+				buildStarted.wait()
+				time.sleep(0.005)
+				while not buildDone.is_set():
+					t0 = time.perf_counter()
+					length = lib.VBuf_getTextLength(bufferA)
+					textVal = vbuf.VBuf_getTextInRange(bufferA, 0, length, False)
+					lineAt(vbuf, bufferA, 0)
+					dt = time.perf_counter() - t0
+					assert textVal == "First paragraph.HeadingLast."
+					readStats["ops"] += 1
+					if dt > readStats["maxLatency"]:
+						readStats["maxLatency"] = dt
+			except Exception as exc:
+				errors.append(f"reader: {exc}")
+
+		threads = [
+			threading.Thread(target=heavyBuilder),
+			threading.Thread(target=lifecycleChurn),
+			threading.Thread(target=reader),
+		]
+		for thread in threads:
+			thread.start()
+		for thread in threads:
+			thread.join()
+
+		# Also prove freeing a huge buffer runs outside the registry lock and does not stall reads on A.
+		readerReady = threading.Event()
+		measureDestroy = threading.Event()
+		destroyDone = threading.Event()
+		destroyReadStats = {"ops": 0, "maxLatency": 0.0}
+
+		def destroyReader() -> None:
+			try:
+				warm = 0
+				while not destroyDone.is_set():
+					t0 = time.perf_counter()
+					length = lib.VBuf_getTextLength(bufferA)
+					textVal = vbuf.VBuf_getTextInRange(bufferA, 0, length, False)
+					dt = time.perf_counter() - t0
+					assert textVal == "First paragraph.HeadingLast."
+					warm += 1
+					if warm == 10:
+						readerReady.set()
+					if measureDestroy.is_set():
+						destroyReadStats["ops"] += 1
+						if dt > destroyReadStats["maxLatency"]:
+							destroyReadStats["maxLatency"] = dt
+			except Exception as exc:
+				errors.append(f"destroyReader: {exc}")
+
+		readerThread = threading.Thread(target=destroyReader)
+		readerThread.start()
+		readerReady.wait(5.0)
+		measureDestroy.set()
+		t0 = time.perf_counter()
+		vbuf.destroy(bufferB)
+		destroyDuration = time.perf_counter() - t0
+		destroyDone.set()
+		readerThread.join()
+
+		destroyedEmpty = lib.VBuf_getTextLength(bufferB) == 0
+		vbuf.destroy(bufferA)
+		result.update(
+			errors=errors,
+			paragraphs=paragraphs,
+			buildResult=buildInfo["result"],
+			docHandle=buildInfo["docHandle"],
+			ID=buildInfo["ID"],
+			buildDuration=buildInfo["duration"],
+			lifecycleOpsDuringBuild=lifecycleStats["ops"],
+			maxLifecycleLatency=lifecycleStats["maxLatency"],
+			readsDuringBuild=readStats["ops"],
+			maxReadLatency=readStats["maxLatency"],
+			destroyDuration=destroyDuration,
+			readsDuringDestroy=destroyReadStats["ops"],
+			maxDestroyReadLatency=destroyReadStats["maxLatency"],
+			destroyedEmpty=destroyedEmpty,
+		)
+		""",
+		timeout=120,
+	)
+	assert result["errors"] == []
+	assert result["buildResult"] == 1
+	assert (result["docHandle"], result["ID"]) == (1, 1)
+	assert result["lifecycleOpsDuringBuild"] >= 5
+	assert result["readsDuringBuild"] >= 50
+	assert result["maxReadLatency"] < result["buildDuration"] * 0.5
+	assert result["maxLifecycleLatency"] < result["buildDuration"] * 0.5
+	assert result["destroyedEmpty"] is True
+	assert result["readsDuringDestroy"] >= 1
+	assert result["maxDestroyReadLatency"] < max(result["destroyDuration"] * 0.8, 0.02)
+
+
+def test_concurrentReadUpdateAndDestroySameBuffer(tmp_path: Path, library: Path):
+	runDestroyAndAdoptWorkload(
+		tmp_path,
+		library,
+		destroyRounds=200,
+		adoptSwapIterations=0,
+		adoptDestroyRounds=0,
+	)
+
+
+def test_adoptAndRegistryEdgeCases(tmp_path: Path, library: Path, vbuf: ModuleType, buffers):
+	lib = vbuf.lib()
+	first = buffers(document("Alpha."))
+	second = buffers(document("Beta."))
+	gone = vbuf.create()
+	vbuf.build(gone, Stream(document("Gone.")))
+	vbuf.destroy(gone)
+
+	# Self-swap, null, invalid, and destroyed handles are refused without deadlock or mutation.
+	assert lib.VBufLinux_adopt(first, first, 1, 1) == 0
+	assert textOf(vbuf, first) == "Alpha.HeadingLast."
+	assert lib.VBufLinux_adopt(first, None, 1, 1) == 0
+	assert lib.VBufLinux_adopt(None, second, 1, 1) == 0
+	assert lib.VBufLinux_adopt(None, None, 1, 1) == 0
+	assert lib.VBufLinux_adopt(first, 0x12345678, 1, 1) == 0
+	assert lib.VBufLinux_adopt(0x12345678, second, 1, 1) == 0
+	assert lib.VBufLinux_adopt(first, gone, 1, 1) == 0
+	assert lib.VBufLinux_adopt(gone, second, 1, 1) == 0
+
+	# Destroy edge cases are safe no-ops.
+	lib.VBufLinux_destroy(None)
+	lib.VBufLinux_destroy(0)
+	lib.VBufLinux_destroy(0x12345678)
+	lib.VBufLinux_destroy(gone)
+
+	# Null pointer with non-zero length is rejected cleanly by update and findNodeByAttributes.
+	assert lib.VBufLinux_update(first, None, 10) == 0
+	assert textOf(vbuf, first) == "Alpha.HeadingLast."
+	assert lib.VBufLinux_update(first, None, 0) == 1
+	start, end, node = ctypes.c_int(), ctypes.c_int(), ctypes.c_uint64(99)
+	assert (
+		lib.VBuf_findNodeByAttributes(
+			first, -1, 0, None, 5, None, 0, ctypes.byref(start), ctypes.byref(end), ctypes.byref(node)
+		)
+		== 0
+	)
+	assert node.value == 0
+	node.value = 99
+	assert (
+		lib.VBuf_findNodeByAttributes(
+			first, -1, 0, None, 0, None, 5, ctypes.byref(start), ctypes.byref(end), ctypes.byref(node)
+		)
+		== 0
+	)
+	assert node.value == 0
+	assert lib.VBuf_findNodeByAttributes(first, -1, 0, None, 0, None, 0, None, None, None) == 0
+
+	# buildReplacement rejects null out-pointers, non-empty/destroyed targets, multi-S, and R batches.
+	docHandle, ID = ctypes.c_int(), ctypes.c_int()
+	oneReplace = Stream(replace(1, document("Fresh.")))
+	empty = vbuf.create()
+	assert empty != gone
+	try:
+		assert (
+			lib.VBufLinux_buildReplacement(
+				empty, oneReplace.pointer, oneReplace.length, None, ctypes.byref(ID)
+			)
+			== 0
+		)
+		assert (
+			lib.VBufLinux_buildReplacement(
+				empty, oneReplace.pointer, oneReplace.length, ctypes.byref(docHandle), None
+			)
+			== 0
+		)
+		assert (
+			lib.VBufLinux_buildReplacement(
+				first, oneReplace.pointer, oneReplace.length, ctypes.byref(docHandle), ctypes.byref(ID)
+			)
+			== 0
+		)
+		assert textOf(vbuf, first) == "Alpha.HeadingLast."
+		assert (
+			lib.VBufLinux_buildReplacement(
+				gone, oneReplace.pointer, oneReplace.length, ctypes.byref(docHandle), ctypes.byref(ID)
+			)
+			== 0
+		)
+		multi = Stream(replace(2, control(2, text("A"))) + replace(4, control(4, text("B"))))
+		assert (
+			lib.VBufLinux_buildReplacement(
+				empty, multi.pointer, multi.length, ctypes.byref(docHandle), ctypes.byref(ID)
+			)
+			== 0
+		)
+		assert lib.VBuf_getTextLength(empty) == 0
+		withReuse = Stream(replace(1, control(1, reuse(2), block=True)))
+		assert (
+			lib.VBufLinux_buildReplacement(
+				empty, withReuse.pointer, withReuse.length, ctypes.byref(docHandle), ctypes.byref(ID)
+			)
+			== 0
+		)
+		assert lib.VBuf_getTextLength(empty) == 0
+	finally:
+		vbuf.destroy(empty)
+
+	# Concurrent opposite-order adopt(A, B) / adopt(B, A) and racing adopt + destroy.
+	runDestroyAndAdoptWorkload(
+		tmp_path,
+		library,
+		destroyRounds=0,
+		adoptSwapIterations=500,
+		adoptDestroyRounds=100,
+	)
+
+
+def test_vbufLibConcurrentFirstLoadInitializesOnce(tmp_path: Path, library: Path):
+	done = harness.runChild(
+		tmp_path,
+		"""
+		import ctypes
+		import threading
+		import time
+		from linuxPlatform import vbufLib
+
+		assert vbufLib._lib is None
+		origCDLL = ctypes.CDLL
+		origBind = vbufLib._bind
+		counts = {"cdll": 0, "bind": 0}
+		countLock = threading.Lock()
+
+		def slowCDLL(*args, **kwargs):
+			with countLock:
+				counts["cdll"] += 1
+			time.sleep(0.05)
+			return origCDLL(*args, **kwargs)
+
+		def slowBind(dll):
+			with countLock:
+				counts["bind"] += 1
+			time.sleep(0.02)
+			origBind(dll)
+
+		ctypes.CDLL = slowCDLL
+		vbufLib._bind = slowBind
+
+		workers = 16
+		barrier = threading.Barrier(workers)
+		seen = [None] * workers
+		errors = []
+
+		def caller(slot: int) -> None:
+			try:
+				barrier.wait()
+				dll = vbufLib.lib()
+				handle = vbufLib.create()
+				assert handle
+				vbufLib.destroy(handle)
+				seen[slot] = {
+					"id": id(dll),
+					"createRestype": dll.VBufLinux_create.restype is ctypes.c_void_p,
+					"createArgtypes": dll.VBufLinux_create.argtypes == (),
+					"rangeRestype": dll.VBuf_getTextInRange.restype is ctypes.c_void_p,
+				}
+			except Exception as exc:
+				errors.append(f"{type(exc).__name__}: {exc}")
+
+		threads = [threading.Thread(target=caller, args=(i,)) for i in range(workers)]
+		for thread in threads:
+			thread.start()
+		for thread in threads:
+			thread.join()
+
+		result = {
+			"cdllCalls": counts["cdll"],
+			"bindCalls": counts["bind"],
+			"uniqueIds": len({entry["id"] for entry in seen if entry is not None}),
+			"allBound": all(
+				entry is not None
+				and entry["createRestype"]
+				and entry["createArgtypes"]
+				and entry["rangeRestype"]
+				for entry in seen
+			),
+			"errors": errors,
+		}
+		""",
+		env={"LINDA_VBUF_LIB": str(library)},
+	)
+	done.assertClean()
+	assert done.value == {
+		"cdllCalls": 1,
+		"bindCalls": 1,
+		"uniqueIds": 1,
+		"allBound": True,
+		"errors": [],
+	}
+
+
+def test_vbufLibFailedFirstLoadIsRetryable(tmp_path: Path, library: Path):
+	done = harness.runChild(
+		tmp_path,
+		f"""
+		import os
+		from linuxPlatform import vbufLib
+
+		failed = False
+		try:
+			vbufLib.lib()
+		except FileNotFoundError:
+			failed = True
+		libAfterFailure = vbufLib._lib
+		lockHeld = vbufLib._loadLock.locked()
+
+		os.environ["LINDA_VBUF_LIB"] = {str(library)!r}
+		dll = vbufLib.lib()
+		handle = vbufLib.create()
+		length = dll.VBuf_getTextLength(handle)
+		vbufLib.destroy(handle)
+		result = {{
+			"failed": failed,
+			"libAfterFailure": libAfterFailure is None,
+			"lockHeld": lockHeld,
+			"loaded": dll is vbufLib._lib and bool(handle) and length == 0,
+		}}
+		""",
+		env={"LINDA_VBUF_LIB": None},
+	)
+	done.assertClean()
+	assert done.value == {
+		"failed": True,
+		"libAfterFailure": True,
+		"lockHeld": False,
+		"loaded": True,
+	}
+
+
+def test_vbufUpdatesTerminateLifecycleAndBoundedJoin(tmp_path: Path, library: Path):
+	doc = document()
+	fullReplace = replace(1, document("Replaced."))
+	done = harness.runChild(
+		tmp_path,
+		f"""
+		import ctypes
+		import queue
+		import threading
+		import time
+		import queueHandler
+		from linuxPlatform import vbufEngine, vbufLib, vbufUpdates
+
+		class FakeStream:
+			def __init__(self, value: str, replacement=None):
+				data = value.encode("utf-16-le", "surrogatepass")
+				self.array = (ctypes.c_uint16 * (len(data) // 2)).from_buffer_copy(data)
+				self.pointer = ctypes.addressof(self.array)
+				self.length = len(data) // 2
+				self.replacement = replacement
+				self.freedCount = 0
+
+			def free(self):
+				self.freedCount += 1
+
+		class Batch:
+			def __init__(self, stream, busName, docPath, events, info=None):
+				self.stream = stream
+				self.busName = busName
+				self.docPath = docPath
+				self.events = events
+				self.info = info or {{}}
+
+		class FakeBuffer:
+			def __init__(self, busName: str, docPath: str):
+				self.busName = busName
+				self.docPath = docPath
+				self.VBufHandle = ctypes.c_void_p(vbufLib.create())
+				vbufLib.build(self.VBufHandle.value, FakeStream({doc!r}))
+				self.touched = False
+				self.events = []
+
+			def applyUpdate(self, stream):
+				self.touched = True
+				return vbufLib.update(self.VBufHandle.value, stream)
+
+			def onEngineEvents(self, events, info):
+				self.touched = True
+				self.events.append(list(events))
+
+		# 1. Never-started & double-terminate: zero dlopen, clean no-op.
+		vbufUpdates.terminate()
+		vbufUpdates.terminate()
+		neverStarted = {{
+			"vbufLibLoaded": vbufLib._lib is not None,
+			"vbufEngineLoaded": vbufEngine._lib is not None,
+			"thread": vbufUpdates._thread is not None,
+		}}
+
+		# 2. Drain _held, _ready, _spent and clear _buffers; second terminate is idempotent.
+		shutdownCalls = []
+		vbufEngine.shutdown = lambda: shutdownCalls.append(True)
+		lib = vbufLib.lib()
+
+		def builtHandle():
+			h = vbufLib.create()
+			vbufLib.build(h, FakeStream({doc!r}))
+			assert lib.VBuf_getTextLength(h) > 0
+			return h
+
+		heldHandle = builtHandle()
+		readyHandle = builtHandle()
+		spentHandle = builtHandle()
+		heldStream = FakeStream({fullReplace!r}, replacement=(heldHandle, 1, 1))
+		readyStream = FakeStream({fullReplace!r}, replacement=(readyHandle, 1, 1))
+		buf0 = FakeBuffer(":1.1", "/doc/0")
+		with vbufUpdates._lock:
+			vbufUpdates._buffers[(buf0.busName, buf0.docPath)] = buf0
+			vbufUpdates._held[(":1.2", "/doc/held")] = [(time.monotonic(), Batch(heldStream, ":1.2", "/doc/held", ("complete",)))]
+			vbufUpdates._ready.append(Batch(readyStream, ":1.3", "/doc/ready", ("complete",)))
+			vbufUpdates._spent.append(spentHandle)
+
+		vbufUpdates.terminate()
+		vbufUpdates.terminate()
+		drained = {{
+			"freed": [heldStream.freedCount, readyStream.freedCount],
+			"handlesDead": [
+				lib.VBuf_getTextLength(heldHandle) == 0,
+				lib.VBuf_getTextLength(readyHandle) == 0,
+				lib.VBuf_getTextLength(spentHandle) == 0,
+			],
+			"empty": (
+				not vbufUpdates._buffers
+				and not vbufUpdates._held
+				and not vbufUpdates._ready
+				and not vbufUpdates._spent
+			),
+		}}
+
+		# 3. Stale post-terminate _applyToBuffer does not touch buffer and destroys replacement immediately.
+		staleHandle = builtHandle()
+		staleStream = FakeStream({fullReplace!r}, replacement=(staleHandle, 1, 1))
+		vbufUpdates._applyToBuffer(buf0, Batch(staleStream, buf0.busName, buf0.docPath, ("complete",)))
+		staleAfter = {{
+			"touched": buf0.touched,
+			"freed": staleStream.freedCount,
+			"handleDead": lib.VBuf_getTextLength(staleHandle) == 0,
+			"spentEmpty": not vbufUpdates._spent,
+		}}
+		vbufLib.destroy(buf0.VBufHandle.value)
+
+		# 4. Mid-buildReplacement shutdown cancellation: no queueFunction, replacement destroyed immediately.
+		origBuildReplacement = vbufLib.buildReplacement
+		enteredBuild = threading.Event()
+		proceedBuild = threading.Event()
+		builtHandles = []
+
+		def pausingBuildReplacement(stream):
+			res = origBuildReplacement(stream)
+			builtHandles.append(res[0])
+			enteredBuild.set()
+			proceedBuild.wait(5.0)
+			return res
+
+		vbufLib.buildReplacement = pausingBuildReplacement
+		midStream = FakeStream({fullReplace!r})
+		midBatches = [Batch(midStream, ":1.4", "/doc/mid", ("complete",))]
+
+		def midNext(timeoutMs):
+			if midBatches:
+				return midBatches.pop(0)
+			time.sleep(0.01)
+			return None
+
+		vbufEngine.next = midNext
+		bufMid = FakeBuffer(":1.4", "/doc/mid")
+		vbufUpdates.register(bufMid)
+		assert enteredBuild.wait(5.0)
+		termThread = threading.Thread(target=lambda: vbufUpdates.terminate(timeout=2.0))
+		termThread.start()
+		deadline = time.monotonic() + 5.0
+		while not vbufUpdates._stop.is_set() and time.monotonic() < deadline:
+			time.sleep(0.005)
+		proceedBuild.set()
+		termThread.join(5.0)
+		vbufLib.buildReplacement = origBuildReplacement
+		midCancel = {{
+			"queueEmpty": queueHandler.eventQueue.qsize() == 0,
+			"streamFreed": midStream.freedCount == 1,
+			"replacementDead": len(builtHandles) == 1 and lib.VBuf_getTextLength(builtHandles[0]) == 0,
+			"stopped": vbufUpdates._thread is None,
+		}}
+		vbufLib.destroy(bufMid.VBufHandle.value)
+
+		# 5. Bounded join timeout on hung nextBatch + isolated restart generation.
+		enteredGen1 = threading.Event()
+		unblockGen1 = threading.Event()
+		lateStream = FakeStream({fullReplace!r})
+
+		def hungNext(timeoutMs):
+			enteredGen1.set()
+			unblockGen1.wait(10.0)
+			return Batch(lateStream, ":1.5", "/doc/gen2", ("complete",))
+
+		vbufEngine.next = hungNext
+		buf1 = FakeBuffer(":1.5", "/doc/gen1")
+		vbufUpdates.register(buf1)
+		assert enteredGen1.wait(5.0)
+		oldThread = vbufUpdates._thread
+		t0 = time.monotonic()
+		vbufUpdates.terminate(timeout=0.2)
+		joinElapsed = time.monotonic() - t0
+		oldStillAlive = oldThread.is_alive()
+		clearedAfterTimeout = vbufUpdates._thread is None
+
+		gen2Stream = FakeStream({fullReplace!r})
+		gen2Batches = [Batch(gen2Stream, ":1.5", "/doc/gen2", ("complete",))]
+
+		def gen2Next(timeoutMs):
+			if gen2Batches:
+				return gen2Batches.pop(0)
+			time.sleep(0.01)
+			return None
+
+		vbufEngine.next = gen2Next
+		buf2 = FakeBuffer(":1.5", "/doc/gen2")
+		vbufUpdates.register(buf2)
+		newThread = vbufUpdates._thread
+		unblockGen1.set()
+		oldThread.join(5.0)
+
+		deadline = time.monotonic() + 10.0
+		while not buf2.events and time.monotonic() < deadline:
+			try:
+				fn, args, kwargs = queueHandler.eventQueue.get(timeout=0.1)
+			except queue.Empty:
+				continue
+			fn(*args, **kwargs)
+
+		vbufUpdates.terminate()
+		gen2Text = vbufLib.VBuf_getTextInRange(
+			buf2.VBufHandle.value, 0, lib.VBuf_getTextLength(buf2.VBufHandle.value), False
+		)
+		vbufLib.destroy(buf1.VBufHandle.value)
+		vbufLib.destroy(buf2.VBufHandle.value)
+
+		result = {{
+			"neverStarted": neverStarted,
+			"drained": drained,
+			"staleAfter": staleAfter,
+			"midCancel": midCancel,
+			"boundedJoin": {{
+				"elapsedOk": 0.15 <= joinElapsed < 1.0,
+				"oldStillAlive": oldStillAlive,
+				"clearedAfterTimeout": clearedAfterTimeout,
+				"oldExited": not oldThread.is_alive(),
+				"lateStreamFreed": lateStream.freedCount == 1,
+				"distinctThread": newThread is not None and newThread is not oldThread,
+				"gen2Events": buf2.events,
+				"gen2Text": gen2Text,
+				"finalStopped": vbufUpdates._thread is None,
+			}},
+		}}
+		""",
+		env={"LINDA_VBUF_LIB": str(library)},
+	)
+	done.assertClean()
+	assert done.value == {
+		"neverStarted": {"vbufLibLoaded": False, "vbufEngineLoaded": False, "thread": False},
+		"drained": {"freed": [1, 1], "handlesDead": [True, True, True], "empty": True},
+		"staleAfter": {"touched": False, "freed": 1, "handleDead": True, "spentEmpty": True},
+		"midCancel": {"queueEmpty": True, "streamFreed": True, "replacementDead": True, "stopped": True},
+		"boundedJoin": {
+			"elapsedOk": True,
+			"oldStillAlive": True,
+			"clearedAfterTimeout": True,
+			"oldExited": True,
+			"lateStreamFreed": True,
+			"distinctThread": True,
+			"gen2Events": [["complete"]],
+			"gen2Text": "Replaced.HeadingLast.",
+			"finalStopped": True,
+		},
+	}
+
+
+def test_vbufUpdatesFreeSpentIsolationAndUnregisterResilience(tmp_path: Path, library: Path):
+	docTop = document("Gen2TopOnly.")
+	docComplete = replace(1, document("Gen2Complete."))
+	docUpdate1 = replace(2, control(2, text("FirstBadInfo."), block=True))
+	docUpdate2 = replace(2, control(2, text("SecondGoodInfo."), block=True))
+
+	# Part 1 (P1): Timed-out Gen 1 finishing _freeSpent() must not steal or destroy Gen 2's _ready batch.
+	doneIso = harness.runChild(
+		tmp_path,
+		f"""
+		import ctypes
+		import queue
+		import threading
+		import time
+		import queueHandler
+		from linuxPlatform import vbufEngine, vbufLib, vbufUpdates
+
+		class FakeStream:
+			def __init__(self, value: str, replacement=None):
+				data = value.encode("utf-16-le", "surrogatepass")
+				self.array = (ctypes.c_uint16 * (len(data) // 2)).from_buffer_copy(data)
+				self.pointer = ctypes.addressof(self.array)
+				self.length = len(data) // 2
+				self.replacement = replacement
+				self.freedCount = 0
+
+			def free(self):
+				self.freedCount += 1
+
+		class Batch:
+			def __init__(self, stream, busName, docPath, events, info=None):
+				self.stream = stream
+				self.busName = busName
+				self.docPath = docPath
+				self.events = events
+				self.info = info if info is not None else {{}}
+
+		class FakeBuffer:
+			def __init__(self, busName: str, docPath: str, doc: str):
+				self.busName = busName
+				self.docPath = docPath
+				self.VBufHandle = ctypes.c_void_p(vbufLib.create())
+				vbufLib.build(self.VBufHandle.value, FakeStream(doc))
+				self.events = []
+
+			def applyUpdate(self, stream):
+				return vbufLib.update(self.VBufHandle.value, stream)
+
+			def onEngineEvents(self, events, info):
+				self.events.append(list(events))
+
+		lib = vbufLib.lib()
+
+		def builtHandle():
+			h = vbufLib.create()
+			vbufLib.build(h, FakeStream({docTop!r}))
+			assert lib.VBuf_getTextLength(h) > 0
+			return h
+
+		gen1SpentHandle = builtHandle()
+		gen2PauseHandle = builtHandle()
+		gen1InFreeSpent = threading.Event()
+		unblockGen1FreeSpent = threading.Event()
+		gen2InFreeSpent = threading.Event()
+		unblockGen2FreeSpent = threading.Event()
+		origDestroy = vbufLib.destroy
+
+		def hookedDestroy(handle):
+			if handle == gen1SpentHandle:
+				gen1InFreeSpent.set()
+				unblockGen1FreeSpent.wait(5.0)
+			elif handle == gen2PauseHandle:
+				gen2InFreeSpent.set()
+				unblockGen2FreeSpent.wait(5.0)
+			origDestroy(handle)
+
+		vbufLib.destroy = hookedDestroy
+		vbufEngine.shutdown = lambda: None
+		vbufEngine.next = lambda timeoutMs: (time.sleep(0.01), None)[1]
+
+		with vbufUpdates._lock:
+			vbufUpdates._spent.append(gen1SpentHandle)
+		buf1 = FakeBuffer(":1.20", "/doc/gen1", {docTop!r})
+		vbufUpdates.register(buf1)
+		assert gen1InFreeSpent.wait(5.0)
+		gen1Thread = vbufUpdates._thread
+		vbufUpdates.terminate(timeout=0.05)
+		gen1StillAliveAtTimeout = gen1Thread.is_alive()
+		clearedAfterTimeout = vbufUpdates._thread is None
+
+		# Start Gen 2 while Gen 1 is still paused inside _freeSpent(); Gen 2 pauses before _ready
+		# so Gen 1 is guaranteed to reach `with _lock:` while Gen 2's promoted batch sits in _ready.
+		buf2 = FakeBuffer(":1.20", "/doc/gen2", {docTop!r})
+		gen2Stream = FakeStream({docComplete!r})
+		with vbufUpdates._lock:
+			vbufUpdates._held[(buf2.busName, buf2.docPath)] = [
+				(time.monotonic(), Batch(gen2Stream, buf2.busName, buf2.docPath, ("complete",), {{"gen": 2}}))
+			]
+			vbufUpdates._spent.append(gen2PauseHandle)
+		vbufUpdates.register(buf2)
+		assert gen2InFreeSpent.wait(5.0)
+		readyBeforeGen1Exit = len(vbufUpdates._ready)
+
+		unblockGen1FreeSpent.set()
+		gen1Thread.join(5.0)
+		gen1Exited = not gen1Thread.is_alive()
+		readyAfterGen1Exit = len(vbufUpdates._ready)
+		gen2FreedAfterGen1Exit = gen2Stream.freedCount
+
+		unblockGen2FreeSpent.set()
+		deadline = time.monotonic() + 10.0
+		while not buf2.events and time.monotonic() < deadline:
+			try:
+				fn, args, kwargs = queueHandler.eventQueue.get(timeout=0.1)
+			except queue.Empty:
+				continue
+			fn(*args, **kwargs)
+
+		vbufUpdates.terminate()
+		vbufLib.destroy = origDestroy
+		gen2Text = vbufLib.VBuf_getTextInRange(
+			buf2.VBufHandle.value, 0, lib.VBuf_getTextLength(buf2.VBufHandle.value), False
+		)
+		vbufLib.destroy(buf1.VBufHandle.value)
+		vbufLib.destroy(buf2.VBufHandle.value)
+
+		result = {{
+			"gen1StillAliveAtTimeout": gen1StillAliveAtTimeout,
+			"clearedAfterTimeout": clearedAfterTimeout,
+			"readyBeforeGen1Exit": readyBeforeGen1Exit,
+			"gen1Exited": gen1Exited,
+			"readyAfterGen1Exit": readyAfterGen1Exit,
+			"gen2FreedAfterGen1Exit": gen2FreedAfterGen1Exit,
+			"gen2Text": gen2Text,
+			"gen2Events": buf2.events,
+			"gen2StreamFreed": gen2Stream.freedCount,
+			"spentHandlesDead": [
+				lib.VBuf_getTextLength(gen1SpentHandle) == 0,
+				lib.VBuf_getTextLength(gen2PauseHandle) == 0,
+			],
+		}}
+		""",
+		env={"LINDA_VBUF_LIB": str(library)},
+	)
+	doneIso.assertClean()
+	assert doneIso.value == {
+		"gen1StillAliveAtTimeout": True,
+		"clearedAfterTimeout": True,
+		"readyBeforeGen1Exit": 1,
+		"gen1Exited": True,
+		"readyAfterGen1Exit": 1,
+		"gen2FreedAfterGen1Exit": 0,
+		"gen2Text": "Gen2Complete.HeadingLast.",
+		"gen2Events": [["complete"]],
+		"gen2StreamFreed": 1,
+		"spentHandlesDead": [True, True],
+	}
+
+	# Part 2 (P2 & P3): unregister() continues freeing all held batches when one stream.free() raises,
+	# and malformed batch.info in logTransport does not kill _run() or leak streams.
+	doneRes = harness.runChild(
+		tmp_path,
+		f"""
+		import ctypes
+		import queue
+		import time
+		import queueHandler
+		from linuxPlatform import vbufEngine, vbufLib, vbufUpdates
+
+		class FakeStream:
+			def __init__(self, value: str, replacement=None, failFree: bool = False):
+				data = value.encode("utf-16-le", "surrogatepass")
+				self.array = (ctypes.c_uint16 * (len(data) // 2)).from_buffer_copy(data)
+				self.pointer = ctypes.addressof(self.array)
+				self.length = len(data) // 2
+				self.replacement = replacement
+				self.failFree = failFree
+				self.freedCount = 0
+
+			def free(self):
+				self.freedCount += 1
+				if self.failFree:
+					raise RuntimeError("injected stream.free() failure")
+
+		class Batch:
+			def __init__(self, stream, busName, docPath, events, info):
+				self.stream = stream
+				self.busName = busName
+				self.docPath = docPath
+				self.events = events
+				self.info = info
+
+		class FakeBuffer:
+			def __init__(self, busName: str, docPath: str):
+				self.busName = busName
+				self.docPath = docPath
+				self.VBufHandle = ctypes.c_void_p(vbufLib.create())
+				vbufLib.build(self.VBufHandle.value, FakeStream({docTop!r}))
+				self.events = []
+
+			def onEngineEvents(self, events, info):
+				self.events.append(list(events))
+
+		lib = vbufLib.lib()
+
+		def builtHandle():
+			h = vbufLib.create()
+			vbufLib.build(h, FakeStream({docTop!r}))
+			assert lib.VBuf_getTextLength(h) > 0
+			return h
+
+		# P2: Two held batches; first raises in stream.free().
+		bufU = FakeBuffer(":1.21", "/doc/unreg")
+		h1 = builtHandle()
+		h2 = builtHandle()
+		s1 = FakeStream({docComplete!r}, replacement=(h1, 1, 1), failFree=True)
+		s2 = FakeStream({docComplete!r}, replacement=(h2, 1, 1), failFree=False)
+		keyU = (bufU.busName, bufU.docPath)
+		with vbufUpdates._lock:
+			vbufUpdates._buffers[keyU] = bufU
+			vbufUpdates._held[keyU] = [
+				(time.monotonic(), Batch(s1, bufU.busName, bufU.docPath, ("complete",), {{}})),
+				(time.monotonic(), Batch(s2, bufU.busName, bufU.docPath, ("loadComplete",), {{}})),
+			]
+		vbufUpdates.unregister(bufU)
+		p2 = {{
+			"keyCleared": keyU not in vbufUpdates._buffers and keyU not in vbufUpdates._held,
+			"s1Freed": s1.freedCount,
+			"s2Freed": s2.freedCount,
+			"h1Dead": lib.VBuf_getTextLength(h1) == 0,
+			"h2Dead": lib.VBuf_getTextLength(h2) == 0,
+		}}
+		vbufLib.destroy(bufU.VBufHandle.value)
+
+		# P3: Malformed batch.info causes logTransport to raise, yet worker stays alive and applies both.
+		buf3 = FakeBuffer(":1.22", "/doc/info")
+		stBad = FakeStream({docUpdate1!r})
+		stGood = FakeStream({docUpdate2!r})
+		batches = [
+			Batch(stBad, buf3.busName, buf3.docPath, ("changed",), "malformed-info"),
+			Batch(stGood, buf3.busName, buf3.docPath, ("changed",), {{}}),
+		]
+
+		def nextForP3(timeoutMs):
+			if batches:
+				return batches.pop(0)
+			time.sleep(0.01)
+			return None
+
+		vbufEngine.next = nextForP3
+		vbufEngine.shutdown = lambda: None
+		vbufUpdates.register(buf3)
+		deadline = time.monotonic() + 10.0
+		while len(buf3.events) < 2 and time.monotonic() < deadline:
+			try:
+				fn, args, kwargs = queueHandler.eventQueue.get(timeout=0.1)
+			except queue.Empty:
+				continue
+			fn(*args, **kwargs)
+		workerAliveAfterBadInfo = vbufUpdates._thread is not None and vbufUpdates._thread.is_alive()
+		vbufUpdates.terminate()
+		p3Text = vbufLib.VBuf_getTextInRange(
+			buf3.VBufHandle.value, 0, lib.VBuf_getTextLength(buf3.VBufHandle.value), False
+		)
+		vbufLib.destroy(buf3.VBufHandle.value)
+
+		result = {{
+			"p2": p2,
+			"p3": {{
+				"workerAlive": workerAliveAfterBadInfo,
+				"events": buf3.events,
+				"freed": [stBad.freedCount, stGood.freedCount],
+				"text": p3Text,
+			}},
+		}}
+		""",
+		env={"LINDA_VBUF_LIB": str(library)},
+	)
+	doneRes.assertClean(ignoring=("logErrors",))
+	assert doneRes.value == {
+		"p2": {"keyCleared": True, "s1Freed": 1, "s2Freed": 1, "h1Dead": True, "h2Dead": True},
+		"p3": {
+			"workerAlive": True,
+			"events": [["changed"], ["changed"]],
+			"freed": [1, 1],
+			"text": "SecondGoodInfo.HeadingLast.",
+		},
+	}
+	assert len(doneRes.logErrors) == 2, doneRes.logErrors
+	assert any("Could not free a held update stream" in entry for entry in doneRes.logErrors), (
+		doneRes.logErrors
+	)
+	assert any("Could not log engine transport info" in entry for entry in doneRes.logErrors), (
+		doneRes.logErrors
+	)
+
+
+def test_coreMainShutdownTerminatesVbufUpdates(tmp_path: Path, library: Path, launches):
+	bootIni = (harness.HERE / "fixtures" / "bootConfig" / "nvda.ini").read_text(encoding="utf-8")
+	bootIni = bootIni.replace("[general]\n", "[general]\n\tshowWelcomeDialogAtStartup = False\n", 1)
+
+	def makeHooks(name: str, pluginSource: str) -> tuple[Path, Path, Path]:
+		hooks = tmp_path / f"{name}Hooks"
+		(hooks / "globalPlugins").mkdir(parents=True)
+		(hooks / "synthDrivers").symlink_to(harness.HERE / "synthDrivers")
+		(hooks / "globalPlugins" / "vbufShutdownProbe.py").write_text(
+			textwrap.dedent(pluginSource), encoding="utf-8"
+		)
+		configDir = tmp_path / f"{name}Config"
+		configDir.mkdir()
+		(configDir / "nvda.ini").write_text(bootIni, encoding="utf-8")
+		launchDir = tmp_path / "launches" / name
+		launchDir.mkdir(parents=True, exist_ok=True)
+		return hooks, configDir, launchDir / "nvda.log"
+
+	# Sub-case A: Active vbufUpdates worker is terminated explicitly during core.main() shutdown.
+	activeHooks, activeConfig, activeLog = makeHooks(
+		"active",
+		"""
+		import threading
+		import core
+		import globalPluginHandler
+		from logHandler import log
+		from linuxPlatform import vbufEngine, vbufUpdates
+
+		class GlobalPlugin(globalPluginHandler.GlobalPlugin):
+			def __init__(self):
+				super().__init__()
+				core.postNvdaStartup.register(self._onStart)
+
+			def _onStart(self):
+				stop = threading.Event()
+				shutdowns = []
+
+				def fakeNext(timeoutMs):
+					stop.wait(0.05)
+					return None
+
+				def fakeShutdown():
+					shutdowns.append(True)
+					stop.set()
+
+				class FakeBuffer:
+					busName = ":1.99"
+					docPath = "/org/a11y/atspi/accessible/99"
+					VBufHandle = None
+
+				vbufEngine.next = fakeNext
+				vbufEngine.shutdown = fakeShutdown
+				vbufUpdates.register(FakeBuffer())
+				worker = vbufUpdates._thread
+				log.info(f"vbufShutdownProbe: started alive={worker is not None and worker.is_alive()}")
+
+				origTerminate = vbufUpdates.terminate
+				calls = [0]
+
+				def wrappedTerminate(*args, **kwargs):
+					origTerminate(*args, **kwargs)
+					calls[0] += 1
+					if calls[0] == 1:
+						log.info(
+							f"vbufShutdownProbe: terminate done "
+							f"threadAlive={worker is not None and worker.is_alive()} "
+							f"shutdowns={len(shutdowns)}"
+						)
+
+				vbufUpdates.terminate = wrappedTerminate
+				core.triggerNVDAExit()
+		""",
+	)
+	active = launches(
+		"active",
+		"-c",
+		str(activeConfig),
+		"-f",
+		str(activeLog),
+		"--debug-logging",
+		env={"LINDA_TEST_HOOKS_DIR": str(activeHooks), "LINDA_VBUF_LIB": str(library)},
+	)
+	assert active.waitForExit(30) == 0, active.describe()
+	active.assertClean(logNames=("nvda.log",))
+	activeText = active.text("nvda.log")
+	assert "vbufShutdownProbe: started alive=True" in activeText
+	markers = (
+		"Terminating treeInterceptorHandler",
+		"Terminating linuxPlatform.vbufUpdates",
+		"vbufShutdownProbe: terminate done threadAlive=False shutdowns=1",
+		"Terminating Linux accessibility support",
+		"core done",
+	)
+	positions = [activeText.find(m) for m in markers]
+	assert all(pos >= 0 for pos in positions), (
+		f"missing markers: {list(zip(markers, positions))}\n{activeText[-4000:]}"
+	)
+	assert positions == sorted(positions), f"wrong shutdown order: {list(zip(markers, positions))}"
+
+	# Sub-case B: Idle session (no browse mode) terminates cleanly without dlopen'ing either .so.
+	idleHooks, idleConfig, idleLog = makeHooks(
+		"idle",
+		"""
+		import core
+		import globalPluginHandler
+		from logHandler import log
+		from linuxPlatform import vbufEngine, vbufLib, vbufUpdates
+
+		class GlobalPlugin(globalPluginHandler.GlobalPlugin):
+			def __init__(self):
+				super().__init__()
+				core.postNvdaStartup.register(self._onStart)
+
+			def _onStart(self):
+				origTerminate = vbufUpdates.terminate
+				calls = [0]
+
+				def wrappedTerminate(*args, **kwargs):
+					origTerminate(*args, **kwargs)
+					calls[0] += 1
+					if calls[0] == 1:
+						log.info(
+							f"vbufShutdownProbe: idle terminate done "
+							f"vbufLibLoaded={vbufLib._lib is not None} "
+							f"vbufEngineLoaded={vbufEngine._lib is not None} "
+							f"thread={vbufUpdates._thread is not None}"
+						)
+
+				vbufUpdates.terminate = wrappedTerminate
+				core.triggerNVDAExit()
+		""",
+	)
+	idle = launches(
+		"idle",
+		"-c",
+		str(idleConfig),
+		"-f",
+		str(idleLog),
+		"--debug-logging",
+		env={"LINDA_TEST_HOOKS_DIR": str(idleHooks), "LINDA_VBUF_LIB": str(library)},
+	)
+	assert idle.waitForExit(30) == 0, idle.describe()
+	idle.assertClean(logNames=("nvda.log",))
+	idleText = idle.text("nvda.log")
+	idleMarkers = (
+		"Terminating treeInterceptorHandler",
+		"Terminating linuxPlatform.vbufUpdates",
+		"vbufShutdownProbe: idle terminate done vbufLibLoaded=False vbufEngineLoaded=False thread=False",
+		"Terminating Linux accessibility support",
+		"core done",
+	)
+	idlePositions = [idleText.find(m) for m in idleMarkers]
+	assert all(pos >= 0 for pos in idlePositions), (
+		f"missing idle markers: {list(zip(idleMarkers, idlePositions))}\n{idleText[-4000:]}"
+	)
+	assert idlePositions == sorted(idlePositions), (
+		f"wrong idle order: {list(zip(idleMarkers, idlePositions))}"
+	)
+	dlopens = [entry for entry in idle.result().reached if entry.startswith("ctypes.dlopen ")]
+	assert not any("libnvdaVbuf" in entry or "libbre_vbuf" in entry for entry in dlopens), dlopens

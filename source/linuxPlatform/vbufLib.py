@@ -15,6 +15,7 @@ each call. A handle that is not a live buffer, or a node that is not in it, gets
 
 import ctypes
 import os
+import threading
 from collections.abc import Callable
 from ctypes import POINTER, c_int, c_size_t, c_uint64, c_void_p
 from typing import TYPE_CHECKING
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 LIB_VARIABLE = "LINDA_VBUF_LIB"
 
 _lib: ctypes.CDLL | None = None
+_loadLock = threading.Lock()
 _pUnits = POINTER(ctypes.c_uint16)
 
 
@@ -43,14 +45,19 @@ def isAvailable() -> bool:
 
 def lib() -> ctypes.CDLL:
 	global _lib
-	if _lib is None:
-		path = _setting(LIB_VARIABLE)
-		if not path:
-			raise FileNotFoundError(f"{LIB_VARIABLE} does not name the virtual buffer library")
-		dll = ctypes.CDLL(path)
-		_bind(dll)
-		_lib = dll
-	return _lib
+	loaded = _lib
+	if loaded is not None:
+		return loaded
+	with _loadLock:
+		loaded = _lib
+		if loaded is None:
+			path = _setting(LIB_VARIABLE)
+			if not path:
+				raise FileNotFoundError(f"{LIB_VARIABLE} does not name the virtual buffer library")
+			dll = ctypes.CDLL(path)
+			_bind(dll)
+			_lib = loaded = dll
+		return loaded
 
 
 def _bind(dll: ctypes.CDLL) -> None:
@@ -198,8 +205,9 @@ def VBuf_destroyBuffer(handleRef) -> None:
 
 def VBuf_getTextInRange(handle, startOffset: int, endOffset: int, useMarkup: bool) -> str | None:
 	"""Upstream's binding returns the text, or None for none, as its BSTR out parameter."""
+	dll = lib()
 	length = c_size_t()
-	pointer = lib().VBuf_getTextInRange(
+	pointer = dll.VBuf_getTextInRange(
 		handle, startOffset, endOffset, 1 if useMarkup else 0, ctypes.byref(length)
 	)
 	if not pointer:
@@ -207,7 +215,7 @@ def VBuf_getTextInRange(handle, startOffset: int, endOffset: int, useMarkup: boo
 	try:
 		return _decode(pointer, length.value)
 	finally:
-		lib().VBufLinux_free(pointer)
+		dll.VBufLinux_free(pointer)
 
 
 def VBuf_findNodeByAttributes(

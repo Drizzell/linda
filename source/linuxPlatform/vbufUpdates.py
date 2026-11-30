@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
 #: Milliseconds each wait for a batch may take, which bounds how long the thread takes to stop.
 WAIT_MS = 500
+#: Seconds terminate() waits for the update thread to exit after stopping the engine.
+TERMINATE_TIMEOUT = WAIT_MS / 1000 * 4
 #: Seconds the rest of a large page, and the end of a document's load, are kept for a buffer not yet
 #: registered. Either can come before the thread that rendered the document has built the buffer
 #: and registered it; the rest replaces the whole document, so nothing older than it is lost by
@@ -71,28 +73,33 @@ def register(buffer: "AtSpiBuffer") -> None:
 def unregister(buffer: "AtSpiBuffer") -> None:
 	"""Stop applying updates to buffer. Call it before the buffer's storage is destroyed: once it
 	returns, no update is being applied to that storage, and none will be."""
+	key = (buffer.busName, buffer.docPath)
 	with _lock:
-		key = (buffer.busName, buffer.docPath)
 		if _buffers.get(key) is buffer:
 			del _buffers[key]
-		for _came, batch in _held.pop(key, ()):
-			if batch.stream is not None:
+		held = _held.pop(key, ())
+	for _came, batch in held:
+		if batch.stream is not None:
+			try:
 				_release(batch.stream)
+			except Exception:
+				log.exception("Could not free a held update stream")
 
 
 def _start() -> None:
-	global _thread, _atexitRegistered
+	global _thread, _stop, _atexitRegistered
 	nextBatch = _engineNext()
 	if nextBatch is None:
 		return
 	with _lock:
 		if _thread is not None and _thread.is_alive():
 			return
-		_stop.clear()
+		stop = threading.Event()
+		_stop = stop
 		_thread = threading.Thread(
 			name=f"{__name__}.updates",
 			target=_run,
-			args=(nextBatch,),
+			args=(nextBatch, stop),
 			daemon=True,
 		)
 		_thread.start()
@@ -101,22 +108,35 @@ def _start() -> None:
 			_atexitRegistered = True
 
 
-def terminate() -> None:
+def terminate(timeout: float | None = None) -> None:
 	"""Stop the thread and the engine's watching, as NVDA exits."""
 	global _thread
-	_stop.set()
+	joinTimeout = TERMINATE_TIMEOUT if timeout is None else max(0.0, timeout)
+	with _lock:
+		_stop.set()
+		thread = _thread
+		_thread = None
+		_buffers.clear()
+		pendingBatches = [batch for entries in _held.values() for _came, batch in entries]
+		_held.clear()
+		pendingBatches.extend(_ready)
+		_ready.clear()
 	shutdown = getattr(vbufEngine, "shutdown", None)
 	if callable(shutdown):
 		try:
 			shutdown()
 		except Exception:
 			log.exception("The engine did not shut down")
-	thread = _thread
 	if thread is not None and thread is not threading.current_thread():
-		thread.join(timeout=WAIT_MS / 1000 * 4)
+		thread.join(timeout=joinTimeout)
 		if thread.is_alive():
 			log.debugWarning("The update thread is still waiting on the engine")
-	_thread = None
+	for batch in pendingBatches:
+		if batch.stream is not None:
+			try:
+				_release(batch.stream)
+			except Exception:
+				log.exception("Could not free a pending update stream")
 	_freeSpent()
 
 
@@ -126,15 +146,18 @@ def _release(stream, *, onMainThread: bool = False) -> None:
 	takes as long as building one."""
 	replacement = getattr(stream, "replacement", None)
 	stream.replacement = None
-	stream.free()
-	if replacement is None:
-		return
-	if onMainThread:
-		with _lock:
-			if _thread is not None and _thread.is_alive():
-				_spent.append(replacement[0])
-				return
-	vbufLib.destroy(replacement[0])
+	try:
+		stream.free()
+	finally:
+		if replacement is not None:
+			deferred = False
+			if onMainThread:
+				with _lock:
+					if _thread is not None and _thread.is_alive() and not _stop.is_set():
+						_spent.append(replacement[0])
+						deferred = True
+			if not deferred:
+				vbufLib.destroy(replacement[0])
 
 
 def _freeSpent() -> None:
@@ -142,20 +165,35 @@ def _freeSpent() -> None:
 		spent = _spent[:]
 		_spent.clear()
 	for handle in spent:
-		vbufLib.destroy(handle)
+		try:
+			vbufLib.destroy(handle)
+		except Exception:
+			log.exception("Could not free spent virtual buffer storage")
 
 
-def _run(nextBatch) -> None:
-	while not _stop.is_set():
+def _run(nextBatch, stop: threading.Event) -> None:
+	while not stop.is_set():
 		_freeSpent()
 		with _lock:
+			if stop.is_set():
+				return
 			ready = _ready[:]
 			_ready.clear()
-		for batch in ready:
+		for index, batch in enumerate(ready):
+			if stop.is_set():
+				for leftover in ready[index:]:
+					if leftover.stream is not None:
+						try:
+							_release(leftover.stream)
+						except Exception:
+							log.exception("Could not free a pending update stream")
+				return
 			try:
-				_apply(batch, hold=False)
+				_apply(batch, hold=False, stop=stop)
 			except Exception:
 				log.exception("An update from the engine could not be applied")
+		if stop.is_set():
+			return
 		try:
 			batch = nextBatch(WAIT_MS)
 		except Exception:
@@ -163,37 +201,53 @@ def _run(nextBatch) -> None:
 			return
 		if batch is None:
 			continue
-		vbufEngine.logTransport(log, batch.busName, batch.info)
+		if stop.is_set():
+			if batch.stream is not None:
+				try:
+					_release(batch.stream)
+				except Exception:
+					log.exception("Could not free a pending update stream")
+			return
 		try:
-			_apply(batch)
+			vbufEngine.logTransport(log, batch.busName, batch.info)
+		except Exception:
+			log.exception("Could not log engine transport info")
+		try:
+			_apply(batch, stop=stop)
 		except Exception:
 			log.exception("An update from the engine could not be applied")
 
 
-def _dropExpiredHeld(now: float) -> None:
-	"""Free the batches held longer than HOLD_SECONDS. Call it holding _lock."""
+def _dropExpiredHeld(now: float) -> list[object]:
+	"""Remove batches held longer than HOLD_SECONDS and return them to release outside _lock.
+	Call it holding _lock."""
+	expired: list[object] = []
 	for key in list(_held):
 		kept = []
 		for came, batch in _held[key]:
 			if now - came <= HOLD_SECONDS:
 				kept.append((came, batch))
-			elif batch.stream is not None:
-				_release(batch.stream)
+			else:
+				expired.append(batch)
 		if kept:
 			_held[key] = kept
 		else:
 			del _held[key]
+	return expired
 
 
-def _apply(batch, *, hold: bool = True) -> None:
+def _apply(batch, *, hold: bool = True, stop: threading.Event | None = None) -> None:
 	kept = False
+	expired: list[object] = []
 	try:
 		with _lock:
+			if stop is not None and stop.is_set():
+				return
 			key = (batch.busName, batch.docPath)
 			buffer = _buffers.get(key)
 			if buffer is None:
 				now = time.monotonic()
-				_dropExpiredHeld(now)
+				expired = _dropExpiredHeld(now)
 				if hold and any(event in batch.events for event in _HELD_EVENTS):
 					_held.setdefault(key, []).append((now, batch))
 					kept = True
@@ -204,10 +258,18 @@ def _apply(batch, *, hold: bool = True) -> None:
 			# The rest of a large page, or a whole document walked again on loadComplete or SPA route
 			# change: built here, not on the main thread.
 			batch.stream.replacement = vbufLib.buildReplacement(batch.stream)
+		if stop is not None and stop.is_set():
+			return
 		log.debug(f"Update for {batch.busName} {batch.docPath}: {batch.events} {batch.info}")
 		queueHandler.queueFunction(queueHandler.eventQueue, _applyToBuffer, buffer, batch)
 		kept = True
 	finally:
+		for old in expired:
+			if old.stream is not None:
+				try:
+					_release(old.stream)
+				except Exception:
+					log.exception("Could not free an expired update stream")
 		if batch.stream is not None and not kept:
 			_release(batch.stream)
 

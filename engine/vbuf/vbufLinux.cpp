@@ -8,8 +8,9 @@
 //
 // On Windows a bad handle or a bad offset from NVDA faulted the browser's process, behind RPC; here it
 // would fault NVDA's own. So every buffer handle is looked up among the live buffers, every node handle
-// among its buffer's nodes, and no exception leaves an entry point. A buffer is destroyed only once no
-// call holds it: calls hold the registry shared, destroy holds it exclusively.
+// among its buffer's nodes, and no exception leaves an entry point. Live buffers are reference-counted
+// in a registry whose lock is held only for the handle lookup or update, never across buffer operations
+// or destruction: a buffer stays alive while any call holds a reference and is freed once the last drops.
 //
 // Text is UTF-16 code units, one in each wchar_t, as on Windows: offsets and line lengths then match
 // NVDA's there, and upstream's xml.h writes each half of a surrogate pair as an unich element, which
@@ -30,10 +31,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -62,17 +63,19 @@ class LinuxBuffer final: public VBufStorage_buffer_t {
 	// document is built or freed.
 	bool adopt(LinuxBuffer& other, int docHandle, int ID) {
 		auto old = root();
-		int oldDocHandle, oldID;
+		int oldDocHandle = 0, oldID = 0;
 		if(!old || !other.hasContent() || !old->getIdentifier(&oldDocHandle, &oldID) || oldDocHandle != docHandle || oldID != ID) return false;
 		// replaceSubtrees: the caret's offset into each of its fields, from the root down.
 		VBufStorage_relativeSelection_t identifierList;
 		if(getTextLength() > 0) {
-			int start, end, fieldDocHandle, fieldID;
+			int start = 0, end = 0, fieldDocHandle = 0, fieldID = 0;
 			auto field = locateControlFieldNodeAtOffset(selectionStart, &start, &end, &fieldDocHandle, &fieldID);
-			int relative = selectionStart - start;
-			for(; field; field = field->getParent()) {
-				identifierList.emplace_front(field->identifier, relative);
-				for(auto previous = field->getPrevious(); previous; previous = previous->getPrevious()) relative += previous->getLength();
+			if(field) {
+				int relative = selectionStart - start;
+				for(; field; field = field->getParent()) {
+					identifierList.emplace_front(field->identifier, relative);
+					for(auto previous = field->getPrevious(); previous; previous = previous->getPrevious()) relative += previous->getLength();
+				}
 			}
 		}
 		std::swap(rootNode, other.rootNode);
@@ -87,9 +90,21 @@ class LinuxBuffer final: public VBufStorage_buffer_t {
 			deepest = field;
 			relative = offset;
 		}
-		int start, end;
+		int start = 0, end = 0;
 		if(deepest && getFieldNodeOffsets(deepest, &start, &end)) selectionStart = start + std::min(relative, std::max(deepest->getLength() - 1, 0));
 		return true;
+	}
+
+	void clampSelection() {
+		int length = getTextLength();
+		int last = length > 0 ? length - 1 : 0;
+		if(selectionStart < 0) selectionStart = 0;
+		if(selectionStart > last) {
+			selectionStart = last;
+			selectionLength = 0;
+		} else if(selectionLength < 0 || selectionLength > length - selectionStart) {
+			selectionLength = std::max(0, length - selectionStart);
+		}
 	}
 
 	// backend.cpp VBufBackend_t::reuseExistingNodeInRender, unchanged.
@@ -129,17 +144,35 @@ class LinuxBuffer final: public VBufStorage_buffer_t {
 	}
 };
 
-std::shared_mutex registryLock;
-std::unordered_set<void*> liveBuffers;
+struct BufferRegistry {
+	std::mutex lock;
+	uintptr_t nextHandle = 1;
+	std::unordered_map<void*, std::shared_ptr<LinuxBuffer>> buffers;
+};
+
+BufferRegistry& bufferRegistry() {
+	// Intentionally immortal: daemon threads still unwinding during process exit
+	// must never access a destroyed mutex or hash map.
+	static auto* instance = new BufferRegistry();
+	return *instance;
+}
+
+std::shared_ptr<LinuxBuffer> lookupBuffer(void* handle) {
+	if(!handle) return nullptr;
+	auto& reg = bufferRegistry();
+	std::lock_guard<std::mutex> guard(reg.lock);
+	auto it = reg.buffers.find(handle);
+	if(it == reg.buffers.end()) return nullptr;
+	return it->second;
+}
 
 // f(buffer) under the buffer's lock when handle is a live buffer, else fallback. An exception, from
 // std::regex or an allocation, must not unwind into the ctypes frame that called us.
 template<typename R, typename F>
 R withBuffer(void* handle, R fallback, F f) {
 	try {
-		std::shared_lock registry(registryLock);
-		if(!handle || !liveBuffers.count(handle)) return fallback;
-		auto b = static_cast<LinuxBuffer*>(handle);
+		auto b = lookupBuffer(handle);
+		if(!b) return fallback;
 		std::lock_guard<std::mutex> guard(b->lock);
 		return f(*b);
 	} catch(...) {
@@ -303,45 +336,37 @@ bool readFields(StreamReader& reader, VBufStorage_buffer_t& storage, Reuse* reus
 	return !oneField && parents.size() == 1;
 }
 
-void clampSelection(VBufStorage_buffer_t& storage) {
-	int start, end;
-	storage.getSelectionOffsets(&start, &end);
-	int length = storage.getTextLength();
-	int last = length > 0 ? length - 1 : 0;
-	if(start > last) storage.setSelectionOffsets(last, last);
-}
-
 // Applies an update batch: see the stream's description above. All replacements go through one
 // replaceSubtrees call, which keeps the caret relative to the deepest of its fields that survived.
 // Returns 1 when every S was applied; 0 when the batch is malformed, which changes nothing, or when an
 // S named a field the buffer no longer has, which skips that S alone.
+struct InvalidSubtreesGuard {
+	VBufStorage_controlFieldNodeList_t& list;
+	~InvalidSubtreesGuard() { list.clear(); }
+};
+
 int applyUpdate(LinuxBuffer& b, const uint16_t* stream, size_t length) {
-	std::vector<std::pair<VBufStorage_controlFieldNode_t*, VBufStorage_buffer_t*>> replacements;
+	if(!stream && length > 0) return 0;
+	std::vector<std::pair<VBufStorage_controlFieldNode_t*, std::unique_ptr<VBufStorage_buffer_t>>> replacements;
 	std::vector<VBufStorage_controlFieldNode_t*> reused;
-	auto discardAll = [&]() {
-		for(auto& r: replacements) delete r.second;
-		b.workingInvalidSubtreesList.clear();
-		return 0;
-	};
 	b.workingInvalidSubtreesList.clear();
+	InvalidSubtreesGuard invalidGuard{b.workingInvalidSubtreesList};
 	StreamReader reader(stream, length);
 	bool allFound = true;
 	uint16_t op;
 	while(reader.op(&op)) {
 		long long docHandle, ID;
-		if(op != u'S' || !reader.integer(&docHandle, u',') || !reader.integer(&ID, u';')) return discardAll();
+		if(op != u'S' || !reader.integer(&docHandle, u',') || !reader.integer(&ID, u';')) return 0;
 		auto target = b.getControlFieldNodeWithIdentifier((int)docHandle, (int)ID);
 		if(target) b.workingInvalidSubtreesList.push_back(target);
-		auto temp = new VBufStorage_buffer_t();
+		auto temp = std::make_unique<VBufStorage_buffer_t>();
 		Reuse reuse{&b, target, &reused};
 		bool read = readFields(reader, *temp, &reuse);
-		if(target) replacements.emplace_back(target, temp);
-		else delete temp;
-		if(!read) return discardAll();
-		if(!target) allFound = false;
+		if(!read) return 0;
+		if(target) replacements.emplace_back(target, std::move(temp));
+		else allFound = false;
 	}
 	if(replacements.empty()) {
-		b.workingInvalidSubtreesList.clear();
 		return allFound ? 1 : 0;
 	}
 	// replaceSubtrees deletes each replaced field with its subtree, so a field replaced twice, or inside
@@ -351,7 +376,7 @@ int applyUpdate(LinuxBuffer& b, const uint16_t* stream, size_t length) {
 			if(i == j) continue;
 			auto a = replacements[i].first;
 			auto c = replacements[j].first;
-			if(a == c || isStrictDescendant(a, c)) return discardAll();
+			if(a == c || isStrictDescendant(a, c)) return 0;
 		}
 	}
 	// replaceSubtrees makes room for an identifier the buffer already has by removing the field that
@@ -362,16 +387,18 @@ int applyUpdate(LinuxBuffer& b, const uint16_t* stream, size_t length) {
 		int rootDocHandle, rootID;
 		root->getIdentifier(&rootDocHandle, &rootID);
 		for(auto& r: replacements) {
-			if(r.first != root && r.second->getControlFieldNodeWithIdentifier(rootDocHandle, rootID)) return discardAll();
+			if(r.first != root && r.second->getControlFieldNodeWithIdentifier(rootDocHandle, rootID)) return 0;
 		}
 	}
 	std::map<VBufStorage_fieldNode_t*, VBufStorage_buffer_t*> m;
-	for(auto& r: replacements) m[r.first] = r.second;
-	// The map owns the temporary buffers from here: replaceSubtrees deletes each.
+	for(auto& r: replacements) m.emplace(r.first, r.second.get());
+	// All map nodes are allocated; transfer ownership to m before replaceSubtrees deletes each.
+	for(auto& r: replacements) r.second.release();
 	replacements.clear();
+	b.clampSelection();
 	bool replaced = b.replaceSubtrees(m);
 	b.workingInvalidSubtreesList.clear();
-	clampSelection(b);
+	b.clampSelection();
 	return replaced && allFound ? 1 : 0;
 }
 
@@ -383,29 +410,43 @@ typedef uint64_t VBufLinux_nodeHandle_t;
 
 void* VBufLinux_create() {
 	try {
-		auto b = new LinuxBuffer();
-		std::unique_lock registry(registryLock);
-		liveBuffers.insert(b);
-		return b;
+		auto b = std::make_shared<LinuxBuffer>();
+		auto& reg = bufferRegistry();
+		std::lock_guard<std::mutex> guard(reg.lock);
+		void* handle = nullptr;
+		do {
+			uintptr_t id = reg.nextHandle++;
+			if(id == 0) id = reg.nextHandle++;
+			handle = reinterpret_cast<void*>(id);
+		} while(reg.buffers.find(handle) != reg.buffers.end());
+		reg.buffers.emplace(handle, std::move(b));
+		return handle;
 	} catch(...) {
 		return nullptr;
 	}
 }
 
 void VBufLinux_destroy(void* buffer) {
-	LinuxBuffer* b = nullptr;
-	{
-		std::unique_lock registry(registryLock);
-		if(!buffer || !liveBuffers.erase(buffer)) return;
-		b = static_cast<LinuxBuffer*>(buffer);
+	try {
+		if(!buffer) return;
+		std::shared_ptr<LinuxBuffer> b;
+		{
+			auto& reg = bufferRegistry();
+			std::lock_guard<std::mutex> guard(reg.lock);
+			auto it = reg.buffers.find(buffer);
+			if(it == reg.buffers.end()) return;
+			b = std::move(it->second);
+			reg.buffers.erase(it);
+		}
+		// b drops here, outside reg.lock, running ~LinuxBuffer() once the last reference ends.
+	} catch(...) {
 	}
-	// No call can hold it now: each held the registry shared until it was done with the buffer.
-	delete b;
 }
 
 // Builds the stream into the buffer, which must be empty. Returns 1 when built; on a malformed stream,
 // or one without a field, the buffer is left empty.
 int VBufLinux_build(void* buffer, const uint16_t* stream, size_t length) {
+	if(!stream && length > 0) return 0;
 	return withBuffer(buffer, 0, [&](LinuxBuffer& b) {
 		if(b.hasContent()) return 0;
 		StreamReader reader(stream, length);
@@ -418,6 +459,7 @@ int VBufLinux_build(void* buffer, const uint16_t* stream, size_t length) {
 }
 
 int VBufLinux_update(void* buffer, const uint16_t* stream, size_t length) {
+	if(!stream && length > 0) return 0;
 	return withBuffer(buffer, 0, [&](LinuxBuffer& b) { return applyUpdate(b, stream, length); });
 }
 
@@ -426,7 +468,7 @@ int VBufLinux_update(void* buffer, const uint16_t* stream, size_t length) {
 // thread and VBufLinux_adopt only takes it there. Returns 1 when built; otherwise the buffer is left
 // empty.
 int VBufLinux_buildReplacement(void* buffer, const uint16_t* stream, size_t length, int* docHandle, int* ID) {
-	if(!docHandle || !ID) return 0;
+	if(!docHandle || !ID || (!stream && length > 0)) return 0;
 	return withBuffer(buffer, 0, [&](LinuxBuffer& b) {
 		if(b.hasContent()) return 0;
 		StreamReader reader(stream, length);
@@ -448,15 +490,31 @@ int VBufLinux_buildReplacement(void* buffer, const uint16_t* stream, size_t leng
 // buffer's old ones, for the caller to destroy off the main thread. Returns 0, changing nothing, when
 // the batch replaces anything else, which VBufLinux_update then applies.
 int VBufLinux_adopt(void* buffer, void* replacement, int docHandle, int ID) {
-	return withBuffer(buffer, 0, [&](LinuxBuffer& b) {
-		if(replacement == buffer || !liveBuffers.count(replacement)) return 0;
-		auto& other = *static_cast<LinuxBuffer*>(replacement);
-		std::lock_guard<std::mutex> guard(other.lock);
-		if(!b.adopt(other, docHandle, ID)) return 0;
-		b.workingInvalidSubtreesList.clear();
-		clampSelection(b);
+	try {
+		if(!buffer || !replacement || buffer == replacement) return 0;
+		std::shared_ptr<LinuxBuffer> target;
+		std::shared_ptr<LinuxBuffer> other;
+		{
+			auto& reg = bufferRegistry();
+			std::lock_guard<std::mutex> guard(reg.lock);
+			auto targetIt = reg.buffers.find(buffer);
+			if(targetIt == reg.buffers.end()) return 0;
+			auto otherIt = reg.buffers.find(replacement);
+			if(otherIt == reg.buffers.end()) return 0;
+			target = targetIt->second;
+			other = otherIt->second;
+		}
+		if(!target || !other || target.get() == other.get()) return 0;
+		std::scoped_lock guard(target->lock, other->lock);
+		if(!target->adopt(*other, docHandle, ID)) return 0;
+		target->workingInvalidSubtreesList.clear();
+		target->clampSelection();
+		other->workingInvalidSubtreesList.clear();
+		other->clampSelection();
 		return 1;
-	});
+	} catch(...) {
+		return 0;
+	}
 }
 
 void VBufLinux_free(void* p) {
@@ -520,6 +578,8 @@ int VBuf_getIdentifierFromControlFieldNode(void* buffer, VBufLinux_nodeHandle_t 
 int VBuf_findNodeByAttributes(void* buffer, int offset, int direction, const uint16_t* attribs, size_t attribsLength, const uint16_t* regexp, size_t regexpLength, int* startOffset, int* endOffset, VBufLinux_nodeHandle_t* foundNode) {
 	if(!foundNode || !startOffset || !endOffset) return 0;
 	*foundNode = 0;
+	if(direction < static_cast<int>(VBufStorage_findDirection_forward) || direction > static_cast<int>(VBufStorage_findDirection_up)) return 0;
+	if((!attribs && attribsLength > 0) || (!regexp && regexpLength > 0)) return 0;
 	return withBuffer(buffer, 0, [&](LinuxBuffer& b) {
 		std::wstring attribsText = attribs ? std::wstring(attribs, attribs + attribsLength) : std::wstring();
 		std::wstring regexpText = regexp ? std::wstring(regexp, regexp + regexpLength) : std::wstring();
@@ -534,7 +594,13 @@ int VBuf_getSelectionOffsets(void* buffer, int* startOffset, int* endOffset) {
 }
 
 int VBuf_setSelectionOffsets(void* buffer, int startOffset, int endOffset) {
-	return withBuffer(buffer, 0, [&](LinuxBuffer& b) { return b.setSelectionOffsets(startOffset, endOffset) ? 1 : 0; });
+	if(startOffset < 0 || endOffset < 0 || endOffset < startOffset) return 0;
+	return withBuffer(buffer, 0, [&](LinuxBuffer& b) {
+		int length = b.getTextLength();
+		int clampedStart = std::min(startOffset, length);
+		int clampedEnd = std::min(endOffset, length);
+		return b.setSelectionOffsets(clampedStart, clampedEnd) ? 1 : 0;
+	});
 }
 
 int VBuf_getTextLength(void* buffer) {
@@ -546,14 +612,19 @@ int VBuf_getTextLength(void* buffer) {
 uint16_t* VBuf_getTextInRange(void* buffer, int startOffset, int endOffset, int useMarkup, size_t* length) {
 	if(!length) return nullptr;
 	*length = 0;
-	std::wstring text;
-	if(!withBuffer(buffer, false, [&](LinuxBuffer& b) { return b.getTextInRange(startOffset, endOffset, text, useMarkup != 0); })) return nullptr;
-	if(text.empty()) return nullptr;
-	auto out = static_cast<uint16_t*>(malloc(text.size() * sizeof(uint16_t)));
-	if(!out) return nullptr;
-	for(size_t i = 0; i < text.size(); ++i) out[i] = (uint16_t)text[i];
-	*length = text.size();
-	return out;
+	try {
+		std::wstring text;
+		if(!withBuffer(buffer, false, [&](LinuxBuffer& b) { return b.getTextInRange(startOffset, endOffset, text, useMarkup != 0); })) return nullptr;
+		if(text.empty()) return nullptr;
+		auto out = static_cast<uint16_t*>(malloc(text.size() * sizeof(uint16_t)));
+		if(!out) return nullptr;
+		for(size_t i = 0; i < text.size(); ++i) out[i] = (uint16_t)text[i];
+		*length = text.size();
+		return out;
+	} catch(...) {
+		*length = 0;
+		return nullptr;
+	}
 }
 
 int VBuf_getLineOffsets(void* buffer, int offset, int maxLineLength, int useScreenLayout, int* startOffset, int* endOffset) {

@@ -985,6 +985,9 @@ def main():
 	import treeInterceptorHandler
 
 	_terminate(treeInterceptorHandler)
+	from linuxPlatform import vbufUpdates
+
+	_terminate(vbufUpdates)
 	_terminate(wineServer, name="Wine bridge server")
 	_terminate(accessibility, name="Linux accessibility support")
 	_terminate(appModuleHandler, name="app module handler")
