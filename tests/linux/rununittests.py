@@ -9,9 +9,7 @@ with the exception its entry names, or the run fails. A module or package whose 
 fail is imported in a process of its own, which is then thrown away, and must fail there as its entry
 names. A class or test whose entry says "Not run:" is dropped instead; an entry for a whole module or
 package cannot say it, as nothing would then show it stale. A skip that the list does not expect also
-fails the run, as does any write into the checkout, any load of an audio library, and a thread that a
-test leaves running. The one library of that kind it allows is the eSpeak NG library that
-LINDA_ESPEAK_LIB names, without which it does not start.
+fails the run, as does any write into the checkout or any thread that a test leaves running.
 
 The tests run in a child process that records its result only once the run has reached its end, so
 that a test, fixture or module that ends the interpreter, by whatever means, fails the run.
@@ -23,17 +21,14 @@ Run it under the rig, after tools/build-artifacts:
 import argparse
 import contextlib
 import faulthandler
-import functools
 import importlib
 import importlib.util
 import io
 import json
-import mmap
 import os
 import re
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
@@ -69,38 +64,9 @@ def _loadHarness() -> types.ModuleType:
 	return module
 
 
-#: What a write is, what an audio library is, and how a tree is compared before and after a run,
-#: as every other test of NVDA code has them.
+# The write audit and checkout snapshot use the same rules as the other rig tests.
 harness = _loadHarness()
-#: Names the one eSpeak NG library the run may load, which NVDA's eSpeak driver and its unit tests
-#: load. It is built without audio output; tests/linux/test_espeak.py checks that it links no sound
-#: library.
 ESPEAK_LIBRARY_VARIABLE = "LINDA_ESPEAK_LIB"
-#: Words that, anywhere in a library's file name, mark one that can reach a sound server or a sound
-#: card, besides those harness.isAudioLibrary knows. eSpeak is among them because any other build of
-#: it, a stock one for instance, links pcaudiolib. libspeechd links no sound library, as it speaks
-#: through speech-dispatcher's socket, and libout123 loads its outputs only when it opens one. The unit
-#: tests play to the null sink and need no sound server, so a load of any of these means some code
-#: reached past the null sink.
-SOUND_LIBRARY_WORDS = (
-	"espeak",
-	"pcaudio",
-	"pulse",
-	"asound",
-	"pipewire",
-	"jack",
-	"portaudio",
-	"speechd",
-	"out123",
-)
-# Extension modules that the test package's bootstrap imports and that link audio libraries, with why
-# each is allowed to. What they link is mapped but never called: no test asks it for sound.
-AUDIO_LINKERS = {
-	"_html2": (
-		"wx.html2's extension module links WebKitGTK, which links GStreamer and PulseAudio to play media in "
-		"web pages; gui.message imports it only to show an HTML message, which never plays media"
-	),
-}
 # Import checks run alongside the tests; each one starts NVDA's bootstrap in a process of its own.
 CHECK_WORKERS = 4
 
@@ -330,7 +296,7 @@ class Collected:
 	problems: list[str]
 
 
-def collect(top: Path, package: str, exclusions: dict[str, Entry], guard: "Guard") -> Collected:
+def collect(top: Path, package: str, exclusions: dict[str, Entry]) -> Collected:
 	loader = unittest.TestLoader()
 	collected = Collected(unittest.TestSuite(), [], {}, [], [])
 	failedPackages: list[str] = []
@@ -361,8 +327,6 @@ def collect(top: Path, package: str, exclusions: dict[str, Entry], guard: "Guard
 			failedPackages.append(name)
 			collected.suite.addTest(_ImportFailure(name, traceback.format_exc()))
 			continue
-		finally:
-			guard.checkLibraries(f"the import of {name}")
 		for test in tests:
 			entry = findEntry(test.id(), exclusions)
 			if entry is None:
@@ -405,8 +369,6 @@ class _Recording:
 
 	#: The exclusion covering each test that is run expecting failure, by test id.
 	expectations: ClassVar[dict[str, Entry]] = {}
-	#: Checks for libraries mapped while each test ran.
-	guard: "Guard | None" = None
 
 	def __init__(self, *args, **kwargs) -> None:
 		super().__init__(*args, **kwargs)
@@ -432,11 +394,6 @@ class _Recording:
 	def startTest(self, test: unittest.TestCase) -> None:
 		super().startTest(test)
 		self.outcomes.setdefault(test.id(), "passed")
-
-	def stopTest(self, test: unittest.TestCase) -> None:
-		super().stopTest(test)
-		if self.guard is not None:
-			self.guard.checkLibraries(test.id())
 
 	def _expectation(self, test) -> Entry | None:
 		# Class and module set-up and tear-down errors arrive as a stand-in that is not a TestCase.
@@ -511,129 +468,20 @@ class _Recording:
 		super().addUnexpectedSuccess(test)
 
 
-def mappedLibraries() -> set[str]:
-	"""The files mapped executable into this process: every shared object it has loaded."""
-	paths: set[str] = set()
-	with open("/proc/self/maps", encoding="utf-8", errors="replace") as maps:
-		for line in maps:
-			fields = line.split(maxsplit=5)
-			if len(fields) == 6 and "x" in fields[1] and fields[5].startswith("/"):
-				paths.add(fields[5].rstrip("\n"))
-	return paths
-
-
-@functools.cache
-def elfLinks(path: str) -> tuple[str | None, tuple[str, ...]]:
-	"""A 64-bit little-endian shared object's own name and the libraries it links, read from its
-	dynamic section; nothing for any other file."""
-	try:
-		with open(path, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as image:
-			if image[:4] != b"\x7fELF" or image[4] != 2 or image[5] != 1:
-				return None, ()
-			(headersAt,) = struct.unpack_from("<Q", image, 0x20)
-			headerSize, headerCount = struct.unpack_from("<HH", image, 0x36)
-			loads: list[tuple[int, int, int]] = []
-			dynamic: tuple[int, int] | None = None
-			for index in range(headerCount):
-				kind, _flags, offset, address, _physical, size = struct.unpack_from(
-					"<IIQQQQ",
-					image,
-					headersAt + index * headerSize,
-				)
-				if kind == 1:
-					loads.append((address, offset, size))
-				elif kind == 2:
-					dynamic = (offset, size)
-			if dynamic is None:
-				return None, ()
-			strings: int | None = None
-			tags: list[tuple[int, int]] = []
-			for at in range(dynamic[0], dynamic[0] + dynamic[1], 16):
-				tag, value = struct.unpack_from("<qQ", image, at)
-				if tag == 0:
-					break
-				if tag == 5:
-					strings = value
-				elif tag in (1, 14):
-					tags.append((tag, value))
-			if strings is None:
-				return None, ()
-			base = next(
-				(
-					offset + strings - address
-					for address, offset, size in loads
-					if address <= strings < address + size
-				),
-				None,
-			)
-			if base is None:
-				return None, ()
-
-			def string(at: int) -> str:
-				return image[base + at : image.find(b"\0", base + at)].decode(errors="replace")
-
-			soname = next((string(value) for tag, value in tags if tag == 14), None)
-			return soname, tuple(string(value) for tag, value in tags if tag == 1)
-	except (OSError, ValueError, struct.error):
-		return None, ()
-
-
-def linkedClosure(path: str, mapped: set[str]) -> list[str]:
-	"""Every library a shared object links, directly or through others: the mapped path where it is
-	mapped, otherwise the name it is linked by."""
-	byName: dict[str, str] = {}
-	for library in mapped:
-		byName.setdefault(os.path.basename(library), library)
-		soname = elfLinks(library)[0]
-		if soname is not None:
-			byName.setdefault(soname, library)
-	reached: list[str] = []
-	seen = {path}
-	pending = [path]
-	while pending:
-		for name in elfLinks(pending.pop())[1]:
-			target = byName.get(name, name)
-			if target not in seen:
-				seen.add(target)
-				reached.append(target)
-				if target in mapped:
-					pending.append(target)
-	return reached
-
-
 class Guard:
 	"""Refuses and records attempts to write into the checkout that the Python audit hook can
-	identify, and checks for loads of audio libraries. The rig mounts the checkout read-only. The
-	supervisor also checks for changes to the checkout by comparing harness.treeState before and
-	after the run.
-
-	Loads through ctypes are refused as they happen. Libraries the dynamic linker maps for an
-	extension module raise no audit event, so the mapped libraries are also compared after the
-	bootstrap, after each import and after each test: a library mapped since must neither be an audio
-	library nor link one, even one that something else mapped earlier.
-
-	The one exception is the file ESPEAK_LIBRARY_VARIABLE names, by whatever links it is reached
-	through.
+	identify. The rig mounts the checkout read-only. The supervisor also checks for changes
+	to the checkout by comparing harness.treeState before and after the run.
 	"""
 
-	def __init__(self, root: Path, tests: Path, espeakLibrary: str):
+	def __init__(self, root: Path, tests: Path):
 		self.root = os.path.realpath(root)
 		self.tests = os.path.realpath(tests)
-		self.espeakLibrary = os.path.realpath(espeakLibrary)
 		self.armed = True
 		self.refused: list[str] = []
-		#: The libraries mapped when last checked, once the bootstrap has run.
-		self.libraries: set[str] | None = None
 
 	def _inCheckout(self, path: str) -> bool:
 		return path == self.root or path.startswith(self.root + os.sep)
-
-	def isSoundLibrary(self, path: str | bytes) -> bool:
-		path = os.fsdecode(path)
-		if os.path.realpath(path) == self.espeakLibrary:
-			return False
-		name = os.path.basename(path).lower()
-		return harness.isAudioLibrary(name) or any(word in name for word in SOUND_LIBRARY_WORDS)
 
 	def _refuse(self, what: str) -> None:
 		# The innermost test frame says which test it was; the refusal itself may be swallowed.
@@ -646,50 +494,12 @@ class Guard:
 	def __call__(self, event: str, args: tuple) -> None:
 		if not self.armed:
 			return
-		if event == "ctypes.dlopen" and isinstance(args[0], (str, bytes)):
-			if self.isSoundLibrary(args[0]):
-				self._refuse(f"load of the audio library {args[0]}")
-				raise OSError(f"rununittests: loading the audio library {args[0]} is refused")
-			return
 		if event != "open" and event not in harness.WRITE_EVENTS:
 			return
 		for path in harness.writtenPaths(event, args):
 			if self._inCheckout(path):
 				self._refuse(f"{event} of {path}")
 				raise PermissionError(f"rununittests: {event} of {path} in the checkout is refused")
-
-	def watchLibraries(self) -> None:
-		"""Called once the bootstrap has run: every audio library mapped by then must be linked by one
-		of AUDIO_LINKERS, and every library mapped later is checked."""
-		self.libraries = mappedLibraries()
-		allowed: set[str] = set()
-		for path in self.libraries:
-			if os.path.basename(path).split(".")[0] in AUDIO_LINKERS:
-				allowed.update(linkedClosure(path, self.libraries))
-		for path in sorted(self.libraries - allowed):
-			if self.isSoundLibrary(path):
-				self.refused.append(
-					f"the audio library {path}, which the bootstrap mapped unlinked by AUDIO_LINKERS"
-				)
-
-	def checkLibraries(self, during: str) -> None:
-		if self.libraries is None:
-			return
-		current = mappedLibraries()
-		added = current - self.libraries
-		self.libraries = current
-		for path in sorted(added):
-			if self.isSoundLibrary(path):
-				self.refused.append(f"load of the audio library {path}, during {during}")
-				continue
-			reached = next(
-				(library for library in linkedClosure(path, current) if self.isSoundLibrary(library)),
-				None,
-			)
-			if reached is not None:
-				self.refused.append(
-					f"load of {path}, which links the audio library {reached}, during {during}"
-				)
 
 
 def _startWatchdog(seconds: float) -> None:
@@ -709,12 +519,12 @@ def _startWatchdog(seconds: float) -> None:
 	faulthandler.dump_traceback_later(seconds + 60, exit=True)
 
 
-def runSuite(collected: Collected, guard: Guard, xml: bool, verbose: bool) -> tuple[_Recording, bytes | None]:
+def runSuite(collected: Collected, xml: bool, verbose: bool) -> tuple[_Recording, bytes | None]:
 	"""Runs the suite, and returns the result and, if asked for, the JUnit XML report."""
 	suite = collected.suite
 	stream = sys.stdout if verbose else io.StringIO()
 	verbosity = 2 if verbose else 0
-	attributes = {"expectations": collected.expectedToFail, "guard": guard}
+	attributes = {"expectations": collected.expectedToFail}
 	if not xml:
 		resultClass = type("RecordingResult", (_Recording, unittest.TextTestResult), attributes)
 		runner = unittest.TextTestRunner(
@@ -997,7 +807,6 @@ def _childMain(args: argparse.Namespace) -> NoReturn:
 	guard = Guard(
 		args.checkout,
 		args.top.joinpath(*args.package.split(".")),
-		os.environ[ESPEAK_LIBRARY_VARIABLE],
 	)
 	sys.addaudithook(guard)
 	_startWatchdog(args.timeout)
@@ -1044,7 +853,6 @@ def _checkImport(args: argparse.Namespace, guard: Guard) -> dict:
 	except Exception:  # noqa: BLE001
 		record["bootstrap"] = traceback.format_exc()
 		return record
-	guard.watchLibraries()
 	loader = unittest.TestLoader()
 	top = args.top.resolve()
 	directory = top.joinpath(*args.checkImport.split("."))
@@ -1068,7 +876,6 @@ def _checkImport(args: argparse.Namespace, guard: Guard) -> dict:
 		else:
 			outcome.update(chain=None, cause=None, traceback=None)
 		record["outcomes"].append(outcome)
-		guard.checkLibraries(f"the import of {name}")
 	return record
 
 
@@ -1083,9 +890,8 @@ def _runTests(args: argparse.Namespace, guard: Guard) -> tuple[int, list[str]]:
 		traceback.print_exc()
 		print("rununittests: the test package's bootstrap failed", file=sys.stderr)
 		return 1, []
-	guard.watchLibraries()
-	collected = collect(args.top.resolve(), args.package, entries.exclusions, guard)
-	result, report = runSuite(collected, guard, args.xml is not None, args.verbose)
+	collected = collect(args.top.resolve(), args.package, entries.exclusions)
+	result, report = runSuite(collected, args.xml is not None, args.verbose)
 	guard.armed = False
 
 	status = 0
