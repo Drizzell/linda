@@ -507,28 +507,17 @@ class ProtonPrefix:
 		merged = self.env(env)
 		xdg_runtime = merged.get("XDG_RUNTIME_DIR", "")
 		cmd = [
-			"bwrap",
+			os.environ.get("LINDA_RIG_BWRAP") or "bwrap",
 			"--die-with-parent",
 			"--new-session",
-			"--ro-bind",
-			"/nix",
-			"/nix",
-			"--ro-bind",
-			"/etc",
-			"/etc",
-			"--ro-bind",
-			"/sys",
-			"/sys",
-			"--ro-bind",
-			"/bin",
-			"/bin",
-			"--ro-bind",
-			"/usr",
-			"/usr",
 		]
-		for sys_lib in ("/lib", "/lib64"):
-			if Path(sys_lib).exists():
-				cmd.extend(["--ro-bind", sys_lib, sys_lib])
+		for directory in ("/etc", "/sys", "/bin", "/sbin", "/usr", "/lib", "/lib32", "/lib64"):
+			if Path(directory).is_dir():
+				cmd.extend(["--ro-bind", directory, directory])
+		# Reuse the dependency mounts that the outer rig made available.
+		for directory in os.environ.get("LINDA_RIG_RO_BIND_DIRS", "").split(os.pathsep):
+			if directory:
+				cmd.extend(["--ro-bind", directory, directory])
 		cmd.extend(
 			[
 				"--dev",

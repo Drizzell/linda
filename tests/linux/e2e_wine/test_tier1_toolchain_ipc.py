@@ -106,16 +106,16 @@ def _build_wine_ipc_bins(out_dir: Path) -> Path:
 	return out_dir
 
 
-def _compile_minimal_pe(gcc: Path, mcf_lib: Path, src_path: Path, out_exe: Path) -> None:
+def _compile_minimal_pe(arch: build_apps.MingwArch, src_path: Path, out_exe: Path) -> None:
 	proc = subprocess.run(
 		[
-			str(gcc),
+			str(arch.gcc),
 			"-O2",
 			"-Wall",
 			"-Wextra",
 			"-mconsole",
 			"-static",
-			f"-L{mcf_lib}",
+			*arch.mcfgthread_flags,
 			str(src_path),
 			"-o",
 			str(out_exe),
@@ -212,7 +212,7 @@ def test_compileAndRun32BitPeBinaryInWine(
 		encoding="utf-8",
 	)
 	exe = tmp_path / "hello32.exe"
-	_compile_minimal_pe(wine_toolchain.mingw32.gcc, wine_toolchain.mingw32.mcf_lib, src, exe)
+	_compile_minimal_pe(wine_toolchain.mingw32, src, exe)
 
 	header = subprocess.run(
 		["i686-w64-mingw32-objdump", "-f", str(exe)],
@@ -249,7 +249,7 @@ def test_compileAndRun64BitPeBinaryInWine(
 		encoding="utf-8",
 	)
 	exe = tmp_path / "hello64.exe"
-	_compile_minimal_pe(wine_toolchain.mingw64.gcc, wine_toolchain.mingw64.mcf_lib, src, exe)
+	_compile_minimal_pe(wine_toolchain.mingw64, src, exe)
 
 	header = subprocess.run(
 		["x86_64-w64-mingw32-objdump", "-f", str(exe)],

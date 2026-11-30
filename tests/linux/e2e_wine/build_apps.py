@@ -6,7 +6,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -15,7 +14,6 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 APPS_DIR = HERE / "apps"
 ROOT = HERE.parent.parent.parent
-LOCKED_NIXPKGS_FALLBACK = "github:NixOS/nixpkgs/d4f25a3e562008648d45bcf2d70bcc7422cad84e"
 MANIFEST_SCHEMA = 1
 
 I686_STD_CALL_EXPORTS = (
@@ -59,8 +57,18 @@ class MingwArch:
 	gcc: Path
 	gxx: Path
 	dlltool: Path
-	mcf_lib: Path
+	mcf_lib: Path | None
 	mcf_inc: Path | None
+
+	@property
+	def mcfgthread_flags(self) -> list[str]:
+		"""Extra paths for compilers whose thread runtime lives outside their defaults."""
+		flags = []
+		if self.mcf_inc is not None:
+			flags.extend(("-isystem", str(self.mcf_inc)))
+		if self.mcf_lib is not None:
+			flags.append(f"-L{self.mcf_lib}")
+		return flags
 
 
 @dataclass(frozen=True)
@@ -145,32 +153,7 @@ class WineBins:
 		return self.import_lib(64)
 
 
-def _locked_nixpkgs_ref() -> str:
-	lock_file = ROOT / "flake.lock"
-	if lock_file.is_file():
-		try:
-			data = json.loads(lock_file.read_text(encoding="utf-8"))
-			rev = data["nodes"]["nixpkgs"]["locked"]["rev"]
-			if rev:
-				return f"github:NixOS/nixpkgs/{rev}"
-		except (KeyError, TypeError, json.JSONDecodeError):
-			pass
-	return LOCKED_NIXPKGS_FALLBACK
-
-
-def _nix_build_out(installable: str) -> Path:
-	proc = subprocess.run(
-		["nix", "build", "--no-link", "--print-out-paths", installable],
-		capture_output=True,
-		text=True,
-		check=False,
-	)
-	if proc.returncode != 0 or not proc.stdout.strip():
-		raise ToolchainError(f"nix build {installable} failed: {proc.stderr.strip()}")
-	return Path(proc.stdout.strip().splitlines()[0])
-
-
-def _resolve_wine(in_rig: bool) -> tuple[Path, Path, Path]:
+def _resolve_wine() -> tuple[Path, Path, Path]:
 	wine_path: Path | None = None
 	if env_wine := os.environ.get("LINDA_WINE"):
 		cand = Path(env_wine)
@@ -182,14 +165,8 @@ def _resolve_wine(in_rig: bool) -> tuple[Path, Path, Path]:
 			raise ToolchainError(f"LINDA_WINE={env_wine!r} does not point to an executable wine binary")
 	elif which_wine := shutil.which("wine"):
 		wine_path = Path(which_wine)
-	elif not in_rig and shutil.which("nix"):
-		out = _nix_build_out(f"{_locked_nixpkgs_ref()}#wineWow64Packages.stable")
-		wine_path = out / "bin" / "wine"
-
 	if wine_path is None or not wine_path.is_file():
-		raise ToolchainError(
-			"Wine binary not found; run inside `nix develop .` or set LINDA_WINE=/path/to/wine"
-		)
+		raise ToolchainError("Wine binary not found on PATH. Set LINDA_WINE to a Wine executable or prefix.")
 
 	wineserver = _sibling_or_which(wine_path.parent, "wineserver")
 	wineboot = _sibling_or_which(wine_path.parent, "wineboot")
@@ -207,23 +184,34 @@ def _sibling_or_which(bin_dir: Path, name: str) -> Path:
 
 def _find_tool(explicit_env: str, bin_env: str, tool_name: str) -> Path | None:
 	if val := os.environ.get(explicit_env):
-		p = Path(val)
-		return p if p.is_file() else None
-	if bdir := os.environ.get(bin_env):
-		p = Path(bdir) / tool_name
-		if p.is_file():
-			return p
+		if found := shutil.which(val):
+			return Path(found)
+		raise ToolchainError(f"{explicit_env}={val!r} is not executable")
+	if directory := os.environ.get(bin_env):
+		if found := shutil.which(str(Path(directory).absolute() / tool_name)):
+			return Path(found)
+		raise ToolchainError(f"{bin_env}={directory!r} contains no executable {tool_name}")
 	if found := shutil.which(tool_name):
 		return Path(found)
 	return None
 
 
-def _find_mcf_lib(bits: int, gxx: Path, in_rig: bool) -> Path | None:
-	for var in (f"LINDA_MINGW{bits}_MCFGTHREAD_LIB", f"LINDA_MINGW{bits}_MCF_LIB"):
-		if val := os.environ.get(var):
-			p = Path(val)
-			if (p / "libmcfgthread.a").is_file():
-				return p
+def _configured_directory(filename: str, *variables: str) -> Path | None:
+	for variable in variables:
+		if value := os.environ.get(variable):
+			directory = Path(value)
+			if (directory / filename).is_file():
+				return directory
+			raise ToolchainError(f"{variable}={value!r} contains no {filename}")
+	return None
+
+
+def _find_mcf_lib(bits: int, gxx: Path) -> Path | None:
+	configured = _configured_directory(
+		"libmcfgthread.a", f"LINDA_MINGW{bits}_MCFGTHREAD_LIB", f"LINDA_MINGW{bits}_MCF_LIB"
+	)
+	if configured is not None:
+		return configured
 
 	probe = subprocess.run(
 		[str(gxx), "-print-file-name=libmcfgthread.a"],
@@ -235,87 +223,39 @@ def _find_mcf_lib(bits: int, gxx: Path, in_rig: bool) -> Path | None:
 	if "/" in out and Path(out).is_file():
 		return Path(out).parent
 
-	if not in_rig:
-		ldflags = os.environ.get("NIX_LDFLAGS", "")
-		for match in re.finditer(r"-L\s*(\S+)", ldflags):
-			p = Path(match.group(1))
-			if (p / "libmcfgthread.a").is_file():
-				return p
-
 	return None
 
 
-def _find_mcf_inc(bits: int, mcf_lib: Path, in_rig: bool) -> Path | None:
-	for var in (f"LINDA_MINGW{bits}_MCFGTHREAD_INCLUDE", f"LINDA_MINGW{bits}_MCF_INC"):
-		if val := os.environ.get(var):
-			p = Path(val)
-			if (p / "mcfgthread" / "gthr.h").is_file():
-				return p
-
-	if not in_rig:
-		cflags = os.environ.get("NIX_CFLAGS_COMPILE", "")
-		for match in re.finditer(r"(?:-isystem|-I)\s*(\S+)", cflags):
-			p = Path(match.group(1))
-			if (p / "mcfgthread" / "gthr.h").is_file():
-				return p
-
-	cand = mcf_lib.parent / "include"
-	if (cand / "mcfgthread" / "gthr.h").is_file():
-		return cand
-
-	store_name = mcf_lib.parent.name
-	pkg_name = store_name.split("-", 1)[1] if "-" in store_name else store_name
-	nix_store = Path("/nix/store")
-	if nix_store.is_dir():
-		for pattern in (f"*-{pkg_name}-dev", f"*-{store_name}-dev"):
-			for dev_dir in sorted(nix_store.glob(pattern)):
-				inc = dev_dir / "include"
-				if (inc / "mcfgthread" / "gthr.h").is_file():
-					return inc
-
+def _find_mcf_inc(bits: int, mcf_lib: Path | None) -> Path | None:
+	configured = _configured_directory(
+		"mcfgthread/gthr.h",
+		f"LINDA_MINGW{bits}_MCFGTHREAD_INC",
+		f"LINDA_MINGW{bits}_MCFGTHREAD_INCLUDE",
+		f"LINDA_MINGW{bits}_MCF_INC",
+	)
+	if configured is not None:
+		return configured
+	if mcf_lib is not None:
+		include = mcf_lib.parent / "include"
+		if (include / "mcfgthread" / "gthr.h").is_file():
+			return include
 	return None
 
 
-def _resolve_mingw_arch(bits: int, triple: str, in_rig: bool) -> MingwArch:
+def _resolve_mingw_arch(bits: int, triple: str) -> MingwArch:
 	cxx_env = f"LINDA_MINGW{bits}_CXX"
 	bin_env = f"LINDA_MINGW{bits}_BIN"
 	gxx = _find_tool(cxx_env, bin_env, f"{triple}-g++")
 	gcc = _find_tool("", bin_env, f"{triple}-gcc")
 	dlltool = _find_tool("", bin_env, f"{triple}-dlltool")
 
-	nix_pkg = f"pkgsCross.mingw-msvcrt-{'x86_64' if bits == 64 else 'i686'}"
-	if (gxx is None or gcc is None or dlltool is None) and not in_rig and shutil.which("nix"):
-		cc_out = _nix_build_out(f"{_locked_nixpkgs_ref()}#{nix_pkg}.stdenv.cc")
-		gxx = gxx or (cc_out / "bin" / f"{triple}-g++")
-		gcc = gcc or (cc_out / "bin" / f"{triple}-gcc")
-		dlltool = dlltool or (cc_out / "bin" / f"{triple}-dlltool")
-
-	if gxx is None or not gxx.is_file() or gcc is None or not gcc.is_file() or dlltool is None:
+	if gxx is None or gcc is None or dlltool is None:
 		raise ToolchainError(
-			f"MinGW {bits}-bit toolchain ({triple}) not found. "
-			"Enter `nix develop .` or prebuild with `build_apps.py --out <dir>` and set LINDA_WINE_FIXTURES_DIR."
+			f"MinGW {bits}-bit toolchain ({triple}) is incomplete. Put its gcc, g++ and dlltool on PATH, "
+			f"set {bin_env} to their directory, or set LINDA_WINE_FIXTURES_DIR to prebuilt fixtures."
 		)
 
-	mcf_lib = _find_mcf_lib(bits, gxx, in_rig)
-	if mcf_lib is None and not in_rig and shutil.which("nix"):
-		mcf_out = _nix_build_out(f"{_locked_nixpkgs_ref()}#{nix_pkg}.windows.mcfgthreads")
-		for cand in (mcf_out / "lib", mcf_out):
-			if (cand / "libmcfgthread.a").is_file():
-				mcf_lib = cand
-				break
-
-	if mcf_lib is None:
-		raise ToolchainError(
-			f"libmcfgthread.a for {bits}-bit MinGW not found; set LINDA_MINGW{bits}_MCFGTHREAD_LIB "
-			f"or LINDA_MINGW{bits}_MCF_LIB, or run inside `nix develop .`."
-		)
-
-	mcf_inc = _find_mcf_inc(bits, mcf_lib, in_rig)
-	if mcf_inc is None and not in_rig and shutil.which("nix"):
-		dev_out = _nix_build_out(f"{_locked_nixpkgs_ref()}#{nix_pkg}.windows.mcfgthreads.dev")
-		if (dev_out / "include" / "mcfgthread" / "gthr.h").is_file():
-			mcf_inc = dev_out / "include"
-
+	mcf_lib = _find_mcf_lib(bits, gxx)
 	return MingwArch(
 		bits=bits,
 		triple=triple,
@@ -323,15 +263,14 @@ def _resolve_mingw_arch(bits: int, triple: str, in_rig: bool) -> MingwArch:
 		gxx=gxx,
 		dlltool=dlltool,
 		mcf_lib=mcf_lib,
-		mcf_inc=mcf_inc,
+		mcf_inc=_find_mcf_inc(bits, mcf_lib),
 	)
 
 
 def discover_toolchain(*, require_mingw: bool = True) -> Toolchain:
-	in_rig = os.environ.get("LINDA_RIG") == "1"
-	wine, wineserver, wineboot = _resolve_wine(in_rig)
-	mingw64 = _resolve_mingw_arch(64, "x86_64-w64-mingw32", in_rig) if require_mingw else None
-	mingw32 = _resolve_mingw_arch(32, "i686-w64-mingw32", in_rig) if require_mingw else None
+	wine, wineserver, wineboot = _resolve_wine()
+	mingw64 = _resolve_mingw_arch(64, "x86_64-w64-mingw32") if require_mingw else None
+	mingw32 = _resolve_mingw_arch(32, "i686-w64-mingw32") if require_mingw else None
 	return Toolchain(
 		wine=wine,
 		wineserver=wineserver,
@@ -425,8 +364,6 @@ def _run_compile(cmd: list[str], *, cwd: Path | None = None) -> None:
 
 def _build_arch(arch: MingwArch, bins: WineBins) -> None:
 	bits = arch.bits
-	mcf_flag = f"-L{arch.mcf_lib}"
-	mcf_inc_flags = ["-isystem", str(arch.mcf_inc)] if arch.mcf_inc is not None else []
 	common_cxx = [
 		"-std=c++17",
 		"-O2",
@@ -435,8 +372,7 @@ def _build_arch(arch: MingwArch, bins: WineBins) -> None:
 		"-mconsole",
 		"-municode",
 		"-static",
-		*mcf_inc_flags,
-		mcf_flag,
+		*arch.mcfgthread_flags,
 		"-s",
 	]
 	common_c = [
@@ -446,8 +382,7 @@ def _build_arch(arch: MingwArch, bins: WineBins) -> None:
 		"-mconsole",
 		"-municode",
 		"-static",
-		*mcf_inc_flags,
-		mcf_flag,
+		*arch.mcfgthread_flags,
 		"-s",
 	]
 
@@ -460,7 +395,7 @@ def _build_arch(arch: MingwArch, bins: WineBins) -> None:
 	dll_out = bins.dll(bits)
 	lib_out = bins.import_lib(bits)
 	def_file = APPS_DIR / "nvdaController.def"
-	dll_flags = ["-O2", "-Wall", "-Wextra", "-shared", "-static", *mcf_inc_flags, mcf_flag, "-s"]
+	dll_flags = ["-O2", "-Wall", "-Wextra", "-shared", "-static", *arch.mcfgthread_flags, "-s"]
 	if bits == 32:
 		dll_flags.append("-Wl,--kill-at")
 	_run_compile(

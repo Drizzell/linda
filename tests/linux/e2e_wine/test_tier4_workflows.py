@@ -197,7 +197,6 @@ def _compile_cxx_pe(
 	src_path = out_dir / f"{name}.cpp"
 	exe_path = out_dir / f"{name}.exe"
 	src_path.write_text(source, encoding="utf-8")
-	inc_flags = ["-isystem", str(arch.mcf_inc)] if arch.mcf_inc is not None else []
 	cmd = [
 		str(arch.gxx),
 		"-std=c++17",
@@ -207,8 +206,7 @@ def _compile_cxx_pe(
 		"-mconsole",
 		"-municode",
 		"-static",
-		*inc_flags,
-		f"-L{arch.mcf_lib}",
+		*arch.mcfgthread_flags,
 		f"-I{build_apps.APPS_DIR}",
 		str(src_path),
 		"-o",

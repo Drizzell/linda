@@ -175,7 +175,7 @@ def test_32BitPeRunsUnderWow64WithoutWine32OnlyEnv(
 			"-Wextra",
 			"-mconsole",
 			"-static",
-			f"-L{wine_toolchain.mingw32.mcf_lib}",
+			*wine_toolchain.mingw32.mcfgthread_flags,
 			str(src),
 			"-o",
 			str(exe),
@@ -244,6 +244,38 @@ def test_unsupportedHostArchFailsExplicitlyNotSilently(
 	monkeypatch.setenv("LINDA_WINE", str(tmp_path / "missing_wine"))
 	with pytest.raises(build_apps.ToolchainError, match="LINDA_WINE"):
 		build_apps.discover_toolchain(require_mingw=False)
+
+
+@pytest.mark.parametrize("configured_runtime", [False, True])
+def test_mingwUsesCompilerDefaultsOrConfiguredRuntime(
+	tmp_path: Path,
+	monkeypatch: pytest.MonkeyPatch,
+	configured_runtime: bool,
+) -> None:
+	triple = "i686-w64-mingw32"
+	for name in tuple(os.environ):
+		if name.startswith("LINDA_MINGW32_"):
+			monkeypatch.delenv(name)
+	monkeypatch.setenv("PATH", str(tmp_path))
+	for program in ("gcc", "g++", "dlltool"):
+		executable = tmp_path / f"{triple}-{program}"
+		executable.write_text("#!/bin/sh\nprintf '%s\\n' libmcfgthread.a\n", encoding="ascii")
+		executable.chmod(0o755)
+
+	libraries = tmp_path / "lib"
+	headers = tmp_path / "include"
+	if configured_runtime:
+		libraries.mkdir()
+		(libraries / "libmcfgthread.a").touch()
+		(headers / "mcfgthread").mkdir(parents=True)
+		(headers / "mcfgthread" / "gthr.h").touch()
+		monkeypatch.setenv("LINDA_MINGW32_MCFGTHREAD_LIB", str(libraries))
+		monkeypatch.setenv("LINDA_MINGW32_MCFGTHREAD_INC", str(headers))
+
+	arch = build_apps._resolve_mingw_arch(32, triple)
+	assert arch.gcc == tmp_path / f"{triple}-gcc"
+	expected = ["-isystem", str(headers), f"-L{libraries}"] if configured_runtime else []
+	assert arch.mcfgthread_flags == expected
 
 
 # T2-F2-01
@@ -521,6 +553,43 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	assert launch.process.returncode == 0, launch.describe()
 	assert FREEZE_RECORD not in launch.text("nvda.log")
 	wine_desktop.assert_clean(launch, log_names=("nvda.log",))
+
+
+@pytest.mark.parametrize("with_dependencies", [False, True])
+def test_protonCommandUsesConfiguredDependencyMounts(
+	tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_dependencies: bool
+) -> None:
+	dependency = tmp_path / "dependency"
+	monkeypatch.delenv("DISPLAY", raising=False)
+	monkeypatch.setenv("LINDA_RIG_RO_BIND_DIRS", str(dependency) if with_dependencies else "")
+	wine = tmp_path / "bin" / "wine"
+	toolchain = build_apps.Toolchain(
+		wine=wine,
+		wineserver=wine.with_name("wineserver"),
+		wineboot=wine.with_name("wineboot"),
+		mingw64=None,
+		mingw32=None,
+	)
+	compat_data = tmp_path / "compatdata"
+	proton = wine_session.ProtonPrefix(
+		compat_data=compat_data,
+		pfx=compat_data / "pfx",
+		home=tmp_path / "home",
+		steam_root=tmp_path,
+		toolchain=toolchain,
+	)
+	exe = tmp_path / "bin" / "fixture.exe"
+	command = proton.launch_command(exe, bins_root=exe.parent)
+	mounts = {
+		command[index + 1]: command[index + 2] for index, arg in enumerate(command) if arg == "--ro-bind"
+	}
+	system = ("/etc", "/sys", "/bin", "/sbin", "/usr", "/lib", "/lib32", "/lib64")
+	expected = {directory: directory for directory in system if Path(directory).is_dir()}
+	expected[str(exe.parent)] = str(exe.parent)
+	if with_dependencies:
+		expected[str(dependency)] = str(dependency)
+	assert mounts == expected
+	assert command[-3:] == ["--", str(wine), str(exe)]
 
 
 # T2-F2-05

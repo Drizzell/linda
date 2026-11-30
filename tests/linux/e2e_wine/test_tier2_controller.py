@@ -654,7 +654,7 @@ def test_bundledV1OnlyAppDllWithRunningV3Server(
 			"-Wextra",
 			"-shared",
 			"-static",
-			f"-L{wine_toolchain.mingw64.mcf_lib}",
+			*wine_toolchain.mingw64.mcfgthread_flags,
 			f"-I{build_apps.APPS_DIR}",
 			"-s",
 			"-o",
