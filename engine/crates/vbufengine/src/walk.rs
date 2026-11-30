@@ -31,6 +31,7 @@ const IFACE_ACTION: &str = "org.a11y.atspi.Action";
 const RELATION_LABELLED_BY: u32 = 2;
 const RELATION_DETAILS: u32 = 19;
 const RELATION_ERROR_MESSAGE: u32 = 21;
+const ATSPI_FOCUSABLE: u32 = 11;
 const STATE_INVALID_ENTRY: u32 = 36;
 /// Roles whose objects are plainly clickable, as controlTypes.clickableRoles has them, or that are
 /// never: their actions are not asked for.
@@ -119,26 +120,29 @@ const TREE_PROPERTIES: [&str; 12] = [
 /// The match rule `(aiia{ss}iaiiasib)` matching everything; the bridge parses it for GetTree and
 /// does not apply it.
 type MatchAll = (
-    Vec<i32>,
+    &'static [i32],
     i32,
-    HashMap<String, String>,
+    HashMap<&'static str, &'static str>,
     i32,
-    Vec<i32>,
+    &'static [i32],
     i32,
-    Vec<String>,
+    &'static [&'static str],
     i32,
     bool,
 );
 
+const MATCH_ALL_STATES: [i32; 2] = [0, 0];
+const MATCH_ALL_ROLES: [i32; 5] = [0; 5];
+
 fn match_all() -> MatchAll {
     (
-        vec![0, 0],
+        &MATCH_ALL_STATES,
         1,
         HashMap::new(),
         1,
-        vec![0; 5],
+        &MATCH_ALL_ROLES,
         1,
-        Vec::new(),
+        &[],
         1,
         false,
     )
@@ -160,6 +164,38 @@ fn bit(f: Field) -> u32 {
 
 fn base_bits() -> u32 {
     BASE.iter().fold(0, |a, f| a | bit(*f))
+}
+
+/// Document-order position key: an object's child index at each ancestor up to the walk's start.
+/// Niche-optimized (`Option<Rc<[u32]>>`, 16 bytes) so `Default` allocates 0 bytes and `Clone`
+/// performs an O(1) non-atomic reference-count increment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Key(Option<Rc<[u32]>>);
+
+impl Key {
+    fn as_slice(&self) -> &[u32] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+
+    fn from_slice(s: &[u32]) -> Self {
+        if s.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Rc::from(s)))
+        }
+    }
+}
+
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// What the renderer and the watcher know of one object.
@@ -195,7 +231,7 @@ pub struct Obj {
     /// Whether another object holds details about it, for one the page gave aria-details.
     pub has_details: bool,
     /// Where it comes in the document: its index in each ancestor up to the walk's start.
-    pub key: Vec<u32>,
+    pub key: Key,
     /// Fields asked for, and fields answered or given up.
     pub queued: u32,
     pub done: u32,
@@ -276,17 +312,22 @@ pub struct Walk {
     client: Rc<Client>,
     pub objs: HashMap<String, Obj>,
     outer: Option<Outer>,
-    heap: BinaryHeap<Reverse<(Vec<u32>, Field, String)>>,
+    heap: BinaryHeap<Reverse<(Key, Field, Rc<str>)>>,
     /// Calls that walk a whole subtree in Firefox, one at a time, so that another client's call
     /// never waits behind more than one of them.
-    heavy: BinaryHeap<Reverse<(Vec<u32>, Field, String)>>,
+    heavy: BinaryHeap<Reverse<(Key, Field, Rc<str>)>>,
     heavy_inflight: Option<u64>,
     /// Timed-out calls waiting to be asked once more after all normal work has finished.
-    retries: VecDeque<(String, Field)>,
+    retries: VecDeque<(Rc<str>, Field)>,
     normal_inflight: usize,
     inflight: FuturesUnordered<LocalBoxFuture<'static, Reply>>,
-    pending: HashMap<u64, (String, Field, bool)>,
-    retried: HashSet<(String, Field)>,
+    pending: HashMap<u64, (Rc<str>, Field, bool)>,
+    retried: HashSet<(Rc<str>, Field)>,
+    /// Walk-scoped path intern table so scheduling queues and RPC futures share `Rc<str>` handles
+    /// without repeated `String` allocations; freed completely when the `Walk` drops.
+    paths: HashSet<Rc<str>>,
+    /// Reusable scratch buffer for building single-allocation child `Key`s.
+    key_buf: Vec<u32>,
     next_id: u64,
     max_objects: usize,
     deadline: Instant,
@@ -328,8 +369,10 @@ impl Walk {
             retries: VecDeque::new(),
             normal_inflight: 0,
             inflight: FuturesUnordered::new(),
-            pending: HashMap::new(),
+            pending: HashMap::with_capacity(WINDOW * 2),
             retried: HashSet::new(),
+            paths: HashSet::new(),
+            key_buf: Vec::new(),
             next_id: 0,
             max_objects,
             deadline: Instant::now() + max_time,
@@ -356,35 +399,68 @@ impl Walk {
         self
     }
 
+    fn intern_path(&mut self, path: &str) -> Rc<str> {
+        if let Some(existing) = self.paths.get(path) {
+            return existing.clone();
+        }
+        let rc: Rc<str> = Rc::from(path);
+        self.paths.insert(rc.clone());
+        rc
+    }
+
+    fn child_key(&mut self, parent: &Key, idx: u32) -> Key {
+        self.key_buf.clear();
+        self.key_buf.extend_from_slice(parent.as_slice());
+        self.key_buf.push(idx);
+        Key::from_slice(&self.key_buf)
+    }
+
     /// Fetches path and everything under it, as one more starting point of this walk.
     pub fn start(&mut self, path: &str, key: Vec<u32>) {
         self.starts.insert(path.to_owned());
-        self.admit(path, None, key);
+        self.admit(path, None, Key::from_slice(&key));
     }
 
-    fn admit(&mut self, path: &str, parent: Option<String>, key: Vec<u32>) {
+    fn admit(&mut self, path: &str, parent: Option<String>, key: Key) {
         let o = self.objs.entry(path.to_owned()).or_default();
         o.parent = parent;
         o.key = key;
-        for f in BASE {
-            self.queue(path, f);
+        self.queue_fields(path, &BASE);
+    }
+
+    fn queue_fields(&mut self, path: &str, fields: &[Field]) {
+        let Some(o) = self.objs.get_mut(path) else {
+            return;
+        };
+        let mut to_push = [Field::Children; 16];
+        let mut n = 0usize;
+        for &f in fields {
+            let b = bit(f);
+            if o.queued & b == 0 {
+                o.queued |= b;
+                if n < to_push.len() {
+                    to_push[n] = f;
+                    n += 1;
+                }
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        let key = o.key.clone();
+        let interned = self.intern_path(path);
+        for &f in &to_push[..n] {
+            let entry = Reverse((key.clone(), f, interned.clone()));
+            if matches!(f, Field::Size | Field::Tree) {
+                self.heavy.push(entry);
+            } else {
+                self.heap.push(entry);
+            }
         }
     }
 
     fn queue(&mut self, path: &str, f: Field) {
-        let Some(o) = self.objs.get_mut(path) else {
-            return;
-        };
-        if o.queued & bit(f) != 0 {
-            return;
-        }
-        o.queued |= bit(f);
-        let entry = Reverse((o.key.clone(), f, path.to_owned()));
-        if matches!(f, Field::Size | Field::Tree) {
-            self.heavy.push(entry);
-        } else {
-            self.heap.push(entry);
-        }
+        self.queue_fields(path, &[f]);
     }
 
     pub fn seconds(&self) -> f64 {
@@ -459,31 +535,26 @@ impl Walk {
                 self.normal_inflight -= 1;
             }
             if took > self.slowest.0 {
-                self.slowest = (took, Some(f), path.clone());
+                self.slowest = (took, Some(f), path.to_string());
             }
             self.reply(path, f, r);
         }
         !self.idle()
     }
 
-    fn reply(&mut self, path: String, f: Field, r: zbus::Result<Message>) {
+    fn reply(&mut self, path: Rc<str>, f: Field, r: zbus::Result<Message>) {
         if f == Field::Size {
             let small = r
                 .ok()
                 .and_then(|m| decode::children(&m).ok())
                 .is_some_and(|found| (found.len() as u32) < SUBTREE_LIMIT);
             if small {
-                if let Some(o) = self.objs.get_mut(&path) {
+                if let Some(o) = self.objs.get_mut(&*path) {
                     o.awaiting_tree = true;
                 }
                 self.queue(&path, Field::Tree);
             } else {
-                let (parent, key) = self
-                    .objs
-                    .get(&path)
-                    .map(|o| (o.parent.clone(), o.key.clone()))
-                    .unwrap_or_default();
-                self.admit(&path, parent, key);
+                self.queue_fields(&path, &BASE);
             }
             self.finish(&path, f);
             return;
@@ -507,11 +578,11 @@ impl Walk {
                     }
                 }
                 if is_gone(&e) {
-                    if let Some(o) = self.objs.get_mut(&path) {
+                    if let Some(o) = self.objs.get_mut(&*path) {
                         o.gone = true;
                     }
-                    if self.starts.contains(&path) && !self.gone.contains(&path) {
-                        self.gone.push(path.clone());
+                    if self.starts.contains(&*path) && !self.gone.iter().any(|g| g == &*path) {
+                        self.gone.push(path.to_string());
                     }
                 }
                 self.finish(&path, f);
@@ -520,7 +591,7 @@ impl Walk {
         };
         if f == Field::Children {
             self.children(&path, &msg);
-        } else if let Some(o) = self.objs.get_mut(&path) {
+        } else if let Some(o) = self.objs.get_mut(&*path) {
             let _ = decode_into(o, f, &msg);
         }
         self.finish(&path, f);
@@ -542,19 +613,20 @@ impl Walk {
         let Ok(kids) = decode::children(msg) else {
             return;
         };
-        let app = self.client.app_bus.clone();
         let mut own = Vec::with_capacity(kids.len());
-        let mut here = HashSet::with_capacity(kids.len());
+        let mut here = (kids.len() > 1).then(|| HashSet::with_capacity(kids.len()));
         for k in kids {
             if k.is_null() {
                 continue;
             }
-            if k.bus != app {
+            if k.bus != self.client.app_bus {
                 self.foreign += 1;
                 continue;
             }
             // An object seen twice is a cycle or a duplicate; it is taken in once.
-            if self.objs.contains_key(&k.path) || !here.insert(k.path.clone()) {
+            if self.objs.contains_key(&k.path)
+                || here.as_mut().is_some_and(|h| !h.insert(k.path.clone()))
+            {
                 continue;
             }
             own.push(k.path);
@@ -568,13 +640,16 @@ impl Walk {
             .get(path)
             .map(|o| o.key.clone())
             .unwrap_or_default();
-        let new: HashSet<&String> = own.iter().filter(|c| self.is_new(c)).collect();
+        let new: HashSet<&String> = if self.outer.is_some() {
+            own.iter().filter(|c| self.is_new(c)).collect()
+        } else {
+            HashSet::new()
+        };
         // Many new children come cheaper in one GetTree on their parent, which Firefox answers in a
         // fraction of the time it takes to answer one for each.
         let through_parent = new.len() >= PARENT_TREE_CHILDREN && new.len() * 2 >= own.len();
         for (i, c) in own.iter().enumerate() {
-            let mut k = key.clone();
-            k.push(i as u32);
+            let k = self.child_key(&key, i as u32);
             if new.contains(c) {
                 self.admit_tree(c, Some(path.to_owned()), k, !through_parent);
             } else if self.subtrees && self.outer.is_none() {
@@ -604,7 +679,7 @@ impl Walk {
             .is_some_and(|o| !o.objs.borrow().contains_key(path))
     }
 
-    fn admit_tree(&mut self, path: &str, parent: Option<String>, key: Vec<u32>, own_call: bool) {
+    fn admit_tree(&mut self, path: &str, parent: Option<String>, key: Key, own_call: bool) {
         let o = self.objs.entry(path.to_owned()).or_default();
         o.parent = parent;
         o.key = key;
@@ -635,9 +710,7 @@ impl Walk {
                 if let Some(o) = self.objs.get_mut(&w) {
                     o.awaiting_tree = false;
                 }
-                for f in BASE {
-                    self.queue(&w, f);
-                }
+                self.queue_fields(&w, &BASE);
             }
             return;
         };
@@ -648,9 +721,13 @@ impl Walk {
             | bit(Field::Attributes)
             | bit(Field::TableRows)
             | bit(Field::TableColumns);
-        let mut counts: HashMap<String, usize> = HashMap::new();
+        let reserve = entries
+            .len()
+            .min(self.max_objects.saturating_sub(self.objs.len()));
+        self.objs.reserve(reserve);
+        let mut counts: HashMap<String, usize> = HashMap::with_capacity(entries.len() / 2);
         let mut taken: Vec<String> = Vec::with_capacity(entries.len());
-        let mut filled: HashSet<String> = HashSet::new();
+        let mut filled: HashSet<String> = HashSet::with_capacity(entries.len());
         for e in entries {
             let (parent, key) = if let Some(o) = self.objs.get(&e.path) {
                 if !o.awaiting_tree {
@@ -658,17 +735,25 @@ impl Walk {
                 }
                 (o.parent.clone(), o.key.clone())
             } else {
-                let Some(p) = e.parent.clone().filter(|p| filled.contains(p)) else {
+                let Some(p) = e.parent.filter(|p| filled.contains(p)) else {
                     continue;
                 };
                 if self.objs.len() >= self.max_objects {
                     self.truncated = true;
                     continue;
                 }
-                let n = counts.entry(p.clone()).or_default();
-                let mut key = self.objs[&p].key.clone();
-                key.push(*n as u32);
-                *n += 1;
+                let Some(parent_key) = self.objs.get(&p).map(|po| po.key.clone()) else {
+                    continue;
+                };
+                let idx = if let Some(n) = counts.get_mut(&p) {
+                    let cur = *n;
+                    *n += 1;
+                    cur
+                } else {
+                    counts.insert(p.clone(), 1);
+                    0
+                };
+                let key = self.child_key(&parent_key, idx as u32);
                 if let Some(po) = self.objs.get_mut(&p) {
                     po.children.push(e.path.clone());
                 }
@@ -690,12 +775,13 @@ impl Walk {
                     o.text = Some(String::new());
                     o.queued |= bit(Field::Text);
                     o.done |= bit(Field::Text);
-                } else if Some(chars) == e.child_count {
+                } else if chars > 0 && Some(chars) == e.child_count {
                     // Text that is all embedded objects, one for each child.
                     o.text = Some("\u{fffc}".repeat(chars as usize));
                     o.queued |= bit(Field::Text);
                     o.done |= bit(Field::Text);
-                } else if e.child_count == Some(0)
+                } else if chars >= 0
+                    && e.child_count == Some(0)
                     && o.attr("explicit-name") != Some("true")
                     && o.name.encode_utf16().count() == chars as usize
                 {
@@ -734,8 +820,7 @@ impl Walk {
             taken.push(e.path);
         }
         for p in taken {
-            self.queue(&p, Field::Role);
-            self.queue(&p, Field::States);
+            self.queue_fields(&p, &[Field::Role, Field::States]);
         }
     }
 
@@ -772,35 +857,49 @@ impl Walk {
     /// Queues the calls an answer has shown to be needed.
     fn followups(&mut self, path: &str) {
         let Some(o) = self.objs.get(path) else { return };
-        let mut more = Vec::new();
+        let mut more = [Field::Children; 16];
+        let mut n = 0usize;
+        let mut mask = o.queued;
+        let mut push = |f: Field| {
+            let b = bit(f);
+            if mask & b == 0 && n < more.len() {
+                mask |= b;
+                more[n] = f;
+                n += 1;
+            }
+        };
         if o.known(Field::Interfaces) {
             let i = o.interfaces;
             if i & iface_bit(IFACE_TEXT) != 0 {
-                more.push(Field::Text);
+                push(Field::Text);
             }
-            if o.text
-                .as_deref()
-                .is_some_and(|t| t.chars().any(|c| c != '\u{fffc}' && !c.is_whitespace()))
+            if o.queued & bit(Field::Locale) == 0
+                && o.text
+                    .as_deref()
+                    .is_some_and(|t| t.chars().any(|c| c != '\u{fffc}' && !c.is_whitespace()))
             {
-                more.push(Field::Locale);
+                push(Field::Locale);
             }
             if i & iface_bit(IFACE_ACTION) != 0
                 && o.known(Field::Role)
                 && !NOT_CLICKABLE_ROLES.contains(&role_name(o.role))
             {
-                more.push(Field::Actions);
+                push(Field::Actions);
                 if o.n_actions.is_some_and(|n| n > 0) {
-                    more.push(Field::ActionName);
+                    push(Field::ActionName);
                 }
             }
             if i & iface_bit(IFACE_TABLE) != 0 {
-                more.extend([Field::TableRows, Field::TableColumns]);
+                push(Field::TableRows);
+                push(Field::TableColumns);
             }
             let rn = role_name(o.role);
             let cell_role =
                 o.known(Field::Role) && matches!(rn, "table cell" | "column header" | "row header");
             if i & iface_bit(IFACE_TABLE_CELL) != 0 || (o.partial_interfaces && cell_role) {
-                more.extend([Field::CellSpan, Field::ColumnHeaders, Field::RowHeaders]);
+                push(Field::CellSpan);
+                push(Field::ColumnHeaders);
+                push(Field::RowHeaders);
             }
             let value_role = o.known(Field::Role)
                 && matches!(
@@ -811,13 +910,13 @@ impl Walk {
                 && o.known(Field::Attributes)
                 && o.attr("valuetext").is_none()
             {
-                more.push(Field::Value);
+                push(Field::Value);
             }
         }
         if (o.known(Field::States) && has(o.states, STATE_INVALID_ENTRY))
             || (o.known(Field::Attributes) && o.attr("details-from").is_some())
         {
-            more.push(Field::Relations);
+            push(Field::Relations);
         }
         if o.known(Field::Attributes)
             && o.known(Field::Role)
@@ -831,27 +930,39 @@ impl Walk {
                 || nvda == ROLE_CHECKBOX
                 || role_name(o.role) == "radio button"
             {
-                more.push(Field::Relations);
+                push(Field::Relations);
             }
         }
+        let mut first_link_candidate = false;
         let mut link = None;
-        if o.known(Field::Role) && o.known(Field::Name) {
+        if o.known(Field::Role) {
             let rn = role_name(o.role);
-            if rn == "link" && self.first_link.is_none() {
-                self.first_link = Some(path.to_owned());
+            if rn == "link"
+                && self.first_link.is_none()
+                && o.known(Field::States)
+                && has(o.states, ATSPI_FOCUSABLE)
+                && o.known(Field::Interfaces)
+                && (o.partial_interfaces || o.interfaces & iface_bit(IFACE_ACTION) != 0)
+            {
+                first_link_candidate = true;
             }
-            if rn == "image" && o.name.is_empty() {
-                link = self.link_ancestor(path);
-            }
-            // Firefox names a link from what it holds, so a link without a name holds nothing worth
-            // reading: an image with empty alt text, which Firefox leaves out, or empty containers.
-            // fillVBuf reads such a link by its address.
-            if rn == "link" && o.name.is_empty() {
-                more.push(Field::LinkUri);
+            if o.known(Field::Name) {
+                if rn == "image" && o.name.is_empty() {
+                    link = self.link_ancestor(path);
+                }
+                // Firefox names a link from what it holds, so a link without a name holds nothing worth
+                // reading: an image with empty alt text, which Firefox leaves out, or empty containers.
+                // fillVBuf reads such a link by its address.
+                if rn == "link" && o.name.is_empty() {
+                    push(Field::LinkUri);
+                }
             }
         }
-        for f in more {
-            self.queue(path, f);
+        if first_link_candidate {
+            self.first_link = Some(path.to_owned());
+        }
+        if n > 0 {
+            self.queue_fields(path, &more[..n]);
         }
         if let Some(l) = link
             && self.objs.contains_key(&l)
@@ -874,10 +985,10 @@ impl Walk {
     }
 }
 
-fn issue(client: Rc<Client>, id: u64, path: String, f: Field) -> LocalBoxFuture<'static, Reply> {
+fn issue(client: Rc<Client>, id: u64, path: Rc<str>, f: Field) -> LocalBoxFuture<'static, Reply> {
     Box::pin(async move {
         let t = Instant::now();
-        let p = path.as_str();
+        let p = &*path;
         let r = match f {
             Field::Children => client.call(p, IFACE_ACCESSIBLE, "GetChildren", &()).await,
             Field::Role => client.call(p, IFACE_ACCESSIBLE, "GetRole", &()).await,
@@ -963,7 +1074,7 @@ fn issue(client: Rc<Client>, id: u64, path: String, f: Field) -> LocalBoxFuture<
                         p,
                         IFACE_COLLECTION,
                         "GetTree",
-                        &(match_all(), TREE_PROPERTIES.to_vec()),
+                        &(match_all(), &TREE_PROPERTIES[..]),
                     )
                     .await
             }
@@ -1006,15 +1117,14 @@ fn row_column_span(msg: &Message) -> zbus::Result<[i32; 4]> {
 fn relations(o: &mut Obj, msg: &Message) -> zbus::Result<()> {
     let body = msg.body();
     let set: Vec<(u32, Vec<(&str, ObjectPath<'_>)>)> = body.deserialize()?;
-    let targets = |kind: u32| -> Vec<String> {
-        set.iter()
-            .filter(|(k, _)| *k == kind)
-            .flat_map(|(_, t)| t.iter().map(|(_, p)| p.as_str().to_owned()))
-            .collect()
-    };
-    o.label_visible = !targets(RELATION_LABELLED_BY).is_empty();
-    o.error_targets = targets(RELATION_ERROR_MESSAGE);
-    o.has_details = !targets(RELATION_DETAILS).is_empty();
+    let has_kind = |kind: u32| set.iter().any(|(k, t)| *k == kind && !t.is_empty());
+    o.label_visible = has_kind(RELATION_LABELLED_BY);
+    o.error_targets = set
+        .iter()
+        .filter(|(k, _)| *k == RELATION_ERROR_MESSAGE)
+        .flat_map(|(_, t)| t.iter().map(|(_, p)| p.as_str().to_owned()))
+        .collect();
+    o.has_details = has_kind(RELATION_DETAILS);
     Ok(())
 }
 
@@ -1321,22 +1431,25 @@ mod tests {
         walk.start("/b", vec![1]);
 
         let Reverse((_, first_field, first_path)) = walk.heap.pop().unwrap();
-        assert_eq!(first_path, "/a");
+        assert_eq!(&*first_path, "/a");
         assert_eq!(first_field, Field::Children);
 
         // First timeout moves (/a, Children) into retries without re-inserting into heap or
         // clearing o.queued (so followups() cannot duplicate-queue it).
-        walk.reply("/a".into(), Field::Children, Err(timeout_err()));
+        walk.reply(Rc::from("/a"), Field::Children, Err(timeout_err()));
         assert_eq!(walk.timeouts, 1);
         assert_eq!(walk.retries.len(), 1);
-        assert_eq!(walk.retries.front(), Some(&("/a".to_owned(), Field::Children)));
+        assert_eq!(
+            walk.retries.front(),
+            Some(&(Rc::from("/a"), Field::Children))
+        );
         assert_ne!(walk.objs["/a"].queued & bit(Field::Children), 0);
         assert!(!walk.objs["/a"].known(Field::Children));
         assert!(
             !walk
                 .heap
                 .iter()
-                .any(|Reverse((_, f, p))| p == "/a" && *f == Field::Children),
+                .any(|Reverse((_, f, p))| &**p == "/a" && *f == Field::Children),
             "timed-out entry must not be re-inserted into normal heap"
         );
         // Calling queue() again while waiting in retries must be deduplicated.
@@ -1345,7 +1458,7 @@ mod tests {
             !walk
                 .heap
                 .iter()
-                .any(|Reverse((_, f, p))| p == "/a" && *f == Field::Children)
+                .any(|Reverse((_, f, p))| &**p == "/a" && *f == Field::Children)
         );
         // Even if heap is empty, walk is NOT idle while a retry is queued.
         walk.heap.clear();
@@ -1555,5 +1668,133 @@ mod tests {
                 "retry (/p1, GetRole) at {retry_idx} ran before {needed:?} at {idx}: {obs:?}"
             );
         }
+    }
+
+    #[test]
+    fn walk_key_ordering_rc_sharing_and_match_all_wire_signatures() {
+        assert_eq!(std::mem::size_of::<Key>(), 16);
+        let empty = Key::default();
+        assert!(empty.as_slice().is_empty());
+        assert!(empty.0.is_none());
+        let k_a = Key::from_slice(&[0]);
+        let k_a_clone = k_a.clone();
+        assert!(Rc::ptr_eq(
+            k_a.0.as_ref().unwrap(),
+            k_a_clone.0.as_ref().unwrap()
+        ));
+        let samples: [&[u32]; 6] = [&[], &[0], &[0, 0], &[0, 1], &[1], &[1, 0]];
+        for a in samples {
+            for b in samples {
+                assert_eq!(Key::from_slice(a).cmp(&Key::from_slice(b)), a.cmp(b));
+            }
+        }
+
+        // Verify zero-alloc static-slice MatchAll & TREE_PROPERTIES keep exact AT-SPI wire signatures.
+        let m_size = Message::method_call("/doc", "GetMatches")
+            .build(&(match_all(), SORT_CANONICAL, SUBTREE_LIMIT as i32, true))
+            .unwrap();
+        assert_eq!(m_size.body().signature().to_string(), "((aiia{ss}iaiiasib)uib)");
+        let m_tree = Message::method_call("/doc", "GetTree")
+            .build(&(match_all(), &TREE_PROPERTIES[..]))
+            .unwrap();
+        assert_eq!(m_tree.body().signature().to_string(), "((aiia{ss}iaiiasib)as)");
+
+        // Verify relations() decodes label_visible, has_details, and error_targets accurately.
+        let rel_msg = Message::method_call("/x", "GetRelationSet")
+            .build(&vec![
+                (
+                    RELATION_LABELLED_BY,
+                    vec![(APP_BUS, ObjectPath::try_from("/lbl").unwrap())],
+                ),
+                (
+                    RELATION_ERROR_MESSAGE,
+                    vec![
+                        (APP_BUS, ObjectPath::try_from("/err1").unwrap()),
+                        (APP_BUS, ObjectPath::try_from("/err2").unwrap()),
+                    ],
+                ),
+                (RELATION_DETAILS, Vec::<(&str, ObjectPath<'_>)>::new()),
+            ])
+            .unwrap();
+        let mut o = Obj::default();
+        relations(&mut o, &rel_msg).unwrap();
+        assert!(o.label_visible);
+        assert_eq!(o.error_targets, vec!["/err1", "/err2"]);
+        assert!(!o.has_details);
+    }
+
+    #[test]
+    fn first_link_ignores_non_focusable_anchor_links_and_followups_dedup() {
+        let harness = start_p2p(Duration::from_secs(1), |call| {
+            Action::Reply(default_field_reply(call, &[]))
+        });
+        let mut walk = Walk::new(harness.client.clone(), None, 1000, Duration::from_secs(10));
+        let link_role = ROLE_NAMES.iter().position(|&r| r == "link").unwrap() as u32;
+
+        // 1. Non-focusable <a name="top"> anchor link must NOT be chosen as first_link.
+        walk.objs.insert(
+            "/anchor".into(),
+            Obj {
+                role: link_role,
+                states: [0, 0],
+                interfaces: iface_bit(IFACE_ACCESSIBLE) | iface_bit(IFACE_ACTION),
+                done: bit(Field::Role) | bit(Field::States) | bit(Field::Interfaces) | bit(Field::Name),
+                queued: bit(Field::Role) | bit(Field::States) | bit(Field::Interfaces) | bit(Field::Name),
+                ..Obj::default()
+            },
+        );
+        walk.followups("/anchor");
+        assert_eq!(walk.first_link, None);
+
+        // 2. Focusable link WITHOUT Action interface (and non-partial) must NOT be chosen.
+        walk.objs.insert(
+            "/no_action".into(),
+            Obj {
+                role: link_role,
+                states: [1 << ATSPI_FOCUSABLE, 0],
+                interfaces: iface_bit(IFACE_ACCESSIBLE),
+                done: bit(Field::Role) | bit(Field::States) | bit(Field::Interfaces) | bit(Field::Name),
+                queued: bit(Field::Role) | bit(Field::States) | bit(Field::Interfaces) | bit(Field::Name),
+                ..Obj::default()
+            },
+        );
+        walk.followups("/no_action");
+        assert_eq!(walk.first_link, None);
+
+        // 3. Focusable link WITH Action interface IS chosen, and repeated followups() never re-queues.
+        walk.objs.insert(
+            "/real_link".into(),
+            Obj {
+                role: link_role,
+                states: [1 << ATSPI_FOCUSABLE, 0],
+                interfaces: iface_bit(IFACE_ACCESSIBLE) | iface_bit(IFACE_ACTION),
+                done: bit(Field::Role) | bit(Field::States) | bit(Field::Interfaces) | bit(Field::Name),
+                queued: bit(Field::Role) | bit(Field::States) | bit(Field::Interfaces) | bit(Field::Name),
+                ..Obj::default()
+            },
+        );
+        walk.followups("/real_link");
+        assert_eq!(walk.first_link.as_deref(), Some("/real_link"));
+        let heap_after_first = walk.heap.len();
+        walk.followups("/real_link");
+        assert_eq!(walk.heap.len(), heap_after_first);
+
+        // 4. GetTree negative CharacterCount & ChildCount = -1 must not wrap/panic.
+        let mut props: HashMap<&str, Variant<'_>> = HashMap::new();
+        props.insert("Name", Variant::new("bad"));
+        props.insert("ChildCount", Variant::new(-1i32));
+        props.insert("Text.CharacterCount", Variant::new(-1i32));
+        let msg = Message::method_call("/neg", "GetTree")
+            .build(&vec![((APP_BUS, ObjectPath::try_from("/neg").unwrap()), props)])
+            .unwrap();
+        walk.objs.insert(
+            "/neg".into(),
+            Obj {
+                awaiting_tree: true,
+                ..Obj::default()
+            },
+        );
+        walk.tree("/neg", Some(&msg));
+        assert_eq!(walk.objs["/neg"].text, None);
     }
 }

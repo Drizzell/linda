@@ -284,6 +284,9 @@ struct Engine {
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 
+#[cfg(test)]
+pub(crate) static GLOBAL_FFI_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 fn spawn_engine_thread(
     thread_inbox: Arc<Inbox>,
     shared: Arc<Shared>,
@@ -717,6 +720,7 @@ pub extern "C" fn bre_vbuf_shutdown() {
         || (),
         || {
             let _ = shutdown_in(&ENGINE, &SHARED_QUEUE, SHUTDOWN_TIMEOUT);
+            named::clear();
         },
     );
 }
@@ -834,6 +838,7 @@ mod tests {
 
     #[test]
     fn ffi_entrypoints_reject_null_and_invalid_utf8_safely() {
+        let _guard = lock_recover(&GLOBAL_FFI_TEST_LOCK);
         // Null out-pointers in bre_vbuf_render (all null, and partial null with valid info).
         assert_eq!(
             unsafe {
@@ -1305,5 +1310,47 @@ mod tests {
         }));
         unblock_tx.send(()).unwrap();
         assert!(shutdown_in(&slot, &queue, Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn ffi_named_id_evicts_past_cap_and_shutdown_clears_named() {
+        let _guard = lock_recover(&GLOBAL_FFI_TEST_LOCK);
+        bre_vbuf_shutdown();
+
+        let first_c = CString::new("/org/a11y/webkit/ffi-cap-0").unwrap();
+        let first_id = unsafe { bre_vbuf_named_id(first_c.as_ptr()) };
+        assert!(first_id < 0);
+
+        let total = named::MAX_UNSCOPED + 16;
+        let mut last_id = 0;
+        let mut last_path = String::new();
+        for i in 1..total {
+            let p = format!("/org/a11y/webkit/ffi-cap-{i}");
+            let c = CString::new(p.as_str()).unwrap();
+            last_id = unsafe { bre_vbuf_named_id(c.as_ptr()) };
+            assert!(last_id < 0);
+            last_path = p;
+        }
+        // Oldest unscoped entry was evicted while newest roundtrips cleanly.
+        assert!(bre_vbuf_named_path(first_id).is_null());
+        let ptr = bre_vbuf_named_path(last_id);
+        assert!(!ptr.is_null());
+        assert_eq!(unsafe { CStr::from_ptr(ptr) }.to_str().unwrap(), last_path);
+        unsafe { bre_vbuf_free_str(ptr) };
+
+        // Shutdown clears global NAMED, and post-shutdown allocation stays negative and non-colliding.
+        bre_vbuf_shutdown();
+        assert!(bre_vbuf_named_path(last_id).is_null());
+        let after_c = CString::new("/org/a11y/webkit/ffi-after-shutdown").unwrap();
+        let after_id = unsafe { bre_vbuf_named_id(after_c.as_ptr()) };
+        assert!(after_id < 0 && after_id != last_id);
+        let ptr = bre_vbuf_named_path(after_id);
+        assert!(!ptr.is_null());
+        assert_eq!(
+            unsafe { CStr::from_ptr(ptr) }.to_str().unwrap(),
+            "/org/a11y/webkit/ffi-after-shutdown"
+        );
+        unsafe { bre_vbuf_free_str(ptr) };
+        bre_vbuf_shutdown();
     }
 }

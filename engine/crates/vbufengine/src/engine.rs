@@ -4,21 +4,23 @@
 //! make. Everything here runs on that one thread, so nothing is shared but the queues in lib.rs.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::future::poll_fn;
 use std::num::NonZeroUsize;
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
-use futures_util::future::{Either, LocalBoxFuture, select};
-use futures_util::stream::{FuturesUnordered, SelectAll, StreamExt};
-use mirror::client::{Client, Transport};
-use mirror::consts::{IFACE_ACCESSIBLE, IFACE_PROPERTIES, ROOT_PATH};
+use futures_util::future::{
+    Either, LocalBoxFuture, join, join4, join_all, select, try_join, try_join_all,
+};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use mirror::client::{Client, Transport, is_connection_lost, is_gone, is_unknown_method};
+use mirror::consts::{IFACE_ACCESSIBLE, IFACE_APPLICATION, IFACE_PROPERTIES, ROOT_PATH};
 use mirror::decode;
 use mirror::discovery::{self, Timeouts};
 use mirror::{app, time};
@@ -68,11 +70,35 @@ const FULL_RELOAD_OBJECTS: usize = FIRST_PART_OBJECTS;
 const FIRST_PART_TIME: Duration = Duration::from_millis(300);
 const MAX_OBJECTS: usize = 500_000;
 pub(crate) const MAX_WALK_TIME: Duration = Duration::from_secs(120);
-const SIGNAL_QUEUE: usize = 1 << 20;
+/// Bounded capacity for the shared accessibility bus `MessageStream`.
+/// `zruntime::broadcast::channel` eagerly preallocates this many slots and applies socket
+/// backpressure when full; 4096 cuts eager reservation from ~380 MiB per app down to ~160 KiB
+/// total while comfortably absorbing large DOM mutation bursts during renders.
+const SIGNAL_QUEUE: usize = 4096;
+/// Maximum per-app hints retained after idle `App` entries are evicted so reconnects avoid
+/// retrying broken P2P sockets or duplicating `"Browse mode reads ..."` transport logs.
+const MAX_APP_HINTS: usize = 256;
 /// Upper bound on queued inbox requests drained during a single Wake::Request turn so back-to-back
 /// control sequences (such as Render followed immediately by Unwatch or a superseding Render)
 /// apply in strict FIFO order before newly-pushed tasks issue RPCs, without starving signals/tasks.
 const MAX_INBOX_BURST: usize = 32;
+
+static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
+static WALK_BY_SUBTREES: OnceLock<bool> = OnceLock::new();
+
+fn next_doc_id() -> u64 {
+    NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn walk_by_subtrees_from(value: Option<&OsStr>) -> bool {
+    value != Some(OsStr::new("objects"))
+}
+
+fn walk_by_subtrees() -> bool {
+    *WALK_BY_SUBTREES.get_or_init(|| {
+        walk_by_subtrees_from(std::env::var_os("LINDA_VBUF_WALK").as_deref())
+    })
+}
 
 /// Calls over the bus: activation can take a second and more on a large page.
 fn bus_timeouts() -> Timeouts {
@@ -96,8 +122,13 @@ struct App {
     /// keeps its name.
     client: RefCell<Rc<Client>>,
     name: String,
+    toolkit: String,
+    p2p_failed: Cell<bool>,
     primed: Cell<bool>,
     actions_primed: Cell<bool>,
+    /// D-Bus match rule strings installed on `State::bus` for this application; removed in 1 RTT
+    /// when the application becomes idle or exits.
+    match_rules: RefCell<Vec<String>>,
     /// Which way the engine reaches the application and why, for the info of the next reply or
     /// batch, so that it is told once each time it is decided.
     note: RefCell<Option<Map<String, Value>>>,
@@ -108,9 +139,57 @@ impl App {
         self.client.borrow().clone()
     }
 
+    fn is_gecko(&self) -> bool {
+        self.toolkit.eq_ignore_ascii_case("gecko")
+    }
+
     fn take_note(&self, info: &mut Map<String, Value>) {
         if let Some(note) = self.note.borrow_mut().take() {
             info.extend(note);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppHint {
+    name: String,
+    toolkit: String,
+    transport: Transport,
+    p2p_failed: bool,
+    primed: bool,
+    actions_primed: bool,
+    note_emitted: bool,
+}
+
+#[derive(Default)]
+struct AppHints {
+    map: HashMap<String, AppHint>,
+    order: VecDeque<String>,
+}
+
+impl AppHints {
+    fn get(&self, bus: &str) -> Option<&AppHint> {
+        self.map.get(bus)
+    }
+
+    fn insert(&mut self, bus: String, hint: AppHint) {
+        if let Some(slot) = self.map.get_mut(&bus) {
+            *slot = hint;
+            return;
+        }
+        self.map.insert(bus.clone(), hint);
+        self.order.push_back(bus);
+        while self.map.len() > MAX_APP_HINTS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, bus: &str) {
+        if self.map.remove(bus).is_some() {
+            self.order.retain(|b| b != bus);
         }
     }
 }
@@ -154,6 +233,7 @@ struct Pending {
 }
 
 struct Doc {
+    id: u64,
     bus: String,
     root: String,
     handle: i32,
@@ -166,14 +246,22 @@ struct Doc {
     cancel: Arc<AtomicBool>,
 }
 
+impl Drop for Doc {
+    fn drop(&mut self) {
+        crate::named::release_doc(self.id);
+    }
+}
+
 struct State {
     shared: Arc<Shared>,
     bus: RefCell<Option<Connection>>,
     bus_address: RefCell<Option<String>>,
+    bus_stream: RefCell<Option<MessageStream>>,
+    bus_stream_needs_poll: Cell<bool>,
     registered: Cell<bool>,
     apps: RefCell<HashMap<String, Rc<App>>>,
+    app_hints: RefCell<AppHints>,
     docs: RefCell<HashMap<(String, String), Rc<Doc>>>,
-    new_streams: RefCell<Vec<MessageStream>>,
     spawned: RefCell<Vec<LocalBoxFuture<'static, ()>>>,
 }
 
@@ -260,6 +348,21 @@ fn abort_render(
 }
 
 impl State {
+    fn install_bus(&self, mut conn: Connection, address: Option<String>) -> Connection {
+        if let Some(existing) = self.bus.borrow().as_ref() {
+            return existing.clone();
+        }
+        if let Some(cap) = NonZeroUsize::new(SIGNAL_QUEUE) {
+            conn.set_max_queued(cap);
+        }
+        let stream = MessageStream::from(&conn);
+        *self.bus.borrow_mut() = Some(conn.clone());
+        *self.bus_address.borrow_mut() = address;
+        *self.bus_stream.borrow_mut() = Some(stream);
+        self.bus_stream_needs_poll.set(true);
+        conn
+    }
+
     async fn bus(&self) -> Result<Connection, String> {
         if let Some(c) = self.bus.borrow().as_ref() {
             return Ok(c.clone());
@@ -270,9 +373,7 @@ impl State {
         let conn = discovery::connect_bus(&address.address, bus_timeouts())
             .await
             .map_err(|e| e.to_string())?;
-        *self.bus.borrow_mut() = Some(conn.clone());
-        *self.bus_address.borrow_mut() = Some(address.address);
-        Ok(conn)
+        Ok(self.install_bus(conn, Some(address.address)))
     }
 
     /// A connection of its own to the accessibility bus for one application's calls, where its own
@@ -304,13 +405,14 @@ impl State {
         if !Rc::ptr_eq(&app.client(), lost) {
             return Ok(app.client());
         }
+        app.p2p_failed.set(true);
         *app.note.borrow_mut() = Some(transport_note(&client, &app.name, why, true));
         *app.client.borrow_mut() = client.clone();
         Ok(client)
     }
 
     async fn app(
-        &self,
+        self: &Rc<Self>,
         bus_name: &str,
         doc: &str,
         info: &mut Map<String, Value>,
@@ -322,63 +424,100 @@ impl State {
         let t = Instant::now();
         let conn = self.bus().await?;
         // Subscribed before anything is fetched, so that no change after the fetch is missed.
-        let streams = subscribe(&conn, bus_name)
-            .await
-            .map_err(|e| format!("subscribing: {e}"))?;
-        if !self.registered.get() {
-            for e in EVENTS {
-                app::register_event(&conn, e)
-                    .await
-                    .map_err(|err| format!("registering {e}: {err}"))?;
-            }
-            self.registered.set(true);
-        }
-        let on_bus = Client::bus(conn.clone(), bus_name);
-        let address = private_address(&on_bus, doc, info).await?;
-        let name = app::property_string(&on_bus, ROOT_PATH, IFACE_ACCESSIBLE, "Name")
-            .await
-            .unwrap_or_default();
-        // A program in a container, Flatpak's or Steam's, offers a socket in a runtime directory of
-        // its own, which is not there outside it, and its name on the bus belongs to the proxy
-        // between it and the bus, not to the process holding that socket. Everything it offers on
-        // the bus still works, only slower.
-        let (client, why, p2p_failed) = if address.is_empty() {
-            (on_bus, "it offers no peer-to-peer server".to_owned(), false)
+        // Pipeline all 9 AddMatch rules and 5 RegisterEvent calls concurrently in 1 RTT.
+        let (rule_guard, ()) = try_join(
+            subscribe_rules(self, &conn, bus_name),
+            register_events(self, &conn),
+        )
+        .await?;
+        let hint = self.app_hints.borrow().get(bus_name).cloned();
+        let (client, name, toolkit, p2p_failed, note) = if let Some(ref h) = hint
+            && h.p2p_failed
+            && h.note_emitted
+        {
+            // Previously fell back to the bus and logged transport once: reconnect directly over
+            // the bus without retrying the unreachable P2P socket or duplicating the log line.
+            let client = self.bus_client(bus_name).await?;
+            (client, h.name.clone(), h.toolkit.clone(), true, None)
         } else {
-            let p2p = match app::owner(&conn, bus_name).await {
-                Ok(owner) => discovery::connect_p2p(&address, owner, p2p_timeouts()).await,
-                Err(e) => Err(e),
+            let on_bus = Client::bus(conn.clone(), bus_name);
+            let (address, name, toolkit, owner) = join4(
+                private_address(&on_bus, doc, info),
+                async {
+                    app::property_string(&on_bus, ROOT_PATH, IFACE_ACCESSIBLE, "Name")
+                        .await
+                        .unwrap_or_default()
+                },
+                async {
+                    app::property_string(&on_bus, ROOT_PATH, IFACE_APPLICATION, "ToolkitName")
+                        .await
+                        .unwrap_or_default()
+                },
+                app::owner(&conn, bus_name),
+            )
+            .await;
+            let address = address?;
+            // A program in a container, Flatpak's or Steam's, offers a socket in a runtime directory of
+            // its own, which is not there outside it, and its name on the bus belongs to the proxy
+            // between it and the bus, not to the process holding that socket. Everything it offers on
+            // the bus still works, only slower.
+            let (client, why, p2p_failed) = if address.is_empty() {
+                (on_bus, "it offers no peer-to-peer server".to_owned(), false)
+            } else {
+                let p2p = match owner {
+                    Ok(owner) => discovery::connect_p2p(&address, owner, p2p_timeouts()).await,
+                    Err(e) => Err(e),
+                };
+                match p2p {
+                    Ok(p2p) => (
+                        Client::p2p(p2p, bus_name),
+                        format!("its own server at {address} answered"),
+                        false,
+                    ),
+                    Err(e) => (
+                        self.bus_client(bus_name).await?,
+                        format!("its peer-to-peer server at {address} could not be used: {e}"),
+                        true,
+                    ),
+                }
             };
-            match p2p {
-                Ok(p2p) => (
-                    Client::p2p(p2p, bus_name),
-                    format!("its own server at {address} answered"),
-                    false,
-                ),
-                Err(e) => (
-                    self.bus_client(bus_name).await?,
-                    format!("its peer-to-peer server at {address} could not be used: {e}"),
-                    true,
-                ),
-            }
+            let note = if hint.as_ref().is_some_and(|h| {
+                h.note_emitted && h.transport == client.transport && h.p2p_failed == p2p_failed
+            }) {
+                None
+            } else {
+                Some(transport_note(&client, &name, why, p2p_failed))
+            };
+            (client, name, toolkit, p2p_failed, note)
         };
         info.insert("connectSeconds".into(), t.elapsed().as_secs_f64().into());
         if let Some(a) = self.apps.borrow().get(bus_name) {
+            // Concurrent connect won; dropping rule_guard removes our extra AddMatch refcount.
             return Ok(a.clone());
         }
-        self.new_streams.borrow_mut().extend(streams);
-        let note = transport_note(&client, &name, why, p2p_failed);
+        if !self.has_docs_of(bus_name) {
+            // All docs for this bus were unwatched mid-connect; dropping rule_guard removes rules.
+            return Err("unwatched".into());
+        }
+        let match_rules = rule_guard.defuse();
         let a = Rc::new(App {
             client: RefCell::new(Rc::new(client)),
             name,
-            primed: Cell::new(false),
-            actions_primed: Cell::new(false),
-            note: RefCell::new(Some(note)),
+            toolkit,
+            p2p_failed: Cell::new(p2p_failed),
+            primed: Cell::new(hint.as_ref().is_some_and(|h| h.primed)),
+            actions_primed: Cell::new(hint.as_ref().is_some_and(|h| h.actions_primed)),
+            match_rules: RefCell::new(match_rules),
+            note: RefCell::new(note),
         });
         self.apps
             .borrow_mut()
             .insert(bus_name.to_owned(), a.clone());
         Ok(a)
+    }
+
+    fn has_docs_of(&self, bus: &str) -> bool {
+        self.docs.borrow().values().any(|d| d.bus == bus)
     }
 
     fn docs_of(&self, bus: &str) -> Vec<Rc<Doc>> {
@@ -401,6 +540,38 @@ impl State {
         self.docs.borrow().values().any(|c| Rc::ptr_eq(c, d))
     }
 
+    fn queue_unsubscribe(&self, rules: Vec<String>) {
+        if rules.is_empty() {
+            return;
+        }
+        if let Some(conn) = self.bus.borrow().clone()
+            && let Ok(mut spawned) = self.spawned.try_borrow_mut()
+        {
+            spawned.push(Box::pin(unsubscribe_rules(conn, rules)));
+        }
+    }
+
+    fn cleanup_app_if_idle(&self, bus: &str) {
+        if self.has_docs_of(bus) {
+            return;
+        }
+        let Some(app) = self.apps.borrow_mut().remove(bus) else {
+            return;
+        };
+        let hint = AppHint {
+            name: app.name.clone(),
+            toolkit: app.toolkit.clone(),
+            transport: app.client().transport,
+            p2p_failed: app.p2p_failed.get(),
+            primed: app.primed.get(),
+            actions_primed: app.actions_primed.get(),
+            note_emitted: app.note.borrow().is_none(),
+        };
+        self.app_hints.borrow_mut().insert(bus.to_owned(), hint);
+        let rules = std::mem::take(&mut *app.match_rules.borrow_mut());
+        self.queue_unsubscribe(rules);
+    }
+
     fn drop_doc(&self, d: &Rc<Doc>) {
         {
             let key = (d.bus.clone(), d.root.clone());
@@ -410,6 +581,8 @@ impl State {
             }
         }
         mark_unwatched(d);
+        crate::named::release_doc(d.id);
+        self.cleanup_app_if_idle(&d.bus);
     }
 
     fn emit(
@@ -493,6 +666,9 @@ impl State {
     }
 
     fn on_signal(self: &Rc<Self>, msg: &Message) {
+        if msg.message_type() != Type::Signal {
+            return;
+        }
         let header = msg.header();
         if header
             .member()
@@ -600,8 +776,11 @@ impl State {
     }
 
     fn app_gone(&self, bus: &str) {
-        if self.apps.borrow_mut().remove(bus).is_none() {
-            return;
+        let app = self.apps.borrow_mut().remove(bus);
+        self.app_hints.borrow_mut().remove(bus);
+        if let Some(app) = app {
+            let rules = std::mem::take(&mut *app.match_rules.borrow_mut());
+            self.queue_unsubscribe(rules);
         }
         for d in self.docs_of(bus) {
             self.lifecycle(&d, "gone");
@@ -681,8 +860,8 @@ fn target_for(objs: &HashMap<String, Obj>, path: &str, root: &str) -> Option<Str
     Some(cur)
 }
 
-async fn subscribe(conn: &Connection, bus: &str) -> zbus::Result<Vec<MessageStream>> {
-    let mut rules = Vec::new();
+fn build_match_rules(bus: &str) -> zbus::Result<Vec<String>> {
+    let mut rules = Vec::with_capacity(9);
     for member in ["ChildrenChanged", "TextChanged", "StateChanged"] {
         rules.push(
             MatchRule::builder()
@@ -690,7 +869,8 @@ async fn subscribe(conn: &Connection, bus: &str) -> zbus::Result<Vec<MessageStre
                 .sender(bus)
                 .interface(EVENT_OBJECT)
                 .member(member)
-                .build()?,
+                .build()?
+                .to_string(),
         );
     }
     for property in PROPERTIES {
@@ -701,7 +881,8 @@ async fn subscribe(conn: &Connection, bus: &str) -> zbus::Result<Vec<MessageStre
                 .interface(EVENT_OBJECT)
                 .member("PropertyChange")
                 .arg(0, property)
-                .build()?,
+                .build()?
+                .to_string(),
         );
     }
     rules.push(
@@ -709,7 +890,8 @@ async fn subscribe(conn: &Connection, bus: &str) -> zbus::Result<Vec<MessageStre
             .msg_type(Type::Signal)
             .sender(bus)
             .interface(EVENT_DOCUMENT)
-            .build()?,
+            .build()?
+            .to_string(),
     );
     rules.push(
         MatchRule::builder()
@@ -718,15 +900,110 @@ async fn subscribe(conn: &Connection, bus: &str) -> zbus::Result<Vec<MessageStre
             .interface("org.freedesktop.DBus")
             .member("NameOwnerChanged")
             .arg(0, bus)
-            .build()?,
+            .build()?
+            .to_string(),
     );
-    let mut streams = Vec::new();
-    for rule in rules {
-        streams.push(
-            MessageStream::for_match_rule(rule, conn, NonZeroUsize::new(SIGNAL_QUEUE)).await?,
-        );
+    Ok(rules)
+}
+
+async fn unsubscribe_rules(conn: Connection, rules: Vec<String>) {
+    if rules.is_empty() {
+        return;
     }
-    Ok(streams)
+    let _ = join_all(rules.iter().map(|rule| {
+        conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "RemoveMatch",
+            rule,
+        )
+    }))
+    .await;
+}
+
+/// RAII guard for D-Bus match rules installed during `State::app()`. If connecting fails, loses
+/// a race, or is cancelled by `or_cancel`, dropping the guard queues 1-RTT `RemoveMatch` cleanup
+/// onto `State::spawned` without panicking.
+struct RuleGuard {
+    state: Weak<State>,
+    conn: Connection,
+    rules: Vec<String>,
+}
+
+impl RuleGuard {
+    fn defuse(mut self) -> Vec<String> {
+        std::mem::take(&mut self.rules)
+    }
+}
+
+impl Drop for RuleGuard {
+    fn drop(&mut self) {
+        if self.rules.is_empty() {
+            return;
+        }
+        let rules = std::mem::take(&mut self.rules);
+        if let Some(st) = self.state.upgrade()
+            && let Ok(mut spawned) = st.spawned.try_borrow_mut()
+        {
+            spawned.push(Box::pin(unsubscribe_rules(self.conn.clone(), rules)));
+        }
+    }
+}
+
+async fn subscribe_rules(
+    st: &Rc<State>,
+    conn: &Connection,
+    bus: &str,
+) -> Result<RuleGuard, String> {
+    let rules = build_match_rules(bus).map_err(|e| format!("subscribing: {e}"))?;
+    let mut guard = RuleGuard {
+        state: Rc::downgrade(st),
+        conn: conn.clone(),
+        rules: rules.clone(),
+    };
+    let results = join_all(rules.iter().map(|rule| {
+        conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "AddMatch",
+            rule,
+        )
+    }))
+    .await;
+    let mut first_err: Option<zbus::Error> = None;
+    let mut succeeded = Vec::new();
+    for (rule, res) in rules.into_iter().zip(results) {
+        match res {
+            Ok(_) => succeeded.push(rule),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        guard.rules.clear();
+        unsubscribe_rules(conn.clone(), succeeded).await;
+        return Err(format!("subscribing: {err}"));
+    }
+    Ok(guard)
+}
+
+async fn register_events(st: &State, conn: &Connection) -> Result<(), String> {
+    if st.registered.get() {
+        return Ok(());
+    }
+    try_join_all(EVENTS.into_iter().map(|e| async move {
+        app::register_event(conn, e)
+            .await
+            .map_err(|err| format!("registering {e}: {err}"))
+    }))
+    .await?;
+    st.registered.set(true);
+    Ok(())
 }
 
 /// The address of the application's own server, which also activates its bridge, or an empty
@@ -782,49 +1059,89 @@ async fn doc_url(client: &Client, doc: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Delays between Firefox/Gecko cache-priming retries (ms): fast 10ms ramp up to 50ms,
+/// ~950ms ceiling across 23 attempts with no trailing sleep after the final attempt.
+const PRIME_DELAYS_MS: [u64; 22] = [
+    10, 10, 20, 20, 40, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50,
+];
+
+/// Delays between Firefox/Gecko action-priming retries (ms): ~450ms ceiling across 13 attempts
+/// with no trailing sleep after the final attempt.
+const ACTION_PRIME_DELAYS_MS: [u64; 12] = [10, 10, 20, 20, 40, 50, 50, 50, 50, 50, 50, 50];
+
+enum ActionPrime {
+    Ready,
+    AnsweredZero,
+    Failed,
+}
+
 /// Firefox answers the first question about each kind of data with nothing and only then starts
 /// keeping it, for every document for the rest of its life, without saying when it is there. Asking
 /// for the object attributes asks for all of them: attributes, actions, text, tables and values.
 async fn prime(client: &Client, doc: &str) -> usize {
-    for attempt in 0..20 {
-        if let Ok(msg) = client
+    let attempts = PRIME_DELAYS_MS.len() + 1;
+    for attempt in 0..attempts {
+        match client
             .call(doc, IFACE_ACCESSIBLE, "GetAttributes", &())
             .await
-            && decode::attributes(&msg).is_ok_and(|a| !a.is_empty())
         {
-            return attempt + 1;
+            Ok(msg) => match decode::attributes(&msg) {
+                Ok(a) if !a.is_empty() => return attempt + 1,
+                Ok(_) => {}
+                Err(_) => return attempt + 1,
+            },
+            Err(e) if is_connection_lost(&e) || is_gone(&e) || is_unknown_method(&e) => {
+                return attempt + 1;
+            }
+            Err(_) => {}
         }
-        if let Ok(s) = time::sleep(Duration::from_millis(50)) {
+        if let Some(&ms) = PRIME_DELAYS_MS.get(attempt)
+            && let Ok(s) = time::sleep(Duration::from_millis(ms))
+        {
             s.await;
         }
     }
-    20
+    attempts
 }
 
 /// Until a link says it has an action, the first DoAction on one is dropped.
-async fn prime_actions(client: &Client, link: &str) -> bool {
-    for _ in 0..20 {
-        if let Ok(msg) = client
+async fn prime_actions(client: &Client, link: &str) -> ActionPrime {
+    let attempts = ACTION_PRIME_DELAYS_MS.len() + 1;
+    let mut answered = false;
+    for attempt in 0..attempts {
+        match client
             .call(link, IFACE_PROPERTIES, "Get", &(IFACE_ACTION, "NActions"))
             .await
         {
-            let body = msg.body();
-            if let Ok(v) = body.deserialize::<zbus::Variant<'_>>() {
-                if matches!(v, zbus::Variant::I32(n) if n > 0) {
-                    return true;
-                }
-                if let zbus::Variant::Variant(inner) = v
-                    && matches!(*inner, zbus::Variant::I32(n) if n > 0)
-                {
-                    return true;
+            Ok(msg) => {
+                let body = msg.body();
+                let count = match body.deserialize::<zbus::Variant<'_>>() {
+                    Ok(zbus::Variant::I32(n)) => Some(n),
+                    Ok(zbus::Variant::Variant(inner)) => match *inner {
+                        zbus::Variant::I32(n) => Some(n),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match count {
+                    Some(n) if n > 0 => return ActionPrime::Ready,
+                    Some(_) => answered = true,
+                    None => return ActionPrime::Failed,
                 }
             }
+            Err(_) => return ActionPrime::Failed,
         }
-        if let Ok(s) = time::sleep(Duration::from_millis(50)) {
+        if let Some(&ms) = ACTION_PRIME_DELAYS_MS.get(attempt)
+            && let Ok(s) = time::sleep(Duration::from_millis(ms))
+        {
             s.await;
         }
     }
-    false
+    if answered {
+        ActionPrime::AnsweredZero
+    } else {
+        ActionPrime::Failed
+    }
 }
 
 fn apply_marks(objs: &mut HashMap<String, Obj>, marks: Vec<Mark>, everything: bool) {
@@ -847,12 +1164,21 @@ fn render_whole(
     objs: &HashMap<String, Obj>,
     root: &str,
     handle: i32,
+    doc_id: u64,
     prefix_only: bool,
-) -> (Vec<u16>, usize, Vec<Mark>) {
+    replace_root_id: Option<i32>,
+) -> (Vec<u16>, usize, Vec<Mark>, HashSet<i32>, bool) {
     let none = HashSet::new();
-    let mut r = Renderer::new(objs, handle, root, prefix_only, &none);
+    let mut r = Renderer::new(objs, handle, root, prefix_only, &none).for_doc(doc_id);
+    let prefix_len = if let Some(root_id) = replace_root_id {
+        crate::render::push_replace_prefix(&mut r.out, handle, root_id);
+        r.out.len()
+    } else {
+        0
+    };
     r.render(root, Default::default());
-    (r.out, r.nodes, r.marks)
+    let has_content = r.out.len() > prefix_len;
+    (r.out, r.nodes, r.marks, r.named_ids, has_content)
 }
 
 fn begin_render(
@@ -869,6 +1195,7 @@ fn begin_render(
         return None;
     }
     let d = Rc::new(Doc {
+        id: next_doc_id(),
         bus: bus.clone(),
         root: root.clone(),
         handle,
@@ -884,6 +1211,9 @@ fn begin_render(
     });
     let replaced = st.docs.borrow_mut().insert((bus, root), d.clone());
     if let Some(old) = replaced {
+        // Carry over old doc's named ID references until the replacement finishes rendering and
+        // prunes obsolete entries, keeping shared WebKitGTK UUID IDs stable across re-renders.
+        crate::named::clone_doc(old.id, d.id);
         mark_unwatched(&old);
     }
     Some(d)
@@ -925,7 +1255,7 @@ async fn render_doc(
             return;
         }
         let client = app.client();
-        if !app.primed.get() {
+        if app.is_gecko() && !app.primed.get() {
             let t = Instant::now();
             let Some(calls) = or_cancel(&st, &d, prime(&client, &d.root)).await else {
                 abort_render(&st, &d, first_sent, &reply, info);
@@ -933,25 +1263,29 @@ async fn render_doc(
             };
             info.insert("primeCalls".into(), calls.into());
             info.insert("primeSeconds".into(), t.elapsed().as_secs_f64().into());
-            app.primed.set(true);
+            if client.lost().is_none() {
+                app.primed.set(true);
+            }
         }
-        let Some(url) = or_cancel(&st, &d, doc_url(&client, &d.root)).await else {
+        let Some((url, frame)) = or_cancel(
+            &st,
+            &d,
+            join(doc_url(&client, &d.root), parent_of(&client, &d.root)),
+        )
+        .await
+        else {
             abort_render(&st, &d, first_sent, &reply, info);
             return;
         };
         *d.url.borrow_mut() = url.clone();
         info.insert("docURL".into(), url.into());
-        let Some(frame) = or_cancel(&st, &d, parent_of(&client, &d.root)).await else {
-            abort_render(&st, &d, first_sent, &reply, info);
-            return;
-        };
         *d.frame.borrow_mut() = frame;
 
         let calls_before = client.counters().calls;
         let t_walk = Instant::now();
         let mut walk = Walk::new(client.clone(), None, MAX_OBJECTS, MAX_WALK_TIME);
         // LINDA_VBUF_WALK=objects asks every object for every field, for bisecting.
-        if std::env::var("LINDA_VBUF_WALK").as_deref() != Ok("objects") {
+        if walk_by_subtrees() {
             walk = walk.by_subtrees();
         }
         walk.start(&d.root, Vec::new());
@@ -965,7 +1299,8 @@ async fn render_doc(
                 && walk.objs.get(&d.root).is_some_and(Obj::complete)
                 && (walk.complete >= FIRST_PART_OBJECTS || t_walk.elapsed() >= FIRST_PART_TIME)
             {
-                let (out, nodes, _) = render_whole(&walk.objs, &d.root, d.handle, true);
+                let (out, nodes, _, _, _) =
+                    render_whole(&walk.objs, &d.root, d.handle, d.id, true, None);
                 let mut part = info.clone();
                 app.take_note(&mut part);
                 part.insert("complete".into(), false.into());
@@ -1015,14 +1350,25 @@ async fn render_doc(
         break (client, walk, calls_before, t_walk);
     };
     if !is_aborted(&st, &d)
+        && app.is_gecko()
         && !app.actions_primed.get()
         && let Some(link) = walk.first_link.clone()
     {
-        let Some(primed) = or_cancel(&st, &d, prime_actions(&client, &link)).await else {
-            abort_render(&st, &d, first_sent, &reply, info);
-            return;
-        };
-        app.actions_primed.set(primed);
+        if walk
+            .objs
+            .get(&link)
+            .is_some_and(|o| o.n_actions.is_some_and(|n| n > 0))
+        {
+            app.actions_primed.set(true);
+        } else {
+            let Some(res) = or_cancel(&st, &d, prime_actions(&client, &link)).await else {
+                abort_render(&st, &d, first_sent, &reply, info);
+                return;
+            };
+            if matches!(res, ActionPrime::Ready | ActionPrime::AnsweredZero) {
+                app.actions_primed.set(true);
+            }
+        }
     }
     info.insert("walkSeconds".into(), t_walk.elapsed().as_secs_f64().into());
     info.insert(
@@ -1051,11 +1397,34 @@ async fn render_doc(
     } || d.p.borrow().load_complete;
     info.insert("busy".into(), still_busy.into());
     let t_render = Instant::now();
-    let (out, nodes, marks) = render_whole(&walk.objs, &d.root, d.handle, false);
+    let root_id = if first_sent {
+        crate::render::id_of_for_doc(d.id, &d.root)
+    } else {
+        None
+    };
+    let replace_root_id = if first_sent {
+        Some(root_id.unwrap_or(0))
+    } else {
+        None
+    };
+    let (out, nodes, marks, mut named_ids, _has_content) = render_whole(
+        &walk.objs,
+        &d.root,
+        d.handle,
+        d.id,
+        false,
+        replace_root_id,
+    );
     if is_aborted(&st, &d) {
         abort_render(&st, &d, first_sent, &reply, info);
         return;
     }
+    if let Some(rid) = root_id
+        && crate::render::is_named_path(&d.root)
+    {
+        named_ids.insert(rid);
+    }
+    crate::named::prune_doc(d.id, &named_ids);
     info.insert(
         "renderSeconds".into(),
         t_render.elapsed().as_secs_f64().into(),
@@ -1070,14 +1439,8 @@ async fn render_doc(
     }
     if first_sent {
         if !is_aborted(&st, &d) {
-            let mut stream = vec![b'S' as u16];
-            stream.extend(
-                format!("{},{};", d.handle, crate::render::id_of(&d.root).unwrap_or(0))
-                    .encode_utf16(),
-            );
-            stream.extend(out);
             app.take_note(&mut info);
-            st.emit(&d.bus, &d.root, &["complete"], Some(stream), info);
+            st.emit(&d.bus, &d.root, &["complete"], Some(out), info);
         } else {
             abort_render(&st, &d, true, &reply, Map::new());
             return;
@@ -1187,12 +1550,14 @@ fn targets(
 }
 
 /// Swaps each target's subtree for what the walk found, keeping the children it kept.
+/// Returns any removed non-numeric (UUID) paths not re-inserted by `found`, so callers can detach
+/// them from `NAMED` without incurring lock overhead on numeric paths.
 fn merge(
     objs: &mut HashMap<String, Obj>,
     mut found: HashMap<String, Obj>,
     targets: &[String],
     kept: &HashSet<String>,
-) {
+) -> Vec<String> {
     let mut parents = HashMap::new();
     let mut remove = Vec::new();
     for t in targets {
@@ -1208,8 +1573,12 @@ fn merge(
             remove.push(p);
         }
     }
+    let mut removed_named = Vec::new();
     for p in remove {
         objs.remove(&p);
+        if !found.contains_key(&p) && crate::render::is_named_path(&p) {
+            removed_named.push(p);
+        }
     }
     for (path, parent) in parents {
         if let Some(o) = found.get_mut(&path) {
@@ -1217,6 +1586,7 @@ fn merge(
         }
     }
     objs.extend(found);
+    removed_named
 }
 
 /// Whether two document URLs differ outside their fragment (`#...`), i.e. a route navigation
@@ -1242,7 +1612,7 @@ async fn full_rewalk(
     }
     let client = app.client();
     let mut walk = Walk::new(client.clone(), None, MAX_OBJECTS, MAX_WALK_TIME);
-    if std::env::var("LINDA_VBUF_WALK").as_deref() != Ok("objects") {
+    if walk_by_subtrees() {
         walk = walk.by_subtrees();
     }
     walk.start(&d.root, Vec::new());
@@ -1265,20 +1635,27 @@ async fn full_rewalk(
     let mut stream = None;
     if !walk.gone.contains(&d.root) {
         let doc_objects = walk.objs.len();
-        let (out, nodes, marks) = render_whole(&walk.objs, &d.root, d.handle, false);
+        let root_id = crate::render::id_of_for_doc(d.id, &d.root);
+        let (out, nodes, marks, mut named_ids, has_content) = render_whole(
+            &walk.objs,
+            &d.root,
+            d.handle,
+            d.id,
+            false,
+            root_id,
+        );
         {
             let mut objs = d.objs.borrow_mut();
             *objs = std::mem::take(&mut walk.objs);
             apply_marks(&mut objs, marks, true);
         }
-        if !out.is_empty()
-            && let Some(root_id) = crate::render::id_of(&d.root)
-        {
-            let mut full = vec![b'S' as u16];
-            full.extend(format!("{},{};", d.handle, root_id).encode_utf16());
-            full.extend(out);
-            stream = Some(full);
+        if has_content && let Some(rid) = root_id {
+            if crate::render::is_named_path(&d.root) {
+                named_ids.insert(rid);
+            }
+            stream = Some(out);
         }
+        crate::named::prune_doc(d.id, &named_ids);
         info.insert("objects".into(), nodes.into());
         info.insert("documentObjects".into(), doc_objects.into());
         info.insert("targets".into(), json!([&d.root]));
@@ -1409,19 +1786,22 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
                 .into_iter()
                 .filter(|(p, _)| !gone.contains(p))
                 .collect();
-            {
+            let removed_named = {
                 let mut objs = d.objs.borrow_mut();
-                merge(&mut objs, found, &live, &reused);
-            }
-            let (out, marks) = {
+                merge(&mut objs, found, &live, &reused)
+            };
+            let (out, marks, rendered_named) = {
                 let objs = d.objs.borrow();
-                let mut r = Renderer::new(&objs, d.handle, &d.root, false, &reused);
+                let mut r = Renderer::new(&objs, d.handle, &d.root, false, &reused).for_doc(d.id);
                 for t in &live {
                     r.replace(t);
                 }
-                (r.out, r.marks)
+                (r.out, r.marks, r.named_ids)
             };
             apply_marks(&mut d.objs.borrow_mut(), marks, false);
+            if !removed_named.is_empty() {
+                crate::named::detach_doc_paths(d.id, &removed_named, &rendered_named);
+            }
             if !out.is_empty() {
                 stream = Some(out);
             }
@@ -1570,24 +1950,36 @@ pub async fn run(inbox: Arc<Inbox>, shared: Arc<Shared>) {
         shared,
         bus: RefCell::new(None),
         bus_address: RefCell::new(None),
+        bus_stream: RefCell::new(None),
+        bus_stream_needs_poll: Cell::new(false),
         registered: Cell::new(false),
         apps: RefCell::new(HashMap::new()),
+        app_hints: RefCell::new(AppHints::default()),
         docs: RefCell::new(HashMap::new()),
-        new_streams: RefCell::new(Vec::new()),
         spawned: RefCell::new(Vec::new()),
     });
     run_with_state(st, inbox).await;
 }
 
+fn poll_bus_stream(st: &State, cx: &mut std::task::Context<'_>) -> Option<Wake> {
+    let mut guard = st.bus_stream.borrow_mut();
+    let stream = guard.as_mut()?;
+    match stream.poll_next_unpin(cx) {
+        Poll::Ready(Some(Ok(m))) => Some(Wake::Signal(m)),
+        Poll::Ready(Some(Err(_))) => Some(Wake::Nothing),
+        Poll::Ready(None) => {
+            *guard = None;
+            None
+        }
+        Poll::Pending => None,
+    }
+}
+
 async fn run_with_state(st: Rc<State>, inbox: Arc<Inbox>) {
     let mut tasks: FuturesUnordered<LocalBoxFuture<'static, ()>> = FuturesUnordered::new();
-    let mut signals: SelectAll<MessageStream> = SelectAll::new();
     let mut timer: Option<(Instant, LocalBoxFuture<'static, ()>)> = None;
     let mut turn = 0usize;
     'run: loop {
-        for s in st.new_streams.borrow_mut().drain(..) {
-            signals.push(s);
-        }
         tasks.extend(st.spawned.borrow_mut().drain(..));
         let now = Instant::now();
         let (ready, next) = st.due(now);
@@ -1611,13 +2003,9 @@ async fn run_with_state(st: Rc<State>, inbox: Arc<Inbox>) {
                         }
                     }
                     1 => {
-                        if !signals.is_empty()
-                            && let Poll::Ready(Some(m)) = signals.poll_next_unpin(cx)
-                        {
-                            return Poll::Ready(match m {
-                                Ok(m) => Wake::Signal(m),
-                                Err(_) => Wake::Nothing,
-                            });
+                        st.bus_stream_needs_poll.set(false);
+                        if let Some(wake) = poll_bus_stream(&st, cx) {
+                            return Poll::Ready(wake);
                         }
                     }
                     2 => {
@@ -1635,6 +2023,19 @@ async fn run_with_state(st: Rc<State>, inbox: Arc<Inbox>) {
                             return Poll::Ready(Wake::Nothing);
                         }
                     }
+                }
+            }
+            // Ensure a newly-installed bus_stream or newly-queued cleanup task always registers
+            // cx.waker() before poll_fn suspends.
+            if st.bus_stream_needs_poll.replace(false)
+                && let Some(wake) = poll_bus_stream(&st, cx)
+            {
+                return Poll::Ready(wake);
+            }
+            if !st.spawned.borrow().is_empty() {
+                tasks.extend(st.spawned.borrow_mut().drain(..));
+                if let Poll::Ready(Some(())) = tasks.poll_next_unpin(cx) {
+                    return Poll::Ready(Wake::Nothing);
                 }
             }
             Poll::Pending
@@ -1746,19 +2147,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn load_complete_schedules_an_immediate_walk_once_idle() {
-        let st = Rc::new(State {
-            shared: crate::SHARED.clone(),
+    fn test_state(shared: Arc<Shared>) -> Rc<State> {
+        Rc::new(State {
+            shared,
             bus: RefCell::new(None),
             bus_address: RefCell::new(None),
+            bus_stream: RefCell::new(None),
+            bus_stream_needs_poll: Cell::new(false),
             registered: Cell::new(false),
             apps: RefCell::new(HashMap::new()),
+            app_hints: RefCell::new(AppHints::default()),
             docs: RefCell::new(HashMap::new()),
-            new_streams: RefCell::new(Vec::new()),
             spawned: RefCell::new(Vec::new()),
-        });
+        })
+    }
+
+    #[test]
+    fn load_complete_schedules_an_immediate_walk_once_idle() {
+        let st = test_state(crate::SHARED.clone());
         let d = Rc::new(Doc {
+            id: next_doc_id(),
             bus: ":1.1".to_owned(),
             root: "/doc".to_owned(),
             handle: 1,
@@ -1850,16 +2258,7 @@ mod tests {
                 .position(|r| *r == name)
                 .unwrap() as u32
         };
-        let st = State {
-            shared: crate::SHARED.clone(),
-            bus: RefCell::new(None),
-            bus_address: RefCell::new(None),
-            registered: Cell::new(false),
-            apps: RefCell::new(HashMap::new()),
-            docs: RefCell::new(HashMap::new()),
-            new_streams: RefCell::new(Vec::new()),
-            spawned: RefCell::new(Vec::new()),
-        };
+        let st = test_state(crate::SHARED.clone());
         let mut objs = HashMap::new();
         objs.insert(
             "/leaf".to_owned(),
@@ -1884,6 +2283,7 @@ mod tests {
             },
         );
         let d = Rc::new(Doc {
+            id: next_doc_id(),
             bus: ":1.1".to_owned(),
             root: "/doc".to_owned(),
             handle: 1,
@@ -2111,20 +2511,18 @@ mod tests {
         let app = Rc::new(App {
             client: RefCell::new(Rc::new(Client::p2p(client_conn, FAKE_BUS))),
             name: "Fake".into(),
+            toolkit: String::new(),
+            p2p_failed: Cell::new(false),
             primed: Cell::new(true),
             actions_primed: Cell::new(true),
+            match_rules: RefCell::new(Vec::new()),
             note: RefCell::new(None),
         });
-        let st = Rc::new(State {
-            shared: Arc::new(Shared::new_for_test()),
-            bus: RefCell::new(None),
-            bus_address: RefCell::new(None),
-            registered: Cell::new(true),
-            apps: RefCell::new(HashMap::from([(FAKE_BUS.to_owned(), app.clone())])),
-            docs: RefCell::new(HashMap::new()),
-            new_streams: RefCell::new(Vec::new()),
-            spawned: RefCell::new(Vec::new()),
-        });
+        let st = test_state(Arc::new(Shared::new_for_test()));
+        st.registered.set(true);
+        st.apps
+            .borrow_mut()
+            .insert(FAKE_BUS.to_owned(), app.clone());
         FakeP2pApp {
             st,
             app,
@@ -2136,6 +2534,7 @@ mod tests {
 
     fn make_test_doc(bus: &str, root: &str) -> Rc<Doc> {
         Rc::new(Doc {
+            id: next_doc_id(),
             bus: bus.to_owned(),
             root: root.to_owned(),
             handle: 1,
@@ -3021,5 +3420,1099 @@ mod tests {
             assert!(Rc::ptr_eq(&current, &d2));
             assert!(!d2.p.borrow().unwatched);
         }
+    }
+
+    #[test]
+    fn walk_by_subtrees_parses_env_and_caches_in_oncelock() {
+        assert!(walk_by_subtrees_from(None));
+        assert!(walk_by_subtrees_from(Some(OsStr::new(""))));
+        assert!(walk_by_subtrees_from(Some(OsStr::new("subtrees"))));
+        assert!(!walk_by_subtrees_from(Some(OsStr::new("objects"))));
+        assert!(walk_by_subtrees_from(Some(OsStr::new("OBJECTS"))));
+
+        let cell: OnceLock<bool> = OnceLock::new();
+        let inits = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..5 {
+            let v = *cell.get_or_init(|| {
+                inits.fetch_add(1, Ordering::SeqCst);
+                walk_by_subtrees_from(Some(OsStr::new("objects")))
+            });
+            assert!(!v);
+        }
+        assert_eq!(inits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn signal_queue_bound_is_sane_and_survives_burst_and_ignores_non_signals() {
+        use std::os::unix::net::UnixStream;
+        use zbus::Guid;
+
+        assert_eq!(SIGNAL_QUEUE, 4096);
+        const {
+            assert!(SIGNAL_QUEUE >= 1024 && SIGNAL_QUEUE <= 16_384);
+        }
+
+        zbus::block_on(async {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let server = zbus::connection::Builder::unix_stream(theirs)
+                .server(Guid::generate())
+                .p2p()
+                .build();
+            let client = zbus::connection::Builder::unix_stream(ours).p2p().build();
+            let (server, client) = join(server, client).await;
+            let server = server.unwrap();
+            let client = client.unwrap();
+
+            let st = test_state(Arc::new(Shared::new_for_test()));
+            let _ = st.install_bus(client, None);
+            assert_eq!(
+                st.bus_stream.borrow().as_ref().unwrap().max_queued().get(),
+                SIGNAL_QUEUE
+            );
+
+            // Send a 500-signal burst before polling + verify all 500 arrive intact.
+            let props: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
+            let sig = Message::signal("/doc/p0", EVENT_OBJECT, "TextChanged")
+                .sender(":1.burst")
+                .build(&("insert", 0i32, 1i32, zbus::Variant::new("x"), props))
+                .unwrap();
+            for _ in 0..500 {
+                server.send(&sig).await.unwrap();
+            }
+            let mut got = 0usize;
+            let mut stream = st.bus_stream.borrow_mut().take().unwrap();
+            while got < 500 {
+                let msg = stream.next().await.unwrap().unwrap();
+                assert_eq!(msg.message_type(), Type::Signal);
+                got += 1;
+            }
+            *st.bus_stream.borrow_mut() = Some(stream);
+            assert_eq!(got, 500);
+
+            // Non-Signal messages (e.g., MethodCall/MethodReturn) are discarded cleanly in O(1).
+            let call = Message::method_call("/doc", "Ping").build(&()).unwrap();
+            st.on_signal(&call);
+            assert_eq!(st.shared.len_for_test(), 0);
+        });
+    }
+
+    #[test]
+    fn subscribe_and_register_events_pipeline_concurrently_with_rollback_and_cancel() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Mutex;
+        use zbus::Guid;
+
+        // 1. 14-call concurrency barrier: holds all 9 AddMatch + 5 RegisterEvent calls until all
+        //    14 are simultaneously in flight, then replies to all 14. Any serialization deadlocks!
+        zbus::block_on(async {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let server = zbus::connection::Builder::unix_stream(theirs)
+                .server(Guid::generate())
+                .p2p()
+                .build();
+            let client = zbus::connection::Builder::unix_stream(ours)
+                .p2p()
+                .method_timeout(Duration::from_millis(600))
+                .build();
+            let (server, client) = join(server, client).await;
+            let server = server.unwrap();
+            let client = client.unwrap();
+
+            let added: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let removed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let registered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let added_s = added.clone();
+            let removed_s = removed.clone();
+            let registered_s = registered.clone();
+
+            let serving = std::pin::pin!(async move {
+                let mut stream = MessageStream::from(&server);
+                let mut held = Vec::new();
+                let mut barrier_done = false;
+                while let Some(Ok(call)) = stream.next().await {
+                    if call.message_type() != Type::MethodCall {
+                        continue;
+                    }
+                    let member = call
+                        .header()
+                        .member()
+                        .map(|m| m.to_string())
+                        .unwrap_or_default();
+                    if !barrier_done {
+                        held.push((member, call));
+                        if held.len() == 14 {
+                            barrier_done = true;
+                            for (m, c) in held.drain(..) {
+                                match m.as_str() {
+                                    "AddMatch" => {
+                                        let r: String = c.body().deserialize().unwrap();
+                                        added_s.lock().unwrap().push(r);
+                                    }
+                                    "RegisterEvent" => {
+                                        let (ev, _): (String, Vec<String>) =
+                                            c.body().deserialize().unwrap();
+                                        registered_s.lock().unwrap().push(ev);
+                                    }
+                                    other => panic!("unexpected member {other}"),
+                                }
+                                let reply =
+                                    Message::method_return(&c.header()).build(&()).unwrap();
+                                let _ = server.send(&reply).await;
+                            }
+                        }
+                    } else if member == "RemoveMatch" {
+                        let r: String = call.body().deserialize().unwrap();
+                        removed_s.lock().unwrap().push(r);
+                        let reply = Message::method_return(&call.header()).build(&()).unwrap();
+                        let _ = server.send(&reply).await;
+                    }
+                }
+            });
+
+            let testing = std::pin::pin!(async {
+                let st = test_state(Arc::new(Shared::new_for_test()));
+                let (guard, ()) = try_join(
+                    subscribe_rules(&st, &client, ":1.77"),
+                    register_events(&st, &client),
+                )
+                .await
+                .expect("all 9 AddMatch + 5 RegisterEvent must pipeline in 1 RTT");
+                assert!(st.registered.get());
+                assert_eq!(added.lock().unwrap().len(), 9);
+                assert_eq!(registered.lock().unwrap().len(), 5);
+
+                // Dropping guard without defuse() queues 1-RTT RemoveMatch onto st.spawned!
+                drop(guard);
+                let cleanup: Vec<_> = st.spawned.borrow_mut().drain(..).collect();
+                assert_eq!(cleanup.len(), 1);
+                for fut in cleanup {
+                    fut.await;
+                }
+                assert_eq!(removed.lock().unwrap().len(), 9);
+                let mut a_sorted = added.lock().unwrap().clone();
+                let mut r_sorted = removed.lock().unwrap().clone();
+                a_sorted.sort();
+                r_sorted.sort();
+                assert_eq!(a_sorted, r_sorted);
+            });
+
+            match select(testing, serving).await {
+                Either::Left(((), _)) => {}
+                Either::Right(_) => panic!("fake server exited early"),
+            }
+        });
+
+        // 2. Partial AddMatch failure synchronously rolls back ONLY the 8 succeeded rules.
+        zbus::block_on(async {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let server = zbus::connection::Builder::unix_stream(theirs)
+                .server(Guid::generate())
+                .p2p()
+                .build();
+            let client = zbus::connection::Builder::unix_stream(ours)
+                .p2p()
+                .method_timeout(Duration::from_secs(2))
+                .build();
+            let (server, client) = join(server, client).await;
+            let server = server.unwrap();
+            let client = client.unwrap();
+
+            let succeeded_rules: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let removed_rules: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let s_rules = succeeded_rules.clone();
+            let r_rules = removed_rules.clone();
+
+            let serving = std::pin::pin!(async move {
+                let mut stream = MessageStream::from(&server);
+                let mut add_count = 0usize;
+                while let Some(Ok(call)) = stream.next().await {
+                    if call.message_type() != Type::MethodCall {
+                        continue;
+                    }
+                    let member = call
+                        .header()
+                        .member()
+                        .map(|m| m.to_string())
+                        .unwrap_or_default();
+                    let rule: String = call.body().deserialize().unwrap();
+                    match member.as_str() {
+                        "AddMatch" => {
+                            add_count += 1;
+                            if add_count == 5 {
+                                let err = Message::error(
+                                    &call.header(),
+                                    "org.freedesktop.DBus.Error.LimitsExceeded",
+                                )
+                                .build(&("quota exceeded",))
+                                .unwrap();
+                                let _ = server.send(&err).await;
+                            } else {
+                                s_rules.lock().unwrap().push(rule);
+                                let ok = Message::method_return(&call.header()).build(&()).unwrap();
+                                let _ = server.send(&ok).await;
+                            }
+                        }
+                        "RemoveMatch" => {
+                            r_rules.lock().unwrap().push(rule);
+                            let ok = Message::method_return(&call.header()).build(&()).unwrap();
+                            let _ = server.send(&ok).await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let testing = std::pin::pin!(async {
+                let st = test_state(Arc::new(Shared::new_for_test()));
+                let res = subscribe_rules(&st, &client, ":1.fail").await;
+                assert!(res.is_err());
+                // Synchronously rolled back without needing st.spawned!
+                assert!(st.spawned.borrow().is_empty());
+                let mut ok_sorted = succeeded_rules.lock().unwrap().clone();
+                let mut rm_sorted = removed_rules.lock().unwrap().clone();
+                ok_sorted.sort();
+                rm_sorted.sort();
+                assert_eq!(ok_sorted.len(), 8);
+                assert_eq!(ok_sorted, rm_sorted);
+            });
+
+            match select(testing, serving).await {
+                Either::Left(((), _)) => {}
+                Either::Right(_) => panic!("fake server exited early"),
+            }
+        });
+    }
+
+    #[test]
+    fn unwatch_supersede_app_gone_and_hints_clean_up_idle_apps_and_rules() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Mutex;
+        use zbus::Guid;
+
+        // 1. Bounded AppHints FIFO cap check.
+        let mut hints = AppHints::default();
+        for i in 0..(MAX_APP_HINTS + 50) {
+            hints.insert(
+                format!(":1.{i}"),
+                AppHint {
+                    name: format!("app-{i}"),
+                    toolkit: String::new(),
+                    transport: Transport::Bus,
+                    p2p_failed: true,
+                    primed: false,
+                    actions_primed: false,
+                    note_emitted: true,
+                },
+            );
+        }
+        assert_eq!(hints.map.len(), MAX_APP_HINTS);
+        assert_eq!(hints.order.len(), MAX_APP_HINTS);
+        assert!(hints.get(":1.0").is_none());
+        assert!(hints.get(&format!(":1.{}", MAX_APP_HINTS + 49)).is_some());
+
+        // 2. Sibling doc retention, supersede retention, last-doc idle cleanup -> RemoveMatch + AppHint,
+        //    and app_gone while app is not yet in st.apps (mid-connect).
+        zbus::block_on(async {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let server = zbus::connection::Builder::unix_stream(theirs)
+                .server(Guid::generate())
+                .p2p()
+                .build();
+            let client = zbus::connection::Builder::unix_stream(ours)
+                .p2p()
+                .method_timeout(Duration::from_secs(2))
+                .build();
+            let (server, client) = join(server, client).await;
+            let server = server.unwrap();
+            let client = client.unwrap();
+
+            let removed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let removed_rules: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let rm_c = removed_count.clone();
+            let rm_r = removed_rules.clone();
+
+            let serving = std::pin::pin!(async move {
+                let mut stream = MessageStream::from(&server);
+                while let Some(Ok(call)) = stream.next().await {
+                    if call.message_type() != Type::MethodCall {
+                        continue;
+                    }
+                    let hdr = call.header();
+                    let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
+                    if member == "RemoveMatch" {
+                        let rule: String = call.body().deserialize().unwrap();
+                        rm_r.lock().unwrap().push(rule);
+                        rm_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let ok = Message::method_return(&call.header()).build(&()).unwrap();
+                    let _ = server.send(&ok).await;
+                }
+            });
+
+            let testing = std::pin::pin!(async {
+                let st = test_state(Arc::new(Shared::new_for_test()));
+                let _ = st.install_bus(client.clone(), None);
+                let rules = build_match_rules(":1.idle").unwrap();
+                let app = Rc::new(App {
+                    client: RefCell::new(Rc::new(Client::bus(client.clone(), ":1.idle"))),
+                    name: "Chromium".into(),
+                    toolkit: "Chromium".into(),
+                    p2p_failed: Cell::new(true),
+                    primed: Cell::new(false),
+                    actions_primed: Cell::new(false),
+                    match_rules: RefCell::new(rules.clone()),
+                    note: RefCell::new(None), // already emitted
+                });
+                st.apps
+                    .borrow_mut()
+                    .insert(":1.idle".to_owned(), app.clone());
+
+                let d1 = make_test_doc(":1.idle", "/doc1");
+                let d2 = make_test_doc(":1.idle", "/doc2");
+                {
+                    let mut docs = st.docs.borrow_mut();
+                    docs.insert((":1.idle".into(), "/doc1".into()), d1.clone());
+                    docs.insert((":1.idle".into(), "/doc2".into()), d2.clone());
+                }
+
+                // Unwatch /doc1 -> sibling /doc2 keeps App alive and sends 0 RemoveMatch.
+                st.unwatch(":1.idle", "/doc1");
+                assert!(st.apps.borrow().contains_key(":1.idle"));
+                assert!(st.spawned.borrow().is_empty());
+
+                // Supersede /doc2 -> begin_render keeps App alive (Rc::ptr_eq) and 0 RemoveMatch.
+                let (tx, _rx) = mpsc::channel();
+                let d2_new = begin_render(
+                    &st,
+                    ":1.idle".into(),
+                    "/doc2".into(),
+                    2,
+                    0,
+                    Arc::new(AtomicBool::new(false)),
+                    &tx,
+                )
+                .unwrap();
+                st.drop_doc(&d2);
+                assert!(Rc::ptr_eq(st.apps.borrow().get(":1.idle").unwrap(), &app));
+                assert!(st.spawned.borrow().is_empty());
+
+                // Unwatch last doc /doc2 -> App removed, AppHint saved, 9 RemoveMatch queued & sent!
+                st.drop_doc(&d2_new);
+                assert!(!st.apps.borrow().contains_key(":1.idle"));
+                let hint = st
+                    .app_hints
+                    .borrow()
+                    .get(":1.idle")
+                    .cloned()
+                    .expect("idle App must save AppHint");
+                assert!(hint.p2p_failed && hint.note_emitted);
+                assert_eq!(hint.toolkit, "Chromium");
+                let cleanup: Vec<_> = st.spawned.borrow_mut().drain(..).collect();
+                for fut in cleanup {
+                    fut.await;
+                }
+                assert_eq!(removed_count.load(Ordering::SeqCst), 9);
+                assert_eq!(removed_rules.lock().unwrap().len(), 9);
+
+                // app_gone for a bus that is NOT yet in st.apps (mid-connect) still drops its doc,
+                // emits "gone", and clears any cached AppHint!
+                let pending_doc = make_test_doc(":1.idle", "/pending");
+                st.docs
+                    .borrow_mut()
+                    .insert((":1.idle".into(), "/pending".into()), pending_doc.clone());
+                st.app_gone(":1.idle");
+                assert!(pending_doc.p.borrow().unwatched);
+                assert!(st.docs_of(":1.idle").is_empty());
+                assert!(st.app_hints.borrow().get(":1.idle").is_none());
+                assert_eq!(st.shared.len_for_test(), 1);
+            });
+
+            match select(testing, serving).await {
+                Either::Left(((), _)) => {}
+                Either::Right(_) => panic!("fake server exited early"),
+            }
+        });
+    }
+
+    #[test]
+    fn doc_url_and_parent_of_pipeline_concurrently_and_support_chromium_uri() {
+        use std::os::unix::net::UnixStream;
+        use zbus::{Guid, ObjectPath, Variant};
+
+        zbus::block_on(async {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let server = zbus::connection::Builder::unix_stream(theirs)
+                .server(Guid::generate())
+                .p2p()
+                .build();
+            let client = zbus::connection::Builder::unix_stream(ours)
+                .p2p()
+                .method_timeout(Duration::from_millis(600))
+                .build();
+            let (server, client) = join(server, client).await;
+            let server = server.unwrap();
+            let client = client.unwrap();
+
+            let serving = std::pin::pin!(async move {
+                let mut stream = MessageStream::from(&server);
+                let mut held = Vec::new();
+                let mut barrier_done = false;
+                while let Some(Ok(call)) = stream.next().await {
+                    if call.message_type() != Type::MethodCall {
+                        continue;
+                    }
+                    let header = call.header();
+                    let iface = header.interface().map(|i| i.as_str()).unwrap_or("");
+                    let member = header.member().map(|m| m.as_str()).unwrap_or("");
+                    let is_pre = (iface == IFACE_DOCUMENT && member == "GetAttributes")
+                        || (member == "Get"
+                            && call
+                                .body()
+                                .deserialize::<(String, String)>()
+                                .is_ok_and(|(_, p)| p == "Parent"));
+                    if !barrier_done && is_pre {
+                        held.push(call);
+                        if held.len() == 2 {
+                            barrier_done = true;
+                            for c in held.drain(..) {
+                                let h = c.header();
+                                let m = h.member().map(|m| m.as_str()).unwrap_or("");
+                                let r = if m == "GetAttributes" {
+                                    Message::method_return(&h)
+                                        .build(&HashMap::from([("URI", "https://chromium.test/page")]))
+                                        .unwrap()
+                                } else {
+                                    let parent = (FAKE_BUS, ObjectPath::try_from("/frame").unwrap());
+                                    Message::method_return(&h)
+                                        .build(&Variant::new(parent))
+                                        .unwrap()
+                                };
+                                let _ = server.send(&r).await;
+                            }
+                        }
+                        continue;
+                    }
+                    let r = match member {
+                        "GetChildren" => Message::method_return(&header)
+                            .build(&Vec::<(&str, ObjectPath<'_>)>::new())
+                            .unwrap(),
+                        "GetRole" => Message::method_return(&header)
+                            .build(&ROLE_DOCUMENT_WEB)
+                            .unwrap(),
+                        "GetState" => Message::method_return(&header)
+                            .build(&vec![0u32, 0])
+                            .unwrap(),
+                        "GetInterfaces" => Message::method_return(&header)
+                            .build(&vec!["org.a11y.atspi.Accessible"])
+                            .unwrap(),
+                        "GetAttributes" => Message::method_return(&header)
+                            .build(&HashMap::<&str, &str>::new())
+                            .unwrap(),
+                        "Get" => Message::method_return(&header)
+                            .build(&Variant::new(""))
+                            .unwrap(),
+                        _ => Message::error(&header, "org.freedesktop.DBus.Error.UnknownMethod")
+                            .build(&("no",))
+                            .unwrap(),
+                    };
+                    let _ = server.send(&r).await;
+                }
+            });
+
+            let testing = std::pin::pin!(async {
+                let st = test_state(Arc::new(Shared::new_for_test()));
+                st.registered.set(true);
+                let app = Rc::new(App {
+                    client: RefCell::new(Rc::new(Client::p2p(client, FAKE_BUS))),
+                    name: "Chromium".into(),
+                    toolkit: "Chromium".into(),
+                    p2p_failed: Cell::new(false),
+                    primed: Cell::new(false),
+                    actions_primed: Cell::new(false),
+                    match_rules: RefCell::new(Vec::new()),
+                    note: RefCell::new(None),
+                });
+                st.apps.borrow_mut().insert(FAKE_BUS.into(), app);
+
+                let (tx, rx) = mpsc::channel();
+                render_task(
+                    st.clone(),
+                    FAKE_BUS.into(),
+                    "/doc".into(),
+                    1,
+                    0,
+                    Arc::new(AtomicBool::new(false)),
+                    tx,
+                )
+                .await;
+                let reply = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert!(reply.stream.is_some(), "{}", reply.info);
+                let info: Value = serde_json::from_str(&reply.info).unwrap();
+                assert_eq!(info["docURL"], "https://chromium.test/page");
+                let doc = st.doc(FAKE_BUS, "/doc").unwrap();
+                assert_eq!(doc.frame.borrow().as_deref(), Some("/frame"));
+            });
+
+            match select(testing, serving).await {
+                Either::Left(((), _)) => {}
+                Either::Right(_) => panic!("fake server exited early"),
+            }
+        });
+    }
+
+    #[test]
+    fn non_gecko_skips_prime_and_gecko_primes_with_fast_path_and_fast_bailout() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicUsize;
+        use zbus::{Guid, ObjectPath, Variant};
+
+        const LINK_ROLE: u32 = 88; // "link"
+        const FOCUSABLE_BIT: u32 = 1 << 11;
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            NonGeckoEmptyAndZero,
+            GeckoWarmsUp,
+            GeckoGetTreeNActions,
+            GeckoErrorsBailOut,
+            GeckoGenuineZero,
+        }
+
+        let run_mode = |toolkit: &str, mode: Mode| -> (Duration, Value, bool, bool, usize, usize) {
+            let attr_calls = Arc::new(AtomicUsize::new(0));
+            let action_calls = Arc::new(AtomicUsize::new(0));
+            let attr_c = attr_calls.clone();
+            let act_c = action_calls.clone();
+
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                zbus::block_on(async move {
+                    let Ok(conn) = zbus::connection::Builder::unix_stream(theirs)
+                        .server(Guid::generate())
+                        .p2p()
+                        .build()
+                        .await
+                    else {
+                        return;
+                    };
+                    let mut stream = MessageStream::from(&conn);
+                    while let Some(Ok(call)) = stream.next().await {
+                        if call.message_type() != Type::MethodCall {
+                            continue;
+                        }
+                        let header = call.header();
+                        let path = header.path().map(|p| p.as_str()).unwrap_or("");
+                        let iface = header.interface().map(|i| i.as_str()).unwrap_or("");
+                        let member = header.member().map(|m| m.as_str()).unwrap_or("");
+                        let reply = match (iface, member, path) {
+                            (IFACE_DOCUMENT, "GetAttributes", _) => Message::method_return(&header)
+                                .build(&HashMap::from([("DocURL", "https://prime.test/")]))
+                                .unwrap(),
+                            (IFACE_ACCESSIBLE, "GetAttributes", "/doc") => {
+                                let n = attr_c.fetch_add(1, Ordering::SeqCst);
+                                match mode {
+                                    Mode::GeckoErrorsBailOut => Message::error(
+                                        &header,
+                                        "org.freedesktop.DBus.Error.UnknownObject",
+                                    )
+                                    .build(&("gone",))
+                                    .unwrap(),
+                                    Mode::GeckoWarmsUp if n >= 2 => Message::method_return(&header)
+                                        .build(&HashMap::from([("tag", "#document")]))
+                                        .unwrap(),
+                                    Mode::GeckoGetTreeNActions | Mode::GeckoGenuineZero => {
+                                        Message::method_return(&header)
+                                            .build(&HashMap::from([("tag", "#document")]))
+                                            .unwrap()
+                                    }
+                                    _ => Message::method_return(&header)
+                                        .build(&HashMap::<&str, &str>::new())
+                                        .unwrap(),
+                                }
+                            }
+                            (IFACE_ACCESSIBLE, "GetAttributes", _) => {
+                                Message::method_return(&header)
+                                    .build(&HashMap::<&str, &str>::new())
+                                    .unwrap()
+                            }
+                            (IFACE_ACCESSIBLE, "GetChildren", "/doc") => {
+                                let kids = vec![(FAKE_BUS, ObjectPath::try_from("/link").unwrap())];
+                                Message::method_return(&header).build(&kids).unwrap()
+                            }
+                            (IFACE_ACCESSIBLE, "GetChildren", _) => Message::method_return(&header)
+                                .build(&Vec::<(&str, ObjectPath<'_>)>::new())
+                                .unwrap(),
+                            (IFACE_ACCESSIBLE, "GetRole", "/doc") => Message::method_return(&header)
+                                .build(&ROLE_DOCUMENT_WEB)
+                                .unwrap(),
+                            (IFACE_ACCESSIBLE, "GetRole", "/link") => {
+                                Message::method_return(&header).build(&LINK_ROLE).unwrap()
+                            }
+                            (IFACE_ACCESSIBLE, "GetState", "/link") => {
+                                Message::method_return(&header)
+                                    .build(&vec![FOCUSABLE_BIT, 0u32])
+                                    .unwrap()
+                            }
+                            (IFACE_ACCESSIBLE, "GetState", _) => Message::method_return(&header)
+                                .build(&vec![0u32, 0u32])
+                                .unwrap(),
+                            (IFACE_ACCESSIBLE, "GetInterfaces", "/link") => {
+                                Message::method_return(&header)
+                                    .build(&vec![
+                                        "org.a11y.atspi.Accessible",
+                                        "org.a11y.atspi.Action",
+                                    ])
+                                    .unwrap()
+                            }
+                            (IFACE_ACCESSIBLE, "GetInterfaces", _) => {
+                                Message::method_return(&header)
+                                    .build(&vec!["org.a11y.atspi.Accessible"])
+                                    .unwrap()
+                            }
+                            ("org.a11y.atspi.Collection", "GetMatches", "/link")
+                                if matches!(mode, Mode::GeckoGetTreeNActions) =>
+                            {
+                                let m = vec![(FAKE_BUS, ObjectPath::try_from("/link").unwrap())];
+                                Message::method_return(&header).build(&m).unwrap()
+                            }
+                            ("org.a11y.atspi.Collection", "GetTree", "/link")
+                                if matches!(mode, Mode::GeckoGetTreeNActions) =>
+                            {
+                                let mut props: HashMap<&str, Variant<'_>> = HashMap::new();
+                                props.insert("Name", Variant::new("Go"));
+                                props.insert("Description", Variant::new(""));
+                                props.insert("ChildCount", Variant::new(0i32));
+                                props.insert("Action.NActions", Variant::new(1i32));
+                                let tree =
+                                    vec![((FAKE_BUS, ObjectPath::try_from("/link").unwrap()), props)];
+                                Message::method_return(&header).build(&tree).unwrap()
+                            }
+                            (IFACE_PROPERTIES, "Get", _) => {
+                                let (p_iface, prop): (String, String) =
+                                    call.body().deserialize().unwrap();
+                                match (p_iface.as_str(), prop.as_str()) {
+                                    (IFACE_ACTION, "NActions") => {
+                                        let n = act_c.fetch_add(1, Ordering::SeqCst);
+                                        match mode {
+                                            Mode::GeckoErrorsBailOut => Message::error(
+                                                &header,
+                                                "org.freedesktop.DBus.Error.UnknownMethod",
+                                            )
+                                            .build(&("no action",))
+                                            .unwrap(),
+                                            Mode::GeckoWarmsUp if n >= 2 => {
+                                                Message::method_return(&header)
+                                                    .build(&Variant::new(1i32))
+                                                    .unwrap()
+                                            }
+                                            _ => Message::method_return(&header)
+                                                .build(&Variant::new(0i32))
+                                                .unwrap(),
+                                        }
+                                    }
+                                    (_, "Name") if path == "/link" => {
+                                        Message::method_return(&header)
+                                            .build(&Variant::new("Go"))
+                                            .unwrap()
+                                    }
+                                    (_, "Name" | "Description") => Message::method_return(&header)
+                                        .build(&Variant::new(""))
+                                        .unwrap(),
+                                    _ => Message::error(
+                                        &header,
+                                        "org.freedesktop.DBus.Error.UnknownMethod",
+                                    )
+                                    .build(&("unsupported",))
+                                    .unwrap(),
+                                }
+                            }
+                            _ => Message::error(&header, "org.freedesktop.DBus.Error.UnknownMethod")
+                                .build(&("unsupported",))
+                                .unwrap(),
+                        };
+                        let _ = conn.send(&reply).await;
+                    }
+                });
+            });
+
+            let client_conn = zbus::block_on(async move {
+                zbus::connection::Builder::unix_stream(ours)
+                    .p2p()
+                    .method_timeout(Duration::from_secs(2))
+                    .build()
+                    .await
+                    .unwrap()
+            });
+            let st = test_state(Arc::new(Shared::new_for_test()));
+            st.registered.set(true);
+            let app = Rc::new(App {
+                client: RefCell::new(Rc::new(Client::p2p(client_conn.clone(), FAKE_BUS))),
+                name: toolkit.to_owned(),
+                toolkit: toolkit.to_owned(),
+                p2p_failed: Cell::new(false),
+                primed: Cell::new(false),
+                actions_primed: Cell::new(false),
+                match_rules: RefCell::new(Vec::new()),
+                note: RefCell::new(None),
+            });
+            st.apps.borrow_mut().insert(FAKE_BUS.into(), app.clone());
+
+            let t0 = Instant::now();
+            let (tx, rx) = mpsc::channel();
+            zbus::block_on(render_task(
+                st.clone(),
+                FAKE_BUS.into(),
+                "/doc".into(),
+                1,
+                0,
+                Arc::new(AtomicBool::new(false)),
+                tx,
+            ));
+            let elapsed = t0.elapsed();
+            let reply = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(reply.stream.is_some(), "{}", reply.info);
+            let info: Value = serde_json::from_str(&reply.info).unwrap();
+
+            let _ = zbus::block_on(client_conn.close());
+            let _ = server.join();
+            (
+                elapsed,
+                info,
+                app.primed.get(),
+                app.actions_primed.get(),
+                attr_calls.load(Ordering::SeqCst),
+                action_calls.load(Ordering::SeqCst),
+            )
+        };
+
+        // 1. Non-Gecko toolkits (Chromium, WebKitGTK, empty) skip BOTH prime() and prime_actions().
+        for tk in ["Chromium", "WebKitGTK", ""] {
+            let (elapsed, info, primed, actions_primed, _, act_calls) =
+                run_mode(tk, Mode::NonGeckoEmptyAndZero);
+            assert!(
+                elapsed < Duration::from_millis(250),
+                "non-Gecko {tk:?} must not stall: {elapsed:?}"
+            );
+            assert!(info.get("primeCalls").is_none(), "{info}");
+            assert!(!primed && !actions_primed);
+            assert_eq!(act_calls, 0, "non-Gecko {tk:?} must issue 0 NActions RPCs");
+        }
+
+        // 2. Gecko warms up attributes (3 calls) and actions (3 calls) fast via 10ms ramp.
+        let (elapsed, info, primed, actions_primed, _, act_calls) =
+            run_mode("Gecko", Mode::GeckoWarmsUp);
+        assert!(elapsed < Duration::from_millis(300), "Gecko warm-up took {elapsed:?}");
+        assert_eq!(info["primeCalls"], 3, "{info}");
+        assert!(primed && actions_primed);
+        assert_eq!(act_calls, 3);
+
+        // 3. Gecko GetTree already returned Action.NActions = 1 -> 0 extra prime_actions RPCs!
+        let (elapsed, _, primed, actions_primed, _, act_calls) =
+            run_mode("Gecko", Mode::GeckoGetTreeNActions);
+        assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
+        assert!(primed && actions_primed);
+        assert_eq!(act_calls, 0, "GetTree n_actions > 0 must take 0-RPC fast path");
+
+        // 4. Gecko errors bail out immediately with 0 sleep loops, leaving actions_primed = false.
+        let (elapsed, info, _, actions_primed, _, act_calls) =
+            run_mode("Gecko", Mode::GeckoErrorsBailOut);
+        assert!(elapsed < Duration::from_millis(250), "error bail-out took {elapsed:?}");
+        assert_eq!(info["primeCalls"], 1, "{info}");
+        assert!(!actions_primed, "error must leave actions_primed false for retry");
+        assert_eq!(act_calls, 1);
+
+        // 5. Gecko link genuinely answering Ok(0) forever bounds wait (~450ms) and sets actions_primed = true.
+        let (elapsed, _, primed, actions_primed, _, act_calls) =
+            run_mode("Gecko", Mode::GeckoGenuineZero);
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "bounded 0-action wait took {elapsed:?}"
+        );
+        assert!(primed && actions_primed);
+        assert_eq!(act_calls, ACTION_PRIME_DELAYS_MS.len() + 1);
+
+        // 6. Unwatching mid-prime aborts immediately via or_cancel (< 250ms, well below ~950ms ceiling).
+        {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                zbus::block_on(async move {
+                    let Ok(conn) = zbus::connection::Builder::unix_stream(theirs)
+                        .server(Guid::generate())
+                        .p2p()
+                        .build()
+                        .await
+                    else {
+                        return;
+                    };
+                    let mut stream = MessageStream::from(&conn);
+                    while let Some(Ok(call)) = stream.next().await {
+                        if call.message_type() != Type::MethodCall {
+                            continue;
+                        }
+                        let ok = Message::method_return(&call.header())
+                            .build(&HashMap::<&str, &str>::new())
+                            .unwrap();
+                        let _ = conn.send(&ok).await;
+                    }
+                });
+            });
+            let client_conn = zbus::block_on(async move {
+                zbus::connection::Builder::unix_stream(ours)
+                    .p2p()
+                    .method_timeout(Duration::from_secs(2))
+                    .build()
+                    .await
+                    .unwrap()
+            });
+            let st = test_state(Arc::new(Shared::new_for_test()));
+            st.registered.set(true);
+            let app = Rc::new(App {
+                client: RefCell::new(Rc::new(Client::p2p(client_conn.clone(), FAKE_BUS))),
+                name: "Firefox".into(),
+                toolkit: "Gecko".into(),
+                p2p_failed: Cell::new(false),
+                primed: Cell::new(false),
+                actions_primed: Cell::new(false),
+                match_rules: RefCell::new(Vec::new()),
+                note: RefCell::new(None),
+            });
+            st.apps.borrow_mut().insert(FAKE_BUS.into(), app.clone());
+
+            let (tx, rx) = mpsc::channel();
+            let t0 = Instant::now();
+            zbus::block_on(async {
+                let render = render_task(
+                    st.clone(),
+                    FAKE_BUS.into(),
+                    "/doc".into(),
+                    1,
+                    0,
+                    Arc::new(AtomicBool::new(false)),
+                    tx,
+                );
+                let cancel = async {
+                    time::sleep(Duration::from_millis(30)).unwrap().await;
+                    st.unwatch(FAKE_BUS, "/doc");
+                };
+                join(render, cancel).await;
+            });
+            let elapsed = t0.elapsed();
+            let reply = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(reply.stream.is_none());
+            let info: Value = serde_json::from_str(&reply.info).unwrap();
+            assert_eq!(info["error"], "unwatched", "{info}");
+            assert!(
+                elapsed < Duration::from_millis(300),
+                "mid-prime unwatch took {elapsed:?}"
+            );
+            assert!(!app.primed.get());
+            let _ = zbus::block_on(client_conn.close());
+            let _ = server.join();
+        }
+    }
+
+    #[test]
+    fn render_update_supersede_and_unwatch_evict_doc_scoped_named_entries() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Mutex;
+        use zbus::{Guid, ObjectPath, Variant};
+
+        let _guard = crate::lock_recover(&crate::GLOBAL_FFI_TEST_LOCK);
+        crate::named::clear();
+
+        let doc_a = "/org/a11y/webkit/doc_a_uuid";
+        let child_a1 = "/org/a11y/webkit/child_a1_uuid";
+        let child_a2 = "/org/a11y/webkit/child_a2_uuid";
+        let child_a3 = "/org/a11y/webkit/child_a3_uuid";
+        let doc_b = "/org/a11y/webkit/doc_b_uuid";
+        let child_b1 = "/org/a11y/webkit/child_b1_uuid";
+
+        let children_a: Arc<Mutex<Vec<String>>> =
+            Arc::new(Mutex::new(vec![child_a1.into(), child_a2.into()]));
+        let kids_a = children_a.clone();
+
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            zbus::block_on(async move {
+                let Ok(conn) = zbus::connection::Builder::unix_stream(theirs)
+                    .server(Guid::generate())
+                    .p2p()
+                    .build()
+                    .await
+                else {
+                    return;
+                };
+                let mut stream = MessageStream::from(&conn);
+                while let Some(Ok(call)) = stream.next().await {
+                    if call.message_type() != Type::MethodCall {
+                        continue;
+                    }
+                    let header = call.header();
+                    let path = header.path().map(|p| p.as_str()).unwrap_or("");
+                    let iface = header.interface().map(|i| i.as_str()).unwrap_or("");
+                    let member = header.member().map(|m| m.as_str()).unwrap_or("");
+                    let reply = match (iface, member, path) {
+                        (IFACE_DOCUMENT, "GetAttributes", _) => Message::method_return(&header)
+                            .build(&HashMap::from([("DocURL", "https://webkit.test/")]))
+                            .unwrap(),
+                        (IFACE_ACCESSIBLE, "GetChildren", p) if p == doc_a => {
+                            let list = kids_a.lock().unwrap();
+                            let kids: Vec<(&str, ObjectPath<'_>)> = list
+                                .iter()
+                                .map(|k| (FAKE_BUS, ObjectPath::try_from(k.as_str()).unwrap()))
+                                .collect();
+                            Message::method_return(&header).build(&kids).unwrap()
+                        }
+                        (IFACE_ACCESSIBLE, "GetChildren", p) if p == doc_b => {
+                            let kids = vec![(FAKE_BUS, ObjectPath::try_from(child_b1).unwrap())];
+                            Message::method_return(&header).build(&kids).unwrap()
+                        }
+                        (IFACE_ACCESSIBLE, "GetChildren", _) => Message::method_return(&header)
+                            .build(&Vec::<(&str, ObjectPath<'_>)>::new())
+                            .unwrap(),
+                        (IFACE_ACCESSIBLE, "GetRole", p) if p == doc_a || p == doc_b => {
+                            Message::method_return(&header)
+                                .build(&ROLE_DOCUMENT_WEB)
+                                .unwrap()
+                        }
+                        (IFACE_ACCESSIBLE, "GetRole", _) => Message::method_return(&header)
+                            .build(&ROLE_PARAGRAPH)
+                            .unwrap(),
+                        (IFACE_ACCESSIBLE, "GetState", _) => Message::method_return(&header)
+                            .build(&vec![(1u32 << 30) | (1u32 << 8) | (1u32 << 24), 0u32])
+                            .unwrap(),
+                        (IFACE_ACCESSIBLE, "GetInterfaces", _) => Message::method_return(&header)
+                            .build(&vec!["org.a11y.atspi.Accessible", "org.a11y.atspi.Text"])
+                            .unwrap(),
+                        (IFACE_ACCESSIBLE, "GetAttributes", _) => Message::method_return(&header)
+                            .build(&HashMap::<&str, &str>::new())
+                            .unwrap(),
+                        ("org.a11y.atspi.Text", "GetText", p) if p == doc_a => {
+                            let count = kids_a.lock().unwrap().len();
+                            Message::method_return(&header)
+                                .build(&"\u{fffc}".repeat(count))
+                                .unwrap()
+                        }
+                        ("org.a11y.atspi.Text", "GetText", p) if p == doc_b => {
+                            Message::method_return(&header).build(&"\u{fffc}").unwrap()
+                        }
+                        ("org.a11y.atspi.Text", "GetText", _) => {
+                            Message::method_return(&header).build(&"hello").unwrap()
+                        }
+                        (IFACE_PROPERTIES, "Get", _) => {
+                            let (_, prop): (String, String) = call.body().deserialize().unwrap();
+                            match prop.as_str() {
+                                "Name" | "Description" => Message::method_return(&header)
+                                    .build(&Variant::new(""))
+                                    .unwrap(),
+                                _ => Message::error(
+                                    &header,
+                                    "org.freedesktop.DBus.Error.UnknownMethod",
+                                )
+                                .build(&("no",))
+                                .unwrap(),
+                            }
+                        }
+                        _ => Message::error(&header, "org.freedesktop.DBus.Error.UnknownMethod")
+                            .build(&("no",))
+                            .unwrap(),
+                    };
+                    let _ = conn.send(&reply).await;
+                }
+            });
+        });
+
+        let client_conn = zbus::block_on(async move {
+            zbus::connection::Builder::unix_stream(ours)
+                .p2p()
+                .method_timeout(Duration::from_secs(2))
+                .build()
+                .await
+                .unwrap()
+        });
+        let st = test_state(Arc::new(Shared::new_for_test()));
+        st.registered.set(true);
+        let app = Rc::new(App {
+            client: RefCell::new(Rc::new(Client::p2p(client_conn.clone(), FAKE_BUS))),
+            name: "WebKit".into(),
+            toolkit: "WebKitGTK".into(),
+            p2p_failed: Cell::new(false),
+            primed: Cell::new(false),
+            actions_primed: Cell::new(false),
+            match_rules: RefCell::new(Vec::new()),
+            note: RefCell::new(None),
+        });
+        st.apps.borrow_mut().insert(FAKE_BUS.into(), app);
+
+        zbus::block_on(async {
+            // 1. Render Doc A (child_a1, child_a2) and Doc B (child_b1).
+            for (doc, handle) in [(doc_a, 1), (doc_b, 2)] {
+                let (tx, rx) = mpsc::channel();
+                render_task(
+                    st.clone(),
+                    FAKE_BUS.into(),
+                    doc.into(),
+                    handle,
+                    0,
+                    Arc::new(AtomicBool::new(false)),
+                    tx,
+                )
+                .await;
+                let r = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(r.stream.is_some(), "{}", r.info);
+            }
+            let id_doc_a = crate::named::id(doc_a);
+            let id_a1 = crate::named::id(child_a1);
+            let id_a2 = crate::named::id(child_a2);
+            let id_doc_b = crate::named::id(doc_b);
+            let id_b1 = crate::named::id(child_b1);
+            assert_eq!(crate::named::path(id_a1).as_deref(), Some(child_a1));
+            assert_eq!(crate::named::path(id_a2).as_deref(), Some(child_a2));
+            assert_eq!(crate::named::path(id_b1).as_deref(), Some(child_b1));
+
+            // 2. Partial update on Doc A removes child_a2 -> child_a2 evicted, child_a1 survives.
+            *children_a.lock().unwrap() = vec![child_a1.into()];
+            let da = st.doc(FAKE_BUS, doc_a).unwrap();
+            da.p.borrow_mut().invalid.insert(doc_a.into());
+            update_task(st.clone(), da).await;
+            assert_eq!(crate::named::path(id_a1).as_deref(), Some(child_a1));
+            assert_eq!(crate::named::path(id_a2), None, "removed UUID child must be evicted");
+
+            // 3. Superseding render on Doc A switches [child_a1] -> [child_a1, child_a3]:
+            //    child_a1 keeps the EXACT same ID, child_a3 gets a fresh ID.
+            *children_a.lock().unwrap() = vec![child_a1.into(), child_a3.into()];
+            let (tx, rx) = mpsc::channel();
+            render_task(
+                st.clone(),
+                FAKE_BUS.into(),
+                doc_a.into(),
+                1,
+                0,
+                Arc::new(AtomicBool::new(false)),
+                tx,
+            )
+            .await;
+            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().stream.is_some());
+            assert_eq!(crate::named::id(child_a1), id_a1, "shared UUID must keep stable ID");
+            let id_a3 = crate::named::id(child_a3);
+            assert_eq!(crate::named::path(id_a3).as_deref(), Some(child_a3));
+
+            // 4. Unwatch Doc A -> all Doc A UUIDs evicted while sibling Doc B UUIDs stay live!
+            st.unwatch(FAKE_BUS, doc_a);
+            assert_eq!(crate::named::path(id_doc_a), None);
+            assert_eq!(crate::named::path(id_a1), None);
+            assert_eq!(crate::named::path(id_a3), None);
+            assert_eq!(crate::named::path(id_doc_b).as_deref(), Some(doc_b));
+            assert_eq!(crate::named::path(id_b1).as_deref(), Some(child_b1));
+
+            // 5. app_gone -> sibling Doc B UUIDs evicted too!
+            st.app_gone(FAKE_BUS);
+            assert_eq!(crate::named::path(id_doc_b), None);
+            assert_eq!(crate::named::path(id_b1), None);
+        });
+
+        let _ = zbus::block_on(client_conn.close());
+        let _ = server.join();
+        crate::named::clear();
     }
 }

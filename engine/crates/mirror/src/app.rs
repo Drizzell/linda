@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use futures_util::future::try_join;
 use zbus::Connection;
 
 use crate::Error;
@@ -138,10 +139,12 @@ pub async fn owner(bus: &Connection, name: &str) -> Result<Peer, Error> {
             .await?;
         Ok::<u32, Error>(msg.body().deserialize()?)
     };
-    Ok(Peer {
-        pid: ask("GetConnectionUnixProcessID").await?,
-        uid: ask("GetConnectionUnixUser").await?,
-    })
+    let (pid, uid) = try_join(
+        ask("GetConnectionUnixProcessID"),
+        ask("GetConnectionUnixUser"),
+    )
+    .await?;
+    Ok(Peer { pid, uid })
 }
 
 /// Registers an event class with the registry, as a client that wants
@@ -210,4 +213,119 @@ pub async fn find_document(client: &Client, title: &str) -> Result<Option<String
         );
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    use futures_util::StreamExt;
+    use futures_util::future::{Either, select};
+    use zbus::message::Type;
+    use zbus::{Guid, Message, MessageStream};
+
+    use super::*;
+
+    #[test]
+    fn owner_pipelines_pid_and_uid_concurrently_and_fails_fast_on_error() {
+        // 1. Barrier test: fake server holds both calls until 2 are simultaneously in flight.
+        // Sequential execution deterministically times out at 500ms; pipelined try_join finishes immediately.
+        let peer = zbus::block_on(async {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let server = zbus::connection::Builder::unix_stream(theirs)
+                .server(Guid::generate())
+                .p2p()
+                .build();
+            let client = zbus::connection::Builder::unix_stream(ours)
+                .p2p()
+                .method_timeout(Duration::from_millis(500))
+                .build();
+            let (server, client) = futures_util::future::join(server, client).await;
+            let server = server.unwrap();
+            let client = client.unwrap();
+
+            let serving = std::pin::pin!(async {
+                let mut calls = MessageStream::from(&server);
+                let mut held = Vec::new();
+                while let Some(Ok(call)) = calls.next().await {
+                    if call.message_type() != Type::MethodCall {
+                        continue;
+                    }
+                    held.push(call);
+                    if held.len() == 2 {
+                        for c in held.drain(..) {
+                            let hdr = c.header();
+                            let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
+                            let target: String = c.body().deserialize().unwrap();
+                            assert_eq!(target, ":1.42");
+                            let val: u32 = match member {
+                                "GetConnectionUnixProcessID" => 4242,
+                                "GetConnectionUnixUser" => 1000,
+                                other => panic!("unexpected member {other}"),
+                            };
+                            let r = Message::method_return(&c.header()).build(&val).unwrap();
+                            let _ = server.send(&r).await;
+                        }
+                    }
+                }
+            });
+            let testing = std::pin::pin!(owner(&client, ":1.42"));
+            match select(testing, serving).await {
+                Either::Left((res, _)) => res,
+                Either::Right(_) => panic!("fake server stopped before replying"),
+            }
+        })
+        .expect("pipelined owner() must satisfy the 2-call concurrency barrier");
+        assert_eq!(peer, Peer { pid: 4242, uid: 1000 });
+
+        // 2. Fail-fast test: an error on one call fails owner() promptly without waiting for the sibling timeout.
+        let (res, elapsed) = zbus::block_on(async {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let server = zbus::connection::Builder::unix_stream(theirs)
+                .server(Guid::generate())
+                .p2p()
+                .build();
+            let client = zbus::connection::Builder::unix_stream(ours)
+                .p2p()
+                .method_timeout(Duration::from_secs(5))
+                .build();
+            let (server, client) = futures_util::future::join(server, client).await;
+            let server = server.unwrap();
+            let client = client.unwrap();
+
+            let serving = std::pin::pin!(async {
+                let mut calls = MessageStream::from(&server);
+                while let Some(Ok(call)) = calls.next().await {
+                    if call.message_type() != Type::MethodCall {
+                        continue;
+                    }
+                    let hdr = call.header();
+                    let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
+                    if member == "GetConnectionUnixProcessID" {
+                        let err = Message::error(
+                            &call.header(),
+                            "org.freedesktop.DBus.Error.NameHasNoOwner",
+                        )
+                        .build(&("no such owner",))
+                        .unwrap();
+                        let _ = server.send(&err).await;
+                    }
+                    // Intentionally leave GetConnectionUnixUser unanswered to verify fail-fast cancellation.
+                }
+            });
+            let t0 = Instant::now();
+            let testing = std::pin::pin!(owner(&client, ":1.gone"));
+            let res = match select(testing, serving).await {
+                Either::Left((res, _)) => res,
+                Either::Right(_) => panic!("fake server stopped"),
+            };
+            (res, t0.elapsed())
+        });
+        assert!(res.is_err(), "expected error reply, got {res:?}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "owner() waited {elapsed:?} instead of failing fast"
+        );
+    }
 }

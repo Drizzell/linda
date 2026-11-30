@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -286,8 +286,6 @@ fn assert_read_over_the_bus(fake: &Fake, why: &str) {
     assert_eq!(fake.p2p_connections.load(Ordering::SeqCst), connections);
 }
 
-static FFI_TEST_LOCK: Mutex<()> = Mutex::new(());
-
 fn render_raw(bus_name: &str) -> (i32, String, Value) {
     let bus = CString::new(bus_name).unwrap();
     let doc = CString::new(DOC).unwrap();
@@ -321,7 +319,7 @@ fn render_raw(bus_name: &str) -> (i32, String, Value) {
 
 #[test]
 fn a_server_of_its_own_that_cannot_be_used_leaves_the_application_on_the_bus() {
-    let _guard = crate::lock_recover(&FFI_TEST_LOCK);
+    let _guard = crate::lock_recover(&crate::GLOBAL_FFI_TEST_LOCK);
     rig();
     let missing = start("missing", Server::Missing);
     assert_read_over_the_bus(&missing, "No such file or directory");
@@ -337,7 +335,7 @@ fn a_server_of_its_own_that_cannot_be_used_leaves_the_application_on_the_bus() {
 
 #[test]
 fn unwatching_mid_hung_walk_aborts_render_immediately_over_ffi() {
-    let _guard = crate::lock_recover(&FFI_TEST_LOCK);
+    let _guard = crate::lock_recover(&crate::GLOBAL_FFI_TEST_LOCK);
     rig();
     let stalling = start("stalling", Server::StallsOnBus);
     let bus_for_worker = stalling.bus_name.clone();
@@ -380,4 +378,253 @@ fn unwatching_mid_hung_walk_aborts_render_immediately_over_ffi() {
         "shutdown took {:?}",
         t_shutdown.elapsed()
     );
+}
+
+#[test]
+fn unwatch_and_rerender_sandboxed_app_preserves_single_transport_log() {
+    let _guard = crate::lock_recover(&crate::GLOBAL_FFI_TEST_LOCK);
+    rig();
+    let missing = start("missing-relog", Server::Missing);
+
+    // 1st render falls back to bus and logs transport once.
+    let (text1, info1) = render(&missing);
+    assert!(text1.contains(TEXT), "{text1:?} {info1}");
+    assert_eq!(info1["transport"], "bus", "{info1}");
+    assert_eq!(info1["peerToPeerFailed"], true, "{info1}");
+
+    // Unwatching drops the last doc (evicting the idle App + removing match rules, saving AppHint).
+    let bus_c = CString::new(missing.bus_name.as_str()).unwrap();
+    let doc_c = CString::new(DOC).unwrap();
+    unsafe { crate::bre_vbuf_unwatch(bus_c.as_ptr(), doc_c.as_ptr()) };
+
+    // 2nd render reconnects using AppHint without retrying P2P or emitting a 2nd transport log.
+    let (text2, info2) = render(&missing);
+    assert!(text2.contains(TEXT), "{text2:?} {info2}");
+    assert!(
+        info2.get("transport").is_none(),
+        "re-rendering after unwatch must not duplicate transport log: {info2}"
+    );
+    crate::bre_vbuf_shutdown();
+}
+
+#[test]
+fn unwatch_and_app_gone_remove_real_dbus_match_rules_and_emit_gone() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    let _guard = crate::lock_recover(&crate::GLOBAL_FFI_TEST_LOCK);
+    rig();
+
+    enum Ctrl {
+        EmitTextChanged(mpsc::Sender<()>),
+        Close,
+    }
+
+    let spawn_bus_app = || -> (String, mpsc::Sender<Ctrl>) {
+        let (name_tx, name_rx) = mpsc::channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<Ctrl>();
+        std::thread::spawn(move || {
+            zbus::block_on(async move {
+                let found = discovery::find_bus_address(timeouts()).await.unwrap();
+                let bus = discovery::connect_bus(&found.address, timeouts())
+                    .await
+                    .unwrap();
+                let me = bus.unique_name().unwrap().to_string();
+                name_tx.send(me.clone()).unwrap();
+                let mut stream = MessageStream::from(&bus);
+                loop {
+                    while let Ok(cmd) = ctrl_rx.try_recv() {
+                        match cmd {
+                            Ctrl::EmitTextChanged(ack) => {
+                                let props: HashMap<&str, Variant<'_>> = HashMap::new();
+                                let sig = Message::signal(
+                                    PARAGRAPH,
+                                    super::EVENT_OBJECT,
+                                    "TextChanged",
+                                )
+                                .build(&("insert", 0i32, 1i32, Variant::new("x"), props))
+                                .unwrap();
+                                bus.send(&sig).await.unwrap();
+                                // Round-trip a cheap call on the same bus socket so dbus-daemon
+                                // has processed our signal before we ack.
+                                let _ = bus
+                                    .call_method(
+                                        Some("org.freedesktop.DBus"),
+                                        "/org/freedesktop/DBus",
+                                        Some("org.freedesktop.DBus"),
+                                        "GetId",
+                                        &(),
+                                    )
+                                    .await;
+                                let _ = ack.send(());
+                            }
+                            Ctrl::Close => {
+                                drop(stream);
+                                let _ = bus.close().await;
+                                return;
+                            }
+                        }
+                    }
+                    let tick = std::pin::pin!(mirror::time::sleep(Duration::from_millis(5)).unwrap());
+                    let poll = futures_util::future::select(stream.next(), tick).await;
+                    match poll {
+                        futures_util::future::Either::Left((Some(Ok(call)), _)) => {
+                            if call.message_type() == Type::MethodCall {
+                                let _ = bus.send(&answer(&call, &me, "")).await;
+                            }
+                        }
+                        futures_util::future::Either::Left((_, _)) => break,
+                        futures_util::future::Either::Right(_) => {}
+                    }
+                }
+            });
+        });
+        let name = name_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        (name, ctrl_tx)
+    };
+
+    let (bus_a, ctrl_a) = spawn_bus_app();
+    let (bus_b, ctrl_b) = spawn_bus_app();
+
+    let shared = Arc::new(crate::Shared::new_for_test());
+    let st = Rc::new(super::State {
+        shared: shared.clone(),
+        bus: RefCell::new(None),
+        bus_address: RefCell::new(None),
+        bus_stream: RefCell::new(None),
+        bus_stream_needs_poll: Cell::new(false),
+        registered: Cell::new(false),
+        apps: RefCell::new(HashMap::new()),
+        app_hints: RefCell::new(super::AppHints::default()),
+        docs: RefCell::new(HashMap::new()),
+        spawned: RefCell::new(Vec::new()),
+    });
+    let inbox = Arc::new(crate::Inbox::new());
+
+    zbus::block_on(async {
+        let runner = super::run_with_state(st.clone(), inbox.clone());
+        let driver = async {
+            // Render both bus_a and bus_b on the real rig accessibility bus.
+            for (bus, handle) in [(&bus_a, 1), (&bus_b, 2)] {
+                let (tx, rx) = mpsc::channel();
+                assert!(inbox.send(crate::Request::Render {
+                    bus: bus.clone(),
+                    doc: DOC.into(),
+                    handle,
+                    flags: 0,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    reply: tx,
+                }));
+                let start = Instant::now();
+                let reply = loop {
+                    if let Ok(r) = rx.try_recv() {
+                        break r;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(10), "render timed out");
+                    mirror::time::sleep(Duration::from_millis(5)).unwrap().await;
+                };
+                assert!(reply.stream.is_some(), "{}", reply.info);
+            }
+
+            // Verify bounded SIGNAL_QUEUE on the shared accessibility bus stream.
+            assert_eq!(
+                st.bus_stream.borrow().as_ref().unwrap().max_queued().get(),
+                super::SIGNAL_QUEUE
+            );
+            assert!(st.apps.borrow().contains_key(&bus_a));
+            assert!(st.apps.borrow().contains_key(&bus_b));
+
+            let bus_conn = st.bus.borrow().clone().unwrap();
+            let mut observer = MessageStream::from(&bus_conn);
+
+            // Unwatch bus_a -> evicts idle App and sends pipelined 1-RTT RemoveMatch to dbus-daemon.
+            assert!(inbox.send(crate::Request::Unwatch {
+                bus: bus_a.clone(),
+                doc: DOC.into(),
+            }));
+            let wait_start = Instant::now();
+            while st.apps.borrow().contains_key(&bus_a) || !st.spawned.borrow().is_empty() {
+                assert!(wait_start.elapsed() < Duration::from_secs(5));
+                mirror::time::sleep(Duration::from_millis(5)).unwrap().await;
+            }
+            // Wait a couple of ticks + GetId fence so dbus-daemon finishes processing RemoveMatch.
+            mirror::time::sleep(Duration::from_millis(40)).unwrap().await;
+            let _ = bus_conn
+                .call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    "GetId",
+                    &(),
+                )
+                .await;
+
+            // Emit TextChanged from bus_a first, then from bus_b.
+            let (ack_a_tx, ack_a_rx) = mpsc::channel();
+            ctrl_a.send(Ctrl::EmitTextChanged(ack_a_tx)).unwrap();
+            let ack_start = Instant::now();
+            while ack_a_rx.try_recv().is_err() {
+                assert!(ack_start.elapsed() < Duration::from_secs(5));
+                mirror::time::sleep(Duration::from_millis(5)).unwrap().await;
+            }
+            let (ack_b_tx, ack_b_rx) = mpsc::channel();
+            ctrl_b.send(Ctrl::EmitTextChanged(ack_b_tx)).unwrap();
+            let ack_start = Instant::now();
+            while ack_b_rx.try_recv().is_err() {
+                assert!(ack_start.elapsed() < Duration::from_secs(5));
+                mirror::time::sleep(Duration::from_millis(5)).unwrap().await;
+            }
+
+            // Drain observer until bus_b's TextChanged arrives; bus_a must NOT arrive!
+            let mut saw_a = false;
+            let mut saw_b = false;
+            let obs_deadline = Instant::now() + Duration::from_secs(5);
+            while !saw_b && Instant::now() < obs_deadline {
+                let tick = std::pin::pin!(mirror::time::sleep(Duration::from_millis(20)).unwrap());
+                let next = futures_util::future::select(observer.next(), tick).await;
+                if let futures_util::future::Either::Left((Some(Ok(m)), _)) = next
+                    && m.message_type() == Type::Signal
+                    && m.header().member().is_some_and(|mb| mb.as_str() == "TextChanged")
+                {
+                    let sender = m
+                        .header()
+                        .sender()
+                        .map(|s| s.as_str().to_owned())
+                        .unwrap_or_default();
+                    if sender == bus_a {
+                        saw_a = true;
+                    } else if sender == bus_b {
+                        saw_b = true;
+                    }
+                }
+            }
+            assert!(saw_b, "expected live bus_b signal to still arrive");
+            assert!(
+                !saw_a,
+                "unwatched bus_a signal still arrived — RemoveMatch did not take effect!"
+            );
+
+            // Close bus_b -> real NameOwnerChanged triggers app_gone, drops doc/App/hint, emits "gone".
+            let batches_before = shared.len_for_test();
+            ctrl_b.send(Ctrl::Close).unwrap();
+            let gone_start = Instant::now();
+            while st.apps.borrow().contains_key(&bus_b)
+                || st.doc(&bus_b, DOC).is_some()
+                || shared.len_for_test() <= batches_before
+            {
+                assert!(
+                    gone_start.elapsed() < Duration::from_secs(5),
+                    "app_gone never fired on bus_b disconnect"
+                );
+                mirror::time::sleep(Duration::from_millis(5)).unwrap().await;
+            }
+            assert!(st.app_hints.borrow().get(&bus_b).is_none());
+
+            let _ = ctrl_a.send(Ctrl::Close);
+            inbox.send(crate::Request::Shutdown);
+        };
+        futures_util::future::join(runner, driver).await;
+    });
 }

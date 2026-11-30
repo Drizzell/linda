@@ -677,3 +677,17 @@ fn a_call_unanswered_or_refused_does_not_lose_the_connection() {
         assert_eq!(c.lost(), None);
     });
 }
+
+#[test]
+fn owner_reads_pid_and_uid_on_the_accessibility_bus() {
+    rig();
+    let peer = zbus::block_on(async {
+        let found = discovery::find_bus_address(timeouts(5000)).await.unwrap();
+        let bus = discovery::connect_bus(&found.address, timeouts(5000))
+            .await
+            .unwrap();
+        let name = bus.unique_name().unwrap().to_string();
+        app::owner(&bus, &name).await.unwrap()
+    });
+    assert_eq!(peer, me());
+}

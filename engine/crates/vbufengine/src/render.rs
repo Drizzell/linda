@@ -10,14 +10,15 @@
 //!   R<docHandle>,<ID>;              in an update: the field with this identifier, kept as it is
 //! where a string is <length in units>:<units>.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use crate::tables::*;
 use crate::walk::{Obj, has, iface_bit};
 
 const EMBEDDED_OBJECT: char = '\u{fffc}';
 const EMPTY_TEXT: &str = " ";
-const FLAG_BLOCK: u16 = 1;
 /// Fields nested deeper than this are written flat, one after another inside the field at this
 /// depth, in the order they come. Each level of nesting is a level of recursion here, on the
 /// engine's thread, and in the buffer's storage on NVDA's threads, so a page nested deeper would
@@ -36,21 +37,47 @@ pub struct Ctx {
     pub no_reuse: bool,
 }
 
+/// Parses a path's tail: `None` if empty or `"root"` (no field), `Some(Some(id))` if numeric,
+/// `Some(None)` if non-numeric and requiring [`crate::named`].
+fn parse_numeric_id(path: &str) -> Option<Option<i32>> {
+    let tail = path.rsplit('/').next()?;
+    if let Ok(n) = tail.parse::<u32>() {
+        return Some(Some(n as i32));
+    }
+    (!tail.is_empty() && tail != "root").then_some(None)
+}
+
+pub(crate) fn is_named_path(path: &str) -> bool {
+    matches!(parse_numeric_id(path), Some(None))
+}
+
 /// The number at the end of the object path, cast to signed 32 bits as virtualBuffers.atspi does:
 /// the ATK bridge counts up from 1 and never reuses one, Qt counts from 2^31. A path ending in
 /// anything else but an application's root is given a number by [`crate::named`]; the root is
 /// given no field.
+#[cfg(test)]
 pub fn id_of(path: &str) -> Option<i32> {
-    let tail = path.rsplit('/').next()?;
-    if let Ok(n) = tail.parse::<u32>() {
-        return Some(n as i32);
+    match parse_numeric_id(path)? {
+        Some(n) => Some(n),
+        None => Some(crate::named::id(path)),
     }
-    (!tail.is_empty() && tail != "root").then(|| crate::named::id(path))
+}
+
+/// Doc-scoped variant of [`id_of`], attaching any allocated non-numeric ID to `doc_id` for
+/// automatic eviction when the document closes or updates.
+pub(crate) fn id_of_for_doc(doc_id: u64, path: &str) -> Option<i32> {
+    match parse_numeric_id(path)? {
+        Some(n) => Some(n),
+        None => Some(crate::named::id_for_doc(doc_id, path)),
+    }
 }
 
 /// Gecko fills the second unit of each astral character with U+FEFF, so that its text has as many
 /// characters as UTF-16 units; dropping the filler lines its offsets up with the buffer's again.
-fn strip_filler(text: &str) -> String {
+fn strip_filler(text: &str) -> Cow<'_, str> {
+    if !text.contains('\u{feff}') {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut last_astral = false;
     for c in text.chars() {
@@ -61,7 +88,7 @@ fn strip_filler(text: &str) -> String {
         last_astral = c as u32 > 0xffff;
         out.push(c);
     }
-    out
+    Cow::Owned(out)
 }
 
 /// utils.cpp getNameForURL: the last part of an address's path without its extension, with its
@@ -142,6 +169,7 @@ pub struct Mark {
 pub struct Renderer<'a> {
     objs: &'a HashMap<String, Obj>,
     doc_handle: i32,
+    doc_id: Option<u64>,
     root: &'a str,
     /// Stop at the first object not yet fetched in full, for the top of a document still being
     /// walked.
@@ -149,7 +177,9 @@ pub struct Renderer<'a> {
     /// Children written as R.
     reuse: &'a HashSet<String>,
     pub out: Vec<u16>,
-    seen: HashSet<String>,
+    /// Non-numeric IDs assigned or referenced while rendering this document.
+    pub named_ids: HashSet<i32>,
+    seen: HashSet<&'a str>,
     pub stopped: bool,
     pub nodes: usize,
     pub marks: Vec<Mark>,
@@ -159,56 +189,175 @@ pub struct Renderer<'a> {
     useful_units: usize,
     /// The language of the object being written, from it or its nearest ancestor that has one,
     /// which each text field carries as gecko_ia2.cpp gives it from IA2 locale.
-    language: Option<String>,
+    language: Option<&'a str>,
     /// Objects below MAX_DEPTH waiting to be written flat, with their context and language.
-    deferred: Vec<(String, Ctx, Option<String>)>,
+    deferred: Vec<(&'a str, Ctx, Option<&'a str>)>,
     flattening: bool,
+    /// Reusable non-reentrant scratch buffer for a single control field's attribute pairs.
+    attr_buf: Vec<u16>,
+    /// Reusable scratch buffer for rare table header cell lists.
+    header_buf: String,
 }
 
-fn push(out: &mut Vec<u16>, s: &str) {
-    out.extend(s.encode_utf16());
+const _: () = {
+    let mut i = 0;
+    while i < NVDA_STATES.len() {
+        assert!(NVDA_STATES[i].1.is_power_of_two());
+        i += 1;
+    }
+    assert!(STATE_UNAVAILABLE.is_power_of_two());
+    assert!(STATE_INVISIBLE.is_power_of_two());
+    assert!(STATE_OFFSCREEN.is_power_of_two());
+    assert!(STATE_COLLAPSED.is_power_of_two());
+    assert!(STATE_LINKED.is_power_of_two());
+    assert!(STATE_HALFCHECKED.is_power_of_two());
+    assert!(STATE_INDETERMINATE.is_power_of_two());
+    assert!(STATE_FOCUSABLE.is_power_of_two());
+    assert!(STATE_READONLY.is_power_of_two());
+    assert!(STATE_EDITABLE.is_power_of_two());
+    assert!(STATE_CHECKED.is_power_of_two());
+    assert!(STATE_PRESSED.is_power_of_two());
+    assert!(STATE_CHECKABLE.is_power_of_two());
+};
+
+fn fmt_u64_u16(mut v: u64, buf: &mut [u16; 20]) -> &[u16] {
+    if v == 0 {
+        buf[19] = b'0' as u16;
+        return &buf[19..];
+    }
+    let mut i = buf.len();
+    while v != 0 {
+        i -= 1;
+        buf[i] = b'0' as u16 + (v % 10) as u16;
+        v /= 10;
+    }
+    &buf[i..]
+}
+
+fn push_u64(out: &mut Vec<u16>, v: u64) {
+    let mut buf = [0u16; 20];
+    out.extend_from_slice(fmt_u64_u16(v, &mut buf));
+}
+
+fn push_usize(out: &mut Vec<u16>, v: usize) {
+    push_u64(out, v as u64);
+}
+
+fn push_i32(out: &mut Vec<u16>, v: i32) {
+    if v < 0 {
+        out.push(b'-' as u16);
+    }
+    push_u64(out, u64::from(v.unsigned_abs()));
+}
+
+pub(crate) fn push_replace_prefix(out: &mut Vec<u16>, doc_handle: i32, id: i32) {
+    out.push(b'S' as u16);
+    push_i32(out, doc_handle);
+    out.push(b',' as u16);
+    push_i32(out, id);
+    out.push(b';' as u16);
 }
 
 fn push_string(out: &mut Vec<u16>, s: &str) {
-    let units: Vec<u16> = s.encode_utf16().filter(|u| *u != 0).collect();
-    push(out, &units.len().to_string());
+    if s.is_ascii() && !s.as_bytes().contains(&0) {
+        push_usize(out, s.len());
+        out.push(b':' as u16);
+        out.reserve(s.len());
+        out.extend(s.bytes().map(u16::from));
+        return;
+    }
+    let len: usize = s
+        .chars()
+        .filter(|&c| c != '\0')
+        .map(char::len_utf16)
+        .sum();
+    push_usize(out, len);
     out.push(b':' as u16);
-    out.extend(units);
+    out.reserve(len);
+    out.extend(s.encode_utf16().filter(|&u| u != 0));
 }
 
-fn nvda_states(raw: [u32; 2], role: u32) -> Vec<u64> {
-    let mut s: Vec<u64> = NVDA_STATES
-        .iter()
-        .filter(|(b, _)| has(raw, *b))
-        .map(|(_, v)| *v)
-        .collect();
+fn push_pair(buf: &mut Vec<u16>, count: &mut usize, k: &str, v: &str) {
+    push_string(buf, k);
+    push_string(buf, v);
+    *count += 1;
+}
+
+fn push_pair_u32(buf: &mut Vec<u16>, count: &mut usize, k: &str, v: u32) {
+    push_string(buf, k);
+    let mut digits = [0u16; 20];
+    let s = fmt_u64_u16(u64::from(v), &mut digits);
+    push_usize(buf, s.len());
+    buf.push(b':' as u16);
+    buf.extend_from_slice(s);
+    *count += 1;
+}
+
+fn push_pair_i32(buf: &mut Vec<u16>, count: &mut usize, k: &str, v: i32) {
+    push_string(buf, k);
+    let mut digits = [0u16; 20];
+    let s = fmt_u64_u16(u64::from(v.unsigned_abs()), &mut digits);
+    let neg = v < 0;
+    push_usize(buf, s.len() + usize::from(neg));
+    buf.push(b':' as u16);
+    if neg {
+        buf.push(b'-' as u16);
+    }
+    buf.extend_from_slice(s);
+    *count += 1;
+}
+
+fn push_state_pair(buf: &mut Vec<u16>, count: &mut usize, state_bit: u64) {
+    const PREFIX: [u16; 6] = [
+        b's' as u16,
+        b't' as u16,
+        b'a' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'_' as u16,
+    ];
+    let mut digits = [0u16; 20];
+    let s = fmt_u64_u16(state_bit, &mut digits);
+    push_usize(buf, PREFIX.len() + s.len());
+    buf.push(b':' as u16);
+    buf.extend_from_slice(&PREFIX);
+    buf.extend_from_slice(s);
+    buf.extend_from_slice(&[b'1' as u16, b':' as u16, b'1' as u16]);
+    *count += 1;
+}
+
+fn nvda_states(raw: [u32; 2], role: u32) -> u64 {
+    let mut s = 0u64;
+    for &(b, v) in &NVDA_STATES {
+        if has(raw, b) {
+            s |= v;
+        }
+    }
     if !has(raw, ATSPI_SENSITIVE) && !has(raw, ATSPI_ENABLED) && role != ROLE_ICON {
-        s.push(STATE_UNAVAILABLE);
+        s |= STATE_UNAVAILABLE;
     }
     if !has(raw, ATSPI_VISIBLE) {
-        s.push(STATE_INVISIBLE);
+        s |= STATE_INVISIBLE;
     }
     if has(raw, ATSPI_EXPANDABLE) && !has(raw, ATSPI_EXPANDED) {
-        s.push(STATE_COLLAPSED);
+        s |= STATE_COLLAPSED;
     }
     if has(raw, ATSPI_INDETERMINATE) {
         if role == ROLE_CHECKBOX || role == ROLE_CHECKMENUITEM {
-            s.push(STATE_HALFCHECKED);
+            s |= STATE_HALFCHECKED;
         } else {
-            s.push(STATE_INDETERMINATE);
+            s |= STATE_INDETERMINATE;
         }
     }
     if role == ROLE_LINK {
-        s.push(STATE_LINKED);
+        s |= STATE_LINKED;
     }
-    if role != ROLE_LIST && role != ROLE_LISTITEM && s.contains(&STATE_READONLY) {
-        s.retain(|v| *v != STATE_EDITABLE);
+    if role != ROLE_LIST && role != ROLE_LISTITEM && s & STATE_READONLY != 0 {
+        s &= !STATE_EDITABLE;
     }
-    if s.contains(&STATE_HALFCHECKED) {
-        s.retain(|v| *v != STATE_CHECKED);
+    if s & STATE_HALFCHECKED != 0 {
+        s &= !STATE_CHECKED;
     }
-    s.sort_unstable();
-    s.dedup();
     s
 }
 
@@ -238,6 +387,24 @@ fn format_value(v: f64) -> String {
     }
 }
 
+/// What an object says in a few words, for one that another names as its error message: its own
+/// text without embedded objects, or its name.
+fn summary(objs: &HashMap<String, Obj>, path: &str) -> Option<String> {
+    let o = objs.get(path)?;
+    let text: String = o
+        .text
+        .as_deref()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| *c != EMBEDDED_OBJECT)
+        .collect();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !text.is_empty() {
+        return Some(text);
+    }
+    Some(o.name.trim().to_owned()).filter(|n| !n.is_empty())
+}
+
 impl<'a> Renderer<'a> {
     pub fn new(
         objs: &'a HashMap<String, Obj>,
@@ -249,10 +416,12 @@ impl<'a> Renderer<'a> {
         Renderer {
             objs,
             doc_handle,
+            doc_id: None,
             root,
             prefix_only,
             reuse,
             out: Vec::with_capacity(1 << 16),
+            named_ids: HashSet::new(),
             seen: HashSet::new(),
             stopped: false,
             nodes: 0,
@@ -262,31 +431,51 @@ impl<'a> Renderer<'a> {
             language: None,
             deferred: Vec::new(),
             flattening: false,
+            attr_buf: Vec::with_capacity(256),
+            header_buf: String::new(),
+        }
+    }
+
+    pub(crate) fn for_doc(mut self, doc_id: u64) -> Self {
+        self.doc_id = Some(doc_id);
+        self
+    }
+
+    fn resolve_id(&mut self, path: &str) -> Option<i32> {
+        match parse_numeric_id(path)? {
+            Some(n) => Some(n),
+            None => Some(if let Some(doc_id) = self.doc_id {
+                let id = crate::named::id_for_doc(doc_id, path);
+                self.named_ids.insert(id);
+                id
+            } else {
+                crate::named::id(path)
+            }),
         }
     }
 
     /// The language path's text is in when its own object does not say: its nearest ancestor's.
-    fn language_for(&self, path: &str) -> Option<String> {
-        let mut p = self.objs.get(path).and_then(|o| o.parent.clone());
+    fn language_for(&self, path: &str) -> Option<&'a str> {
+        let mut p = self.objs.get(path).and_then(|o| o.parent.as_deref());
         while let Some(here) = p {
-            let o = self.objs.get(&here)?;
+            let o = self.objs.get(here)?;
             if let Some(l) = o.locale.as_deref().and_then(crate::chromium::page_language) {
-                return Some(l.to_owned());
+                return Some(l);
             }
-            p = o.parent.clone();
+            p = o.parent.as_deref();
         }
         None
     }
 
     /// The context path's own children were rendered with: from its nearest rendered ancestor.
     pub fn ctx_for(&self, path: &str) -> Ctx {
-        let mut p = self.objs.get(path).and_then(|o| o.parent.clone());
+        let mut p = self.objs.get(path).and_then(|o| o.parent.as_deref());
         while let Some(here) = p {
-            let Some(o) = self.objs.get(&here) else { break };
+            let Some(o) = self.objs.get(here) else { break };
             if o.rendered {
                 return o.child_ctx;
             }
-            p = o.parent.clone();
+            p = o.parent.as_deref();
         }
         Ctx::default()
     }
@@ -294,13 +483,13 @@ impl<'a> Renderer<'a> {
     /// How many fields hold path's in the buffer, as far as the last render left them.
     fn depth_of(&self, path: &str) -> usize {
         let mut depth = 0;
-        let mut p = self.objs.get(path).and_then(|o| o.parent.clone());
+        let mut p = self.objs.get(path).and_then(|o| o.parent.as_deref());
         while let Some(here) = p {
-            let Some(o) = self.objs.get(&here) else { break };
+            let Some(o) = self.objs.get(here) else { break };
             if o.rendered {
                 depth += 1;
             }
-            p = o.parent.clone();
+            p = o.parent.as_deref();
         }
         depth.min(MAX_DEPTH)
     }
@@ -313,9 +502,10 @@ impl<'a> Renderer<'a> {
 
     /// Writes an S, then path's field.
     pub fn replace(&mut self, path: &str) {
-        let Some(id) = id_of(path) else { return };
-        self.out.push(b'S' as u16);
-        push(&mut self.out, &format!("{},{};", self.doc_handle, id));
+        let Some(id) = self.resolve_id(path) else {
+            return;
+        };
+        push_replace_prefix(&mut self.out, self.doc_handle, id);
         let ctx = self.ctx_for(path);
         self.language = self.language_for(path);
         let depth = self.depth_of(path);
@@ -325,20 +515,19 @@ impl<'a> Renderer<'a> {
     /// Writes a child at depth. Below MAX_DEPTH the child waits until the field above it closes, and
     /// is then written after it, so that nothing nests, and nothing recurses, deeper than one level
     /// below MAX_DEPTH.
-    fn child(&mut self, path: &str, ctx: Ctx, depth: usize) {
+    fn child(&mut self, path: &'a str, ctx: Ctx, depth: usize) {
         if depth > MAX_DEPTH + 1 {
-            self.deferred
-                .push((path.to_owned(), ctx, self.language.clone()));
+            self.deferred.push((path, ctx, self.language));
             return;
         }
         self.node(path, ctx, false, depth);
         if depth == MAX_DEPTH + 1 && !self.flattening {
             self.flattening = true;
-            let outer_language = self.language.clone();
+            let outer_language = self.language;
             let mut stack: Vec<_> = self.deferred.drain(..).rev().collect();
             while let Some((path, ctx, language)) = stack.pop() {
                 self.language = language;
-                self.node(&path, ctx, false, depth);
+                self.node(path, ctx, false, depth);
                 stack.extend(self.deferred.drain(..).rev());
             }
             self.language = outer_language;
@@ -352,12 +541,12 @@ impl<'a> Renderer<'a> {
         }
         self.out.push(b'T' as u16);
         push_string(&mut self.out, s);
-        if let Some(language) = &self.language {
-            push(&mut self.out, "1;");
+        if let Some(language) = self.language {
+            self.out.extend_from_slice(&[b'1' as u16, b';' as u16]);
             push_string(&mut self.out, "language");
             push_string(&mut self.out, language);
         } else {
-            push(&mut self.out, "0;");
+            self.out.extend_from_slice(&[b'0' as u16, b';' as u16]);
         }
         let n = s.encode_utf16().count();
         self.units += n;
@@ -373,9 +562,12 @@ impl<'a> Renderer<'a> {
         }
         // A kept field brings its nesting with it, which a field written flat must not have.
         if !is_start && depth <= MAX_DEPTH && self.reuse.contains(path) {
-            if let Some(id) = id_of(path) {
+            if let Some(id) = self.resolve_id(path) {
                 self.out.push(b'R' as u16);
-                push(&mut self.out, &format!("{},{};", self.doc_handle, id));
+                push_i32(&mut self.out, self.doc_handle);
+                self.out.push(b',' as u16);
+                push_i32(&mut self.out, id);
+                self.out.push(b';' as u16);
                 // Kept content counts as useful: it was rendered from something.
                 self.units += 4;
                 self.useful_units += 1;
@@ -383,39 +575,41 @@ impl<'a> Renderer<'a> {
             return;
         }
         let objs = self.objs;
-        let Some(o) = objs.get(path) else { return };
+        let Some((key, o)) = objs.get_key_value(path) else {
+            return;
+        };
         if self.prefix_only && !o.complete() {
             self.stopped = true;
             return;
         }
-        if !self.seen.insert(path.to_owned()) {
+        if !self.seen.insert(key.as_str()) {
             return;
         }
-        let Some(id) = id_of(path) else {
+        let Some(id) = self.resolve_id(path) else {
             for c in &o.children {
-                self.child(c, ctx, depth + 1);
+                self.child(c.as_str(), ctx, depth + 1);
             }
             return;
         };
         self.nodes += 1;
-        let outer_language = self.language.clone();
+        let outer_language = self.language;
         if let Some(l) = o.locale.as_deref().and_then(crate::chromium::page_language) {
-            self.language = Some(l.to_owned());
+            self.language = Some(l);
         }
         let raw_name = ROLE_NAMES.get(o.role as usize).copied().unwrap_or("");
         let raw = o.states;
         let tag = o.attr("tag");
         let ifaces = o.interfaces;
-        let full_text = if ifaces & iface_bit("org.a11y.atspi.Text") != 0 {
+        let full_text: Cow<'a, str> = if ifaces & iface_bit("org.a11y.atspi.Text") != 0 {
             strip_filler(o.text.as_deref().unwrap_or(""))
         } else {
-            String::new()
+            Cow::Borrowed("")
         };
         let mut role = NVDA_ROLES
             .get(o.role as usize)
             .copied()
             .unwrap_or(ROLE_UNKNOWN);
-        let mut name: String = o.name.clone();
+        let mut name: &str = o.name.as_str();
         let mut text: &str = &full_text;
         let xml_first = o
             .attr("xml-roles")
@@ -429,7 +623,7 @@ impl<'a> Renderer<'a> {
             // An image whose picture did not load: Firefox gives its alt text as text.
             role = ROLE_GRAPHIC;
             if name.is_empty() {
-                name = full_text.trim().to_owned();
+                name = full_text.trim();
             }
             text = "";
         } else if raw_name == "static"
@@ -453,13 +647,13 @@ impl<'a> Renderer<'a> {
         let in_link = ctx.in_link || role == ROLE_LINK;
         let embedded_app = !is_root
             && (raw_name == "embedded" || raw_name == "application" || raw_name == "dialog");
-        let unavailable = states.contains(&STATE_UNAVAILABLE);
+        let unavailable = states & STATE_UNAVAILABLE != 0;
         let never_interactive =
             !is_editable && (is_root || role == ROLE_DOCUMENT || role == ROLE_INTERNALFRAME);
         let mut interactive = !never_interactive
             && (is_editable
                 || in_link
-                || states.contains(&STATE_FOCUSABLE)
+                || states & STATE_FOCUSABLE != 0
                 || unavailable
                 || embedded_app);
         let name_explicit = o.attr("explicit-name") == Some("true");
@@ -500,114 +694,149 @@ impl<'a> Renderer<'a> {
             )
         };
 
-        let mut field: Vec<(String, String)> = vec![
-            ("role".into(), role.to_string()),
-            ("atspi::role".into(), raw_name.to_owned()),
-        ];
-        for s in &states {
-            field.push((format!("state_{s}"), "1".into()));
+        let mut n_attrs = 0usize;
+        self.attr_buf.clear();
+        push_pair_u32(&mut self.attr_buf, &mut n_attrs, "role", role);
+        push_pair(&mut self.attr_buf, &mut n_attrs, "atspi::role", raw_name);
+        let mut m = states;
+        while m != 0 {
+            let bit = m.isolate_lowest_one();
+            m &= m - 1;
+            push_state_pair(&mut self.attr_buf, &mut n_attrs, bit);
         }
-        for key in COPIED_ATTRIBUTES {
-            if let Some(v) = o.attr(key) {
-                field.push((key.into(), v.into()));
+        if !o.attributes.is_empty() {
+            for attr_key in COPIED_ATTRIBUTES {
+                if let Some(v) = o.attr(attr_key) {
+                    push_pair(&mut self.attr_buf, &mut n_attrs, attr_key, v);
+                }
             }
         }
         if !name.is_empty() && !name_is_content {
-            field.push(("name".into(), name.clone()));
+            push_pair(&mut self.attr_buf, &mut n_attrs, "name", name);
         }
         if !o.description.is_empty() {
-            field.push(("description".into(), o.description.clone()));
+            push_pair(&mut self.attr_buf, &mut n_attrs, "description", &o.description);
         }
         if name_explicit && !name_is_content && role != ROLE_TABLE && !label_visible {
-            field.push(("alwaysReportName".into(), "true".into()));
+            push_pair(&mut self.attr_buf, &mut n_attrs, "alwaysReportName", "true");
         }
         if o.action.as_deref() == Some("click") {
-            field.push(("atspi::action_click".into(), "1".into()));
+            push_pair(&mut self.attr_buf, &mut n_attrs, "atspi::action_click", "1");
         }
         if o.has_details {
-            field.push(("hasDetails".into(), "true".into()));
+            push_pair(&mut self.attr_buf, &mut n_attrs, "hasDetails", "true");
         }
-        if let Some(message) = o.error_targets.iter().find_map(|t| self.summary(t)) {
-            field.push(("errorMessage".into(), message));
+        if let Some(message) = o.error_targets.iter().find_map(|t| summary(objs, t)) {
+            push_pair(&mut self.attr_buf, &mut n_attrs, "errorMessage", &message);
         }
 
         let mut child_ctx = ctx;
         child_ctx.in_link = in_link;
         child_ctx.no_reuse = ctx.no_reuse || name_is_content;
-        let mut table_summary: Option<String> = None;
+        let mut table_summary: Option<&str> = None;
         let in_table = ctx.table_id.is_some();
         if let Some([row, column, row_span, column_span]) = o.cell {
-            field.push(("table-rownumber".into(), (row + 1).to_string()));
-            field.push(("table-columnnumber".into(), (column + 1).to_string()));
+            push_pair_i32(
+                &mut self.attr_buf,
+                &mut n_attrs,
+                "table-rownumber",
+                row.saturating_add(1),
+            );
+            push_pair_i32(
+                &mut self.attr_buf,
+                &mut n_attrs,
+                "table-columnnumber",
+                column.saturating_add(1),
+            );
             if column_span > 1 {
-                field.push(("table-columnsspanned".into(), column_span.to_string()));
+                push_pair_i32(
+                    &mut self.attr_buf,
+                    &mut n_attrs,
+                    "table-columnsspanned",
+                    column_span,
+                );
             }
             if row_span > 1 {
-                field.push(("table-rowsspanned".into(), row_span.to_string()));
+                push_pair_i32(
+                    &mut self.attr_buf,
+                    &mut n_attrs,
+                    "table-rowsspanned",
+                    row_span,
+                );
             }
-            for (key, headers) in [
+            for (hdr_key, headers) in [
                 ("table-columnheadercells", &o.column_headers),
                 ("table-rowheadercells", &o.row_headers),
             ] {
-                let mut s = String::new();
-                for h in headers.iter() {
-                    if let Some(hid) = id_of(h) {
-                        s.push_str(&format!("{},{};", self.doc_handle, hid));
+                if headers.is_empty() {
+                    continue;
+                }
+                self.header_buf.clear();
+                for h in headers {
+                    if let Some(hid) = self.resolve_id(h) {
+                        let _ = write!(&mut self.header_buf, "{},{};", self.doc_handle, hid);
                     }
                 }
-                if !s.is_empty() {
-                    field.push((key.into(), s));
+                if !self.header_buf.is_empty() {
+                    push_pair(&mut self.attr_buf, &mut n_attrs, hdr_key, &self.header_buf);
                 }
             }
-            field.push(("table-id".into(), ctx.table_id.unwrap_or(0).to_string()));
+            push_pair_i32(
+                &mut self.attr_buf,
+                &mut n_attrs,
+                "table-id",
+                ctx.table_id.unwrap_or(0),
+            );
             child_ctx.table_id = None;
         } else if let (Some((rows, columns)), false) = (o.table, in_table) {
             if o.attr("layout-guess") == Some("true") {
-                field.push(("table-layout".into(), "1".into()));
+                push_pair(&mut self.attr_buf, &mut n_attrs, "table-layout", "1");
             }
-            field.push(("table-id".into(), id.to_string()));
-            field.push(("table-rowcount".into(), rows.to_string()));
-            field.push(("table-columncount".into(), columns.to_string()));
+            push_pair_i32(&mut self.attr_buf, &mut n_attrs, "table-id", id);
+            push_pair_i32(&mut self.attr_buf, &mut n_attrs, "table-rowcount", rows);
+            push_pair_i32(&mut self.attr_buf, &mut n_attrs, "table-columncount", columns);
             if rows > 0 || columns > 0 {
                 child_ctx.table_id = Some(id);
             }
             if !o.description.is_empty() {
-                table_summary = Some(o.description.clone());
+                table_summary = Some(o.description.as_str());
             } else if !name.is_empty() && !label_visible {
-                table_summary = Some(name.clone());
+                table_summary = Some(name);
             }
         }
-        for (attr, key) in [
-            ("rowindex", "table-rownumber-presentational"),
-            ("colindex", "table-columnnumber-presentational"),
-            ("rowcount", "table-rowcount-presentational"),
-            ("colcount", "table-columncount-presentational"),
-        ] {
-            if let Some(v) = o.attr(attr) {
-                field.push((key.into(), v.into()));
+        if !o.attributes.is_empty() {
+            for (attr, attr_key) in [
+                ("rowindex", "table-rownumber-presentational"),
+                ("colindex", "table-columnnumber-presentational"),
+                ("rowcount", "table-rowcount-presentational"),
+                ("colcount", "table-columncount-presentational"),
+            ] {
+                if let Some(v) = o.attr(attr) {
+                    push_pair(&mut self.attr_buf, &mut n_attrs, attr_key, v);
+                }
             }
         }
 
-        let out = &mut self.out;
-        out.push(b'C' as u16);
-        push(out, &format!("{},{},", self.doc_handle, id));
-        let flags_at = out.len();
-        push(
-            out,
-            &format!("{},{};", if is_block { FLAG_BLOCK } else { 0 }, field.len()),
-        );
-        for (k, v) in &field {
-            push_string(out, k);
-            push_string(out, v);
-        }
+        self.out.push(b'C' as u16);
+        push_i32(&mut self.out, self.doc_handle);
+        self.out.push(b',' as u16);
+        push_i32(&mut self.out, id);
+        self.out.push(b',' as u16);
+        let flags_at = self.out.len();
+        self.out.push(if is_block { b'1' as u16 } else { b'0' as u16 });
+        self.out.push(b',' as u16);
+        push_usize(&mut self.out, n_attrs);
+        self.out.push(b';' as u16);
+        self.out.extend_from_slice(&self.attr_buf);
+
         let start_units = self.units;
         let start_useful = self.useful_units;
         let content_at = self.out.len();
-        if let Some(summary) = table_summary {
-            self.text(&summary);
+        if let Some(summary_text) = table_summary {
+            self.text(summary_text);
         }
 
-        let render_selected_only = (raw_name == "list box" && !states.contains(&STATE_READONLY))
+        let render_selected_only = (raw_name == "list box" && states & STATE_READONLY == 0)
             || raw_name == "tree"
             || raw_name == "tree table";
         let text_unneeded_space = !text.is_empty()
@@ -623,31 +852,46 @@ impl<'a> Renderer<'a> {
         if interactive && !child_ctx.ignore_unlabelled_graphics {
             child_ctx.ignore_unlabelled_graphics = !name.is_empty();
         }
-        let mut selected_child: Option<String> = None;
+        let mut selected_child: Option<&'a str> = None;
         if render_children && !text.is_empty() {
-            let embedded = text.chars().filter(|c| *c == EMBEDDED_OBJECT).count();
-            let embedded = crate::chromium::embedded_children(o, objs, embedded);
-            let mut index = 0usize;
-            let mut chunk = String::new();
-            for c in text.chars() {
-                if self.stopped {
-                    break;
+            if !text.contains(EMBEDDED_OBJECT) {
+                self.text(text);
+            } else {
+                let embedded_count = text.matches(EMBEDDED_OBJECT).count();
+                let raw_children = &o.children;
+                let use_raw = raw_children.len() <= embedded_count;
+                let filtered;
+                let embedded: &[&'a String] = if use_raw {
+                    &[]
+                } else {
+                    filtered = crate::chromium::embedded_children(o, objs, embedded_count);
+                    &filtered
+                };
+                let mut parts = text.split(EMBEDDED_OBJECT);
+                if let Some(first) = parts.next() {
+                    self.text(first);
                 }
-                if c != EMBEDDED_OBJECT {
-                    chunk.push(c);
-                    continue;
+                for (index, part) in parts.enumerate() {
+                    if self.stopped {
+                        break;
+                    }
+                    let child = if use_raw {
+                        raw_children.get(index).map(String::as_str)
+                    } else {
+                        embedded.get(index).map(|s| s.as_str())
+                    };
+                    if let Some(child) = child {
+                        self.child(child, child_ctx, depth + 1);
+                    }
+                    if self.stopped {
+                        break;
+                    }
+                    self.text(part);
                 }
-                let done = std::mem::take(&mut chunk);
-                self.text(&done);
-                if let Some(child) = embedded.get(index) {
-                    self.child(child, child_ctx, depth + 1);
-                }
-                index += 1;
             }
-            self.text(&chunk);
         } else if render_children && text.is_empty() && !o.children.is_empty() {
             for child in &o.children {
-                self.child(child, child_ctx, depth + 1);
+                self.child(child.as_str(), child_ctx, depth + 1);
             }
         } else if render_selected_only {
             let selected = o
@@ -656,22 +900,22 @@ impl<'a> Renderer<'a> {
                 .find(|c| objs.get(*c).is_some_and(|k| has(k.states, ATSPI_SELECTED)))
                 .or(o.children.first());
             if let Some(c) = selected {
-                selected_child = Some(c.clone());
-                self.child(c, child_ctx, depth + 1);
+                selected_child = Some(c.as_str());
+                self.child(c.as_str(), child_ctx, depth + 1);
             }
         } else if role == ROLE_COMBOBOX {
             if let Some(v) = self.combo_value(o) {
-                self.text(&v);
+                self.text(v);
             }
         } else if role == ROLE_GRAPHIC {
             if !name.is_empty() {
-                self.text(&name);
+                self.text(name);
             } else if ctx.ignore_unlabelled_graphics {
                 interactive = false;
             } else if interactive {
                 let link_uri = if in_link { self.link_uri(path) } else { None };
                 if let Some(uri) = link_uri {
-                    self.text(&name_for_url(&uri));
+                    self.text(&name_for_url(uri));
                 } else if let Some(src) = o.attr("src") {
                     self.text(&name_for_url(src));
                 }
@@ -679,12 +923,10 @@ impl<'a> Renderer<'a> {
         } else if role == ROLE_PROGRESSBAR && has(raw, ATSPI_INDETERMINATE) {
             self.text(EMPTY_TEXT);
         } else if !name_is_content {
-            let value = o
-                .attr("valuetext")
-                .map(str::to_owned)
-                .or_else(|| o.value.map(format_value));
-            if let Some(v) = value {
-                self.text(&v);
+            if let Some(v) = o.attr("valuetext") {
+                self.text(v);
+            } else if let Some(v) = o.value {
+                self.text(&format_value(v));
             }
         }
 
@@ -698,14 +940,16 @@ impl<'a> Renderer<'a> {
             // empty blocks is read on one line with its name.
             let at = self.out.len();
             if !name.is_empty() {
-                self.text(&name);
+                self.text(name);
             } else if role == ROLE_LINK
                 && let Some(uri) = o.link_uri.as_deref()
             {
                 self.text(&name_for_url(uri));
             }
-            let written = self.out.split_off(at);
-            self.out.splice(content_at..content_at, written);
+            let added = self.out.len() - at;
+            if added > 0 && at > content_at {
+                self.out[content_at..].rotate_right(added);
+            }
         }
         if matches!(
             role,
@@ -743,39 +987,21 @@ impl<'a> Renderer<'a> {
         self.language = outer_language;
     }
 
-    /// What an object says in a few words, for one that another names as its error message: its own
-    /// text without embedded objects, or its name.
-    fn summary(&self, path: &str) -> Option<String> {
-        let o = self.objs.get(path)?;
-        let text: String = o
-            .text
-            .as_deref()
-            .unwrap_or("")
-            .chars()
-            .filter(|c| *c != EMBEDDED_OBJECT)
-            .collect();
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !text.is_empty() {
-            return Some(text);
-        }
-        Some(o.name.trim().to_owned()).filter(|n| !n.is_empty())
-    }
-
-    fn link_uri(&self, path: &str) -> Option<String> {
-        let mut p = self.objs.get(path)?.parent.clone();
+    fn link_uri(&self, path: &str) -> Option<&'a str> {
+        let mut p = self.objs.get(path)?.parent.as_deref();
         for _ in 0..4 {
             let here = p?;
-            let o = self.objs.get(&here)?;
+            let o = self.objs.get(here)?;
             if ROLE_NAMES.get(o.role as usize).copied() == Some("link") {
-                return o.link_uri.clone().filter(|u| !u.is_empty());
+                return o.link_uri.as_deref().filter(|u| !u.is_empty());
             }
-            p = o.parent.clone();
+            p = o.parent.as_deref();
         }
         None
     }
 
     /// The name of the item selected in a combo box's popup.
-    fn combo_value(&self, o: &Obj) -> Option<String> {
+    fn combo_value(&self, o: &Obj) -> Option<&'a str> {
         for c in &o.children {
             let Some(popup) = self.objs.get(c) else {
                 continue;
@@ -784,7 +1010,7 @@ impl<'a> Renderer<'a> {
                 if let Some(i) = self.objs.get(item)
                     && has(i.states, ATSPI_SELECTED)
                 {
-                    return Some(i.name.clone());
+                    return Some(i.name.as_str());
                 }
             }
         }
@@ -1209,6 +1435,7 @@ mod tests {
 
     #[test]
     fn ids_are_the_path_number_as_signed() {
+        let _guard = crate::lock_recover(&crate::GLOBAL_FFI_TEST_LOCK);
         assert_eq!(id_of("/org/a11y/atspi/accessible/42"), Some(42));
         assert_eq!(
             id_of("/org/a11y/atspi/accessible/2147483648"),
@@ -1219,5 +1446,225 @@ mod tests {
         let id = id_of(webkit).unwrap();
         assert_eq!(id_of(webkit), Some(id));
         assert_eq!(crate::named::path(id).as_deref(), Some(webkit));
+    }
+
+    #[test]
+    fn render_kitchen_sink_bit_for_bit_golden_and_integer_edge_cases() {
+        let _guard = crate::lock_recover(&crate::GLOBAL_FFI_TEST_LOCK);
+
+        // 1. Zero-alloc integer formatters match Rust's Display across every edge case including i32::MIN.
+        for v in [0i32, 1, -1, 42, -42, i32::MAX, i32::MIN] {
+            let mut out = Vec::new();
+            push_i32(&mut out, v);
+            assert_eq!(decoded(&out), v.to_string(), "push_i32({v})");
+            let mut pair = Vec::new();
+            let mut n = 0;
+            push_pair_i32(&mut pair, &mut n, "k", v);
+            let s = v.to_string();
+            assert_eq!(decoded(&pair), format!("1:k{}:{s}", s.len()));
+            assert_eq!(n, 1);
+        }
+        for v in [0u64, 1, 10, u32::MAX as u64, 1u64 << 52, u64::MAX] {
+            let mut out = Vec::new();
+            push_u64(&mut out, v);
+            assert_eq!(decoded(&out), v.to_string(), "push_u64({v})");
+        }
+        for v in [0usize, 1, 9, 10, 999_999] {
+            let mut out = Vec::new();
+            push_usize(&mut out, v);
+            assert_eq!(decoded(&out), v.to_string(), "push_usize({v})");
+        }
+        // push_string strips NUL code units accurately for ASCII and multi-byte/astral UTF-16.
+        for (input, expected_text, expected_u16_len) in [
+            ("", "", 0),
+            ("abc", "abc", 3),
+            ("a\0b", "ab", 2),
+            ("\0", "", 0),
+            ("zażółć\0😀", "zażółć😀", 8),
+        ] {
+            let mut out = Vec::new();
+            push_string(&mut out, input);
+            assert_eq!(
+                decoded(&out),
+                format!("{expected_u16_len}:{expected_text}"),
+                "push_string({input:?})"
+            );
+        }
+        // strip_filler borrows when no U+FEFF and drops only post-astral U+FEFF fillers.
+        assert!(matches!(strip_filler("plain"), Cow::Borrowed("plain")));
+        assert_eq!(strip_filler("😀\u{feff}ok\u{feff}!"), "😀ok\u{feff}!");
+
+        // 2. nvda_states transforms: READONLY strips EDITABLE on non-list, keeps on list;
+        //    HALFCHECKED strips CHECKED on checkbox.
+        let ro_editable = [1 << ATSPI_EDITABLE | (1 << ATSPI_VISIBLE) | (1 << ATSPI_ENABLED), 1 << (43 - 32)];
+        assert_eq!(nvda_states(ro_editable, ROLE_EDITABLETEXT) & STATE_EDITABLE, 0);
+        assert_ne!(nvda_states(ro_editable, ROLE_LIST) & STATE_EDITABLE, 0);
+        let half_checked = [(1 << 4) | (1 << ATSPI_VISIBLE) | (1 << ATSPI_ENABLED), 1 << (ATSPI_INDETERMINATE - 32)];
+        let cb_states = nvda_states(half_checked, ROLE_CHECKBOX);
+        assert_ne!(cb_states & STATE_HALFCHECKED, 0);
+        assert_eq!(cb_states & STATE_CHECKED, 0);
+
+        // 3. Kitchen-sink document exercising negative handle, i32::MIN Qt ID, UUID doc-scoped ID,
+        //    unsorted COPIED_ATTRIBUTES, NUL text, astral+filler, Chromium text leaves, table+cell+headers,
+        //    empty link rotate_right, empty cell flags_at, and inherited language.
+        let role_id = |name: &str| ROLE_NAMES.iter().position(|r| *r == name).unwrap() as u32;
+        let mut objs = HashMap::new();
+        let uuid_path = "/org/a11y/webkit/kitchen_sink_uuid";
+        let qt_min_path = "/a/2147483648";
+
+        let mut doc = obj(
+            role_id("document web"),
+            None,
+            Some("\u{fffc}\u{fffc}\u{fffc}\u{fffc}"),
+            &[qt_min_path, uuid_path, "/a/10", "/a/20"],
+        );
+        doc.locale = Some("pl".into());
+        objs.insert("/a/1".into(), doc);
+
+        // Qt i32::MIN paragraph with unsorted COPIED_ATTRIBUTES, NUL, Polish UTF-8, astral+filler,
+        // and Chromium static text leaf skipped around an embedded link.
+        let mut p = obj(
+            role_id("paragraph"),
+            Some("/a/1"),
+            Some("a\0b 😀\u{feff}\u{fffc}zażółć"),
+            &["/a/2", "/a/3", "/a/4"],
+        );
+        p.attributes = vec![
+            ("valuetext".into(), "vt".into()),
+            ("level".into(), "2".into()),
+            ("tag".into(), "p".into()),
+            ("sort".into(), "ascending".into()),
+            ("display".into(), "block".into()),
+        ];
+        objs.insert(qt_min_path.into(), p);
+        objs.insert("/a/2".into(), obj(role_id("static"), Some(qt_min_path), Some("a"), &[]));
+        let mut inner_link = obj(role_id("link"), Some(qt_min_path), Some("go"), &[]);
+        inner_link.name = "go".into();
+        objs.insert("/a/3".into(), inner_link);
+        objs.insert("/a/4".into(), obj(role_id("static"), Some(qt_min_path), Some("z"), &[]));
+
+        // Doc-scoped UUID empty link holding an empty block -> exercises rotate_right + named_ids.
+        let mut ulink = obj(role_id("link"), Some("/a/1"), Some("\u{fffc}"), &["/a/5"]);
+        ulink.link_uri = Some("https://example.com/docs/intro.html".into());
+        objs.insert(uuid_path.into(), ulink);
+        let mut empty_blk = obj(role_id("section"), Some(uuid_path), Some(""), &[]);
+        empty_blk.attributes.push(("display".into(), "block".into()));
+        objs.insert("/a/5".into(), empty_blk);
+
+        // Table with header cell and empty cell -> exercises header_buf, presentational attrs, flags_at.
+        let mut tbl = obj(role_id("table"), Some("/a/1"), None, &["/a/11", "/a/12"]);
+        tbl.table = Some((1, 2));
+        tbl.attributes.push(("layout-guess".into(), "true".into()));
+        objs.insert("/a/10".into(), tbl);
+
+        let mut hdr = obj(role_id("column header"), Some("/a/10"), Some("Col"), &[]);
+        hdr.cell = Some([0, 0, 1, 2]);
+        hdr.attributes.push(("colindex".into(), "1".into()));
+        objs.insert("/a/11".into(), hdr);
+
+        let mut empty_cell = obj(role_id("table cell"), Some("/a/10"), Some(""), &[]);
+        empty_cell.cell = Some([0, 1, 1, 1]);
+        empty_cell.column_headers = vec!["/a/11".into()];
+        objs.insert("/a/12".into(), empty_cell);
+
+        // Standalone U+FEFF (not preceded by astral) preserved intact.
+        objs.insert(
+            "/a/20".into(),
+            obj(role_id("paragraph"), Some("/a/1"), Some("\u{feff}solo"), &[]),
+        );
+
+        let none = HashSet::new();
+        let doc_id = 900_001;
+        let mut r = Renderer::new(&objs, -7, "/a/1", false, &none).for_doc(doc_id);
+        r.render("/a/1", Ctx::default());
+        let s = decoded(&r.out);
+        let uuid_id = crate::named::id_for_doc(doc_id, uuid_path);
+        assert!(r.named_ids.contains(&uuid_id));
+        assert!(s.starts_with("C-7,1,1,"), "{s}");
+        assert!(s.contains("C-7,-2147483648,1,"), "Qt i32::MIN ID must format cleanly: {s}");
+        // Unsorted attributes must emit in exact COPIED_ATTRIBUTES order: level -> tag -> display -> sort -> valuetext.
+        let p_pos = s.find("C-7,-2147483648,1,").unwrap();
+        let p_slice = &s[p_pos..];
+        let i_level = p_slice.find("5:level1:2").unwrap();
+        let i_tag = p_slice.find("3:tag1:p").unwrap();
+        let i_disp = p_slice.find("7:display5:block").unwrap();
+        let i_sort = p_slice.find("4:sort9:ascending").unwrap();
+        let i_vt = p_slice.find("9:valuetext2:vt").unwrap();
+        assert!(i_level < i_tag && i_tag < i_disp && i_disp < i_sort && i_sort < i_vt, "{p_slice}");
+        // NUL stripped in push_string, astral filler dropped, Polish UTF-8 kept, inherited language pl.
+        assert!(s.contains("T5:ab 😀1;8:language2:pl"), "{s}");
+        assert!(s.contains("T6:zażółć1;8:language2:pl"), "{s}");
+        assert!(s.contains("T5:\u{feff}solo1;8:language2:pl"), "{s}");
+        // Empty UUID link name prepended before empty block via rotate_right.
+        let link_prefix = format!("C-7,{uuid_id},");
+        let l_pos = s.find(&link_prefix).unwrap();
+        let intro_pos = s.find("T5:intro1;8:language2:pl").unwrap();
+        let blk_pos = s.find("C-7,5,").unwrap();
+        assert!(l_pos < intro_pos && intro_pos < blk_pos, "{s}");
+        // Table header list + empty cell flags_at flipped to 0.
+        assert!(s.contains("23:table-columnheadercells6:-7,11;"), "{s}");
+        assert!(s.contains("33:table-columnnumber-presentational1:1"), "{s}");
+        assert!(s.contains("C-7,12,0,"), "empty cell block flag must be cleared: {s}");
+        // Balanced stream check via shape().
+        let (ids, _, _) = shape(&r.out);
+        assert_eq!(ids.len(), r.nodes);
+
+        // prefix_only stops mid-embedded-object text when a child is incomplete without emitting trailing text.
+        let mut p_objs = HashMap::new();
+        let mut root_p = obj(role_id("document web"), None, Some("pre\u{fffc}post"), &["/a/2"]);
+        root_p.done = u32::MAX;
+        root_p.queued = u32::MAX;
+        p_objs.insert("/a/1".into(), root_p);
+        // Incomplete child (done == 0): triggers self.stopped inside embedded split loop.
+        p_objs.insert("/a/2".into(), obj(role_id("paragraph"), Some("/a/1"), Some("x"), &[]));
+        let mut rp = Renderer::new(&p_objs, 7, "/a/1", true, &none);
+        rp.render("/a/1", Ctx::default());
+        assert!(rp.stopped);
+        let sp = decoded(&rp.out);
+        assert!(sp.contains("T3:pre0;"), "{sp}");
+        assert!(!sp.contains("post"), "trailing text after stopped embedded child must not render: {sp}");
+
+        crate::named::release_doc(doc_id);
+        assert_eq!(crate::named::path(uuid_id), None);
+    }
+
+    #[test]
+    fn render_large_10k_document_with_language_completes_cleanly() {
+        let count = 10_000usize;
+        let role_id = |name: &str| ROLE_NAMES.iter().position(|r| *r == name).unwrap() as u32;
+        let mut objs = HashMap::with_capacity(count);
+        let child_paths: Vec<String> = (2..=count).map(|i| format!("/a/{i}")).collect();
+        let mut doc = obj(
+            role_id("document web"),
+            None,
+            None,
+            &child_paths.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        doc.locale = Some("en".into());
+        objs.insert("/a/1".into(), doc);
+        let link_role = role_id("link");
+        let para_role = role_id("paragraph");
+        for (idx, p) in child_paths.into_iter().enumerate() {
+            let mut o = if idx % 5 == 0 {
+                let mut l = obj(link_role, Some("/a/1"), Some("link text"), &[]);
+                l.name = "link text".into();
+                l.attributes.push(("tag".into(), "a".into()));
+                l
+            } else {
+                let mut pr = obj(para_role, Some("/a/1"), Some("paragraph text"), &[]);
+                pr.attributes.push(("tag".into(), "p".into()));
+                pr
+            };
+            o.attributes.push(("display".into(), "block".into()));
+            objs.insert(p, o);
+        }
+
+        let none = HashSet::new();
+        let mut r = Renderer::new(&objs, 7, "/a/1", false, &none);
+        r.render("/a/1", Ctx::default());
+        assert_eq!(r.nodes, count);
+        let (ids, _, deepest) = shape(&r.out);
+        assert_eq!(ids.len(), count);
+        assert_eq!(deepest, 2);
     }
 }
