@@ -6,12 +6,8 @@ somewhere it changes the count.
 	nix develop . -c tests/linux/rig python3 -m pytest -p no:cacheprovider tests/linux/test_nativeHelper.py
 """
 
-import ctypes
-import hashlib
 import logging
 import random
-import shutil
-import subprocess
 from itertools import pairwise
 from pathlib import Path
 
@@ -409,28 +405,64 @@ def test_characterBoundariesReturnFalseWhenIcuFails(tmp_path: Path):
 	assert logged == [(DEBUGWARNING, "ICU character break iterator failed")] * 2
 
 
-def compileUpstreamBeeps(directory: Path) -> ctypes.CDLL:
-	"""nvdaHelper/local/beeps.cpp built unchanged, behind a header that exports it with C linkage
-	instead of the Windows one it includes."""
-	compiler = shutil.which("g++")
-	assert compiler, "the dev shell provides g++"
-	shutil.copy(ROOT / "nvdaHelper" / "local" / "beeps.cpp", directory)
-	(directory / "beeps.h").write_text(
-		'extern "C" int generateBeep(short* buf, const float hz, const int length, '
-		"const int left = 50, const int right = 50);\n",
-	)
-	library = directory / "libbeeps.so"
-	subprocess.run(
-		[compiler, "-O2", "-shared", "-fPIC", "-o", library, directory / "beeps.cpp"],
-		check=True,
-	)
-	native = ctypes.CDLL(str(library)).generateBeep
-	native.restype = ctypes.c_int
-	native.argtypes = (ctypes.c_char_p, ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.c_int)
-	return native
+#: Golden (size, written, sha256[:16]) vectors captured directly from nvdaHelper/local/beeps.cpp.
+GOLDEN_BEEPS: list[tuple[int, int, str]] = [
+	(9200, 9200, "5c925e195bb79979"),
+	(176800, 176800, "f532e558af193770"),
+	(5456, 5456, "32a5bc8a6f96381f"),
+	(176400, 176400, "48c32282b9f22ad5"),
+	(3536, 3536, "38d3c0df31ee0149"),
+	(1768, 1768, "7314b978571ffc72"),
+	(1768, 1768, "0e6bba16887eaaf6"),
+	(1764, 1764, "8dcfe5325e113478"),
+	(531776, 531776, "79acce9eb881ccdc"),
+	(44200, 44200, "5cb19b79517f5792"),
+	(-1200, -1200, "e3b0c44298fc1c14"),
+	(444528, 444528, "714b723de8133ada"),
+	(77292, 77292, "2644b2b6077dd1f2"),
+	(121720, 121720, "e5983059fc3d72b1"),
+	(4608, 4608, "00ed49a263499378"),
+	(188224, 188224, "61a18f3ad54101e6"),
+	(131424, 131424, "60deb228fa71cab6"),
+	(157884, 157884, "7ccd5c564c8c2630"),
+	(255084, 255084, "7156f7ff4d50682d"),
+	(145536, 145536, "64115576de847556"),
+	(168320, 168320, "a0c609fca1566452"),
+	(209216, 209216, "c7d4212139c06ccb"),
+	(142888, 142888, "c3df9ef545893854"),
+	(261792, 261792, "44bd347f0bb3648c"),
+	(197928, 197928, "b3fb04b42a115ea5"),
+	(59800, 59800, "72d3ddf57966649d"),
+	(75708, 75708, "7b889b0300cdd945"),
+	(44384, 44384, "379a697be881d092"),
+	(104784, 104784, "ee41f421d40c7efa"),
+	(140592, 140592, "07627210a4b4ac2a"),
+	(199360, 199360, "70e44508f27f5c17"),
+	(144840, 144840, "4c6c57eab7c1ba9b"),
+	(176760, 176760, "b38c779f47638a4d"),
+	(146200, 146200, "5855407350318245"),
+	(8704, 8704, "f4fbcdc71e41b985"),
+	(252264, 252264, "18ee5c94786db8cf"),
+	(251200, 251200, "dfa3aed305499d79"),
+	(211512, 211512, "255ed4d30796fff0"),
+	(255088, 255088, "2adf7f705fcec6ea"),
+	(110432, 110432, "269dcfef0e2e47bd"),
+	(14120, 14120, "6e8ea3b4de1986fd"),
+	(181560, 181560, "f8865166dcc18af7"),
+	(152940, 152940, "cf6a7867416f5a55"),
+	(151056, 151056, "d7dda104228c5892"),
+	(170232, 170232, "d67a116ce90efb17"),
+	(115020, 115020, "528f52d674050e3b"),
+	(16940, 16940, "322a2f728c15652f"),
+	(12880, 12880, "e42b7297fe8db358"),
+	(168640, 168640, "af1b3d65dcbb2c3b"),
+	(50100, 50100, "a126c90eb9d64cfe"),
+	(248904, 248904, "6139f6ed9e5ad74f"),
+	(30884, 30884, "dddd7ec064914fc6"),
+]
 
 
-def test_beepBufferMatchesUpstreamByteForByte(tmp_path: Path):
+def test_beepBufferMatchesGoldenVectorsByteForByte(tmp_path: Path):
 	cases = [
 		(440, 50, 50, 50),
 		(441, 1000, 100, 0),
@@ -469,16 +501,16 @@ def test_beepBufferMatchesUpstreamByteForByte(tmp_path: Path):
 		""",
 	)
 	done.assertClean()
-	native = compileUpstreamBeeps(tmp_path)
-	for case, (size, written, digest) in zip(cases, done.value, strict=True):
-		assert size == native(None, *case), case
+	for case, (expectedSize, expectedWritten, expectedPrefix), (size, written, digest) in zip(
+		cases, GOLDEN_BEEPS, done.value, strict=True
+	):
+		assert size == expectedSize, case
 		if size <= 0:
+			assert written is None and digest is None, case
 			continue
-		buf = ctypes.create_string_buffer(size)
-		native(buf, *case)
-		assert written == size, case
-		assert digest == hashlib.sha256(buf.raw).hexdigest(), case
-	# 441 Hz is exactly 100 samples a cycle and 1000 ms exactly 441 cycles, and the C++ then adds a
+		assert written == expectedWritten == size, case
+		assert digest.startswith(expectedPrefix), case
+	# 441 Hz is exactly 100 samples a cycle and 1000 ms exactly 441 cycles, and the formula adds a
 	# whole extra cycle.
 	assert done.value[1][0] == (44100 + 100) * 4
 

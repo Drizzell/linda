@@ -8,7 +8,6 @@ from typing import (  # noqa: I001
 )
 
 import textUtils
-import winUser
 import textInfos
 import textInfos.offsets
 import controlTypes
@@ -516,8 +515,7 @@ class CompoundDocument(EditableText, DocumentTreeInterceptor):
 		super().__init__(rootNVDAObject)
 
 	def _get_isAlive(self):
-		root = self.rootNVDAObject
-		return winUser.isWindow(root.windowHandle)
+		return bool(self.rootNVDAObject.windowHandle)
 
 	def __contains__(self, obj):
 		root = self.rootNVDAObject

@@ -8,7 +8,6 @@ from dataclasses import dataclass  # noqa: I001
 import threading
 import time
 import warnings
-import winsound
 from collections import deque
 from collections.abc import Callable, Collection
 from enum import Enum, IntEnum, auto
@@ -19,6 +18,7 @@ import core
 import extensionPoints
 import wx
 from .contextHelp import ContextHelpMixin
+from linuxPlatform import htmlMessage, messageSounds
 from logHandler import log
 
 import gui
@@ -26,8 +26,6 @@ import gui
 from . import guiHelper
 from .dpiScalingHelper import DpiScalingHelperMixinWithoutInit
 from .guiHelper import SIPABCMeta, wxCallOnMain
-
-import sys
 
 _messageBoxCounterLock = threading.Lock()
 _messageBoxCounter = 0
@@ -277,9 +275,9 @@ class DialogType(Enum):
 		"""
 		match self:
 			case self.ERROR:
-				return winsound.MB_ICONHAND
+				return messageSounds.MB_ICONHAND
 			case self.WARNING:
-				return winsound.MB_ICONASTERISK
+				return messageSounds.MB_ICONASTERISK
 			case _:
 				return None
 
@@ -1104,14 +1102,8 @@ class MessageDialog(DpiScalingHelperMixinWithoutInit, ContextHelpMixin, wx.Dialo
 
 	def _playSound(self) -> None:
 		"""Play the sound set for this dialog."""
-		if sys.platform != "win32":
-			if self._soundID is not None:
-				from linuxPlatform import messageSounds
-
-				messageSounds.play(self._soundID)
-			return
 		if self._soundID is not None:
-			winsound.MessageBeep(self._soundID)
+			messageSounds.play(self._soundID)
 
 	def _onActivateEvent(self, evt: wx.ActivateEvent):
 		evt.Skip()
@@ -1244,10 +1236,7 @@ class HtmlMessageDialog(MessageDialog):
 		# its initial content, both of which can fire those events.
 		self._actionHandlers: dict[str, Callable[[], None]] = {}
 		super().__init__(*args, **kwargs)
-		if sys.platform != "win32":
-			from linuxPlatform import htmlMessage
-
-			htmlMessage.addActionButtons(self)
+		htmlMessage.addActionButtons(self)
 		# The WebView (IE backend) consumes Escape natively before JavaScript keydown fires.
 		# Use a wx accelerator table, which is translated before the message reaches the focused
 		# child window, so Escape reliably triggers Close() regardless of what IE does with it.
@@ -1273,27 +1262,14 @@ class HtmlMessageDialog(MessageDialog):
 		return self
 
 	def _createMessageControl(self) -> "wx.html2.WebView":
-		if sys.platform != "win32":
-			from linuxPlatform import htmlMessage
-
-			# wxGTK has no IE backend, so New gave None.
-			control = htmlMessage.createControl(self)
-			control.SetInitialSize(self.scaleSize(self._DEFAULT_WEBVIEW_SIZE))
-			if isinstance(control, htmlMessage.TextMessageControl):
-				return control
-			import wx.html2
-
-			control.EnableContextMenu(False)
-			control.EnableHistory(False)
-			control.Bind(wx.html2.EVT_WEBVIEW_NAVIGATING, self._onNavigating)
+		control = htmlMessage.createControl(self)
+		control.SetInitialSize(self.scaleSize(self._DEFAULT_WEBVIEW_SIZE))
+		if isinstance(control, htmlMessage.TextMessageControl):
 			return control
 		import wx.html2
 
-		control = wx.html2.WebView.New(self, backend=self._webViewBackend)
-		control.SetInitialSize(self.scaleSize(self._DEFAULT_WEBVIEW_SIZE))
 		control.EnableContextMenu(False)
 		control.EnableHistory(False)
-		# Bind before MessageDialog.__init__ sets the initial content, so the first load and navigation are observed.
 		control.Bind(wx.html2.EVT_WEBVIEW_NAVIGATING, self._onNavigating)
 		return control
 
@@ -1315,7 +1291,7 @@ class HtmlMessageDialog(MessageDialog):
 		if url.lower().startswith("data:text/html"):
 			# Edge fires this URL for SetPage; allow it so content loads.
 			return
-		if sys.platform != "win32" and url.lower() == "about:blank":
+		if url.lower() == "about:blank":
 			# WebKitGTK's SetPage.
 			return
 		evt.Veto()

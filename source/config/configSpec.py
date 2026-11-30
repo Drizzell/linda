@@ -7,7 +7,6 @@
 # For full terms and any additional permissions, see the NVDA license file: https://github.com/nvaccess/nvda/blob/master/copying.txt
 
 from io import StringIO  # noqa: I001
-import sys
 from configobj import ConfigObj
 from . import configDefaults
 
@@ -574,27 +573,26 @@ schemaVersion = integer(min=0, default={latestSchemaVersion})
 #: @type: ConfigObj
 confspec = ConfigObj(StringIO(configSpecString), list_values=False, encoding="UTF-8")
 confspec.newlines = "\r\n"
-if sys.platform != "win32":
-	# NVDA's add-on store holds add-ons written for Windows, so Linux asks it for nothing until the
-	# user turns it on; see linuxPlatform.nvdaAddonStore.
-	confspec["addonStore"]["enabled"] = "boolean(default=false)"
-	# Where keys come from: linda-keyd when it admits NVDA and the X display otherwise, or the X
-	# display alone; see linuxPlatform.keys.route.
-	confspec["keyboard"]["keyRoute"] = 'option("auto", "x11", default="auto")'
-	# Swap line (Up/Down) and paragraph (Ctrl+Up/Down) navigation in browse mode / CursorManager.
-	confspec["documentNavigation"]["swapLineAndParagraphNavigation"] = "boolean(default=false)"
-	# Sound themes and per-sound overrides; see linuxPlatform.soundThemes.
-	confspec.merge(
-		ConfigObj(
-			StringIO(
-				"""
+# NVDA's add-on store holds add-ons written for Windows, so Linux asks it for nothing until the
+# user turns it on; see linuxPlatform.nvdaAddonStore.
+confspec["addonStore"]["enabled"] = "boolean(default=false)"
+# Where keys come from: linda-keyd when it admits NVDA and the X display otherwise, or the X
+# display alone; see linuxPlatform.keys.route.
+confspec["keyboard"]["keyRoute"] = 'option("auto", "x11", default="auto")'
+# Swap line (Up/Down) and paragraph (Ctrl+Up/Down) navigation in browse mode / CursorManager.
+confspec["documentNavigation"]["swapLineAndParagraphNavigation"] = "boolean(default=false)"
+# Sound themes and per-sound overrides; see linuxPlatform.soundThemes.
+confspec.merge(
+	ConfigObj(
+		StringIO(
+			"""
 [soundThemes]
 	theme = string(default="onj")
 	[[sounds]]
 		__many__ = string(default="theme")
 """,
-			),
-			list_values=False,
-			encoding="UTF-8",
 		),
-	)
+		list_values=False,
+		encoding="UTF-8",
+	),
+)

@@ -82,7 +82,6 @@
             pywayland
             regex
             requests
-            rpyc
             schedule
             unittest-xml-reporting
             url-normalize
@@ -378,8 +377,6 @@
             # The crates engine/Cargo.lock names, for a Meson build that must not fetch them.
             LINDA_CARGO_VENDOR_DIR = "${cargoVendorDir}";
             LINDA_NVDA_CLDR_DIR = "${nvdaCldr}";
-            # tools/check-upstream-edits compares it with the release upstream's
-            # include/liblouis submodule pins.
             LINDA_LIBLOUIS_VERSION = pkgs.liblouis.version;
 
             # Where tests/linux/bench/run finds the bench once nix build

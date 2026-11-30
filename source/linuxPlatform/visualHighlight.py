@@ -31,9 +31,14 @@ from typing import NamedTuple
 from locationHelper import RectLTRB
 from logHandler import log
 from vision import providerBase
-from winGDI import DashStyleDash, DashStyleDashDot, DashStyleDashDotDot, DashStyleDot
 
 from linuxPlatform import displayServer
+
+DashStyleSolid = 0
+DashStyleDash = 1
+DashStyleDot = 2
+DashStyleDashDot = 3
+DashStyleDashDotDot = 4
 
 #: Seconds the X server has to take the connection and answer, the most a start waits.
 START_TIMEOUT = 2.0
@@ -482,8 +487,5 @@ class XHighlighter:
 			self._overlay.refresh()
 
 	def _outlines(self) -> list[tuple[object, RectLTRB]]:
-		from visionEnhancementProviders.NVDAHighlighter import HighlightWindow
-
-		# It reads the highlighter alone, nothing of the Windows window it is a method of.
-		contextRects = HighlightWindow._getDrawRects(None, self)
+		contextRects = self._getDrawRects()
 		return [(self._ContextStyles[context], rect) for context, rect in contextRects.items()]

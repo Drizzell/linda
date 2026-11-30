@@ -98,7 +98,6 @@ def test_exceptionWithOSError(tmp_path: Path):
 		tmp_path,
 		startLog(tmp_path / "nvda.log")
 		+ """
-		import comtypes
 		import exceptions
 
 		try:
@@ -106,33 +105,19 @@ def test_exceptionWithOSError(tmp_path: Path):
 		except OSError:
 			log.exception("plain OSError")
 		try:
-			raise WindowsError(None, "timed out", None, 1460)
-		except OSError:
-			log.exception("Windows timeout")
-		try:
 			raise exceptions.CallCancelled()
 		except exceptions.CallCancelled:
 			log.exception("cancelled call")
-		try:
-			raise comtypes.COMError(logHandler.E_ACCESSDENIED, "access denied", None)
-		except comtypes.COMError:
-			log.exception("COM access denied")
-		try:
-			raise comtypes.COMError(-2147467259, "unspecified failure", None)
-		except comtypes.COMError:
-			log.exception("COM failure")
 		result = {"log": logText()}
 		""",
 	)
 	done.assertClean(ignoring={"logErrors"})
-	assert done.logErrors == ["ERROR: plain OSError", "ERROR: COM failure"]
+	assert done.logErrors == ["ERROR: plain OSError"]
 	text = done.value["log"]
 	assert re.search(r"^ERROR - .*\nplain OSError\nTraceback", text, re.MULTILINE), text
 	assert "FileNotFoundError: [Errno 2]" in text
-	# Upstream's expected errors are logged below ERROR, as on Windows.
-	assert re.search(r"^DEBUGWARNING - .*\nWindows timeout\n", text, re.MULTILINE), text
+	# Expected errors are logged below ERROR.
 	assert re.search(r"^DEBUGWARNING - .*\ncancelled call\n", text, re.MULTILINE), text
-	assert re.search(r"^DEBUGWARNING - .*\nCOM access denied\n", text, re.MULTILINE), text
 
 
 def test_failingHandlerDoesNotRecurse(tmp_path: Path):

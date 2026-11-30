@@ -9,7 +9,6 @@ LINDA_BOOT_PROBE turns it on and says what follows the sentence:
 	does, and makes this plugin's terminate, which the restart calls, never return.
 - "exitDialog" runs NVDA's exit command, which asks first under upstream's default configuration,
 	says exitDialogSentence once that dialog is open, and waits.
-- "magnifier" runs the magnifier's toggle command and then exits as "exit" does.
 - "progressDialog" shows gui.IndeterminateProgressDialog, as the add-on store and Remote Access do
 	while they wait, looks for the focus among NVDA's windows as reading them does, ends the dialog
 	with its done(), says progressSentence once it is gone, and exits as "exit" does.
@@ -79,7 +78,6 @@ otherModes = (
 	"restart",
 	"restartHangingInTerminate",
 	"exitDialog",
-	"magnifier",
 	"progressDialog",
 	"slowStart",
 	"slowExit",
@@ -142,11 +140,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				lambda: any(isinstance(w, gui.ExitDialog) and w.IsShown() for w in wx.GetTopLevelWindows()),
 				exitDialogSentence,
 			)
-		elif self._mode == "magnifier":
-			import _magnifier.commands
-
-			_magnifier.commands.toggleMagnifier()
-			core.triggerNVDAExit()
 		elif self._mode == "progressDialog":
 			wx.CallAfter(self._progressDialog)
 		elif self._mode in ("hangAtExit", "hangInTerminate", "hangInC"):

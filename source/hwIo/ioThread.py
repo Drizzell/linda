@@ -1,33 +1,29 @@
 # A part of NonVisual Desktop Access (NVDA)
 # This file is covered by the GNU General Public License.
 # See the file COPYING for more details.
-# Copyright (C) 2016-2025 NV Access Limited, Joseph Lee, Babbage B.V., Davy Kager, Bram Duvigneau,
-# Leonard de Ruijter
+# Copyright (C) 2016-2026 NV Access Limited, Joseph Lee, Babbage B.V., Davy Kager, Bram Duvigneau,
+# Leonard de Ruijter, Linda contributors
 
-import ctypes  # noqa: I001
-import ctypes.wintypes
+"""The background I/O thread of hwIo.
+
+Functions are queued weakly to run in order on this thread, and one-shot waitable timers fire on it
+when due. The thread sleeps on a condition until work is queued or the earliest timer falls due.
+"""
+
 import itertools
 import threading
-import winKernel
+import time
 import typing
-from logHandler import log
-from serial.win32 import OVERLAPPED, LPOVERLAPPED
-from extensionPoints.util import AnnotatableWeakref, BoundMethodWeakref
 from inspect import ismethod
-from logHandler import getFormattedStacksForAllThreads
-import winBindings.kernel32
-from utils import _deprecate
 
-
-__getattr__ = _deprecate.handleDeprecations(
-	_deprecate.MovedSymbol("LPOVERLAPPED_COMPLETION_ROUTINE", "winBindings.kernel32"),
-)
-
+from extensionPoints.util import AnnotatableWeakref, BoundMethodWeakref
+from linuxPlatform import NoLinuxImplementation
+from logHandler import getFormattedStacksForAllThreads, log
 
 ApcT = typing.Callable[[int], None]
 ApcIdT = int
 OverlappedStructAddressT = int
-CompletionRoutineT = typing.Callable[[int, int, LPOVERLAPPED], None]
+CompletionRoutineT = typing.Callable[[int, int, typing.Any], None]
 ApcStoreT = dict[
 	ApcIdT,
 	tuple[
@@ -35,56 +31,57 @@ ApcStoreT = dict[
 		ApcIdT,
 	],
 ]
-CompletionRoutineStoreTypeT = dict[
-	OverlappedStructAddressT,
-	tuple[
-		BoundMethodWeakref[CompletionRoutineT] | AnnotatableWeakref[CompletionRoutineT],
-		OVERLAPPED,
-	],
-]
 
 
-def _generateApcParams() -> typing.Generator[ApcIdT]:
-	"""Generator of APC params for internal use.
-	Params generated using this generator are passed to our internal APC to lookup Python functions.
-	A parameter passed to an APC is of type ULONG_PTR, which has a size of 4 bytes.
-	Therefore, we use a counter which starts at 0, counts up to 0xffffffff,
-	wraps back to 0 and continues cycling.
+class WaitableTimer:
+	"""A one-shot timer that runs a function on an IoThread.
+
+	It is armed by IoThread.setWaitableTimer. Arming it again replaces what was pending.
 	"""
-	while True:
-		for param in range(0x100000000):  # noqa: UP028
-			yield param
+
+	def __init__(self) -> None:
+		self._thread: IoThread | None = None
+
+	def cancel(self) -> bool:
+		"""Drop the pending call, if any.
+
+		A call the thread has already taken runs. A call that is due but still waiting for a busy
+		thread is dropped.
+
+		:return: True.
+		"""
+		thread = self._thread
+		if thread is not None:
+			thread._cancelTimer(self)
+		return True
+
+	def close(self) -> None:
+		self.cancel()
 
 
 class IoThread(threading.Thread):
 	"""A thread used for background writes and raw I/O, e.g. for braille displays."""
 
 	exit: bool = False
-	# count's next() is a single C call that no other thread can interrupt, where a generator raises
-	# ValueError in a thread that advances it while another is inside it. What it gives is wrapped to
-	# 32 bits where it is taken, as _generateApcParams describes.
+	# count's next() is a single C call that no other thread can interrupt.
+	# Values are wrapped to 32 bits where taken.
 	_apcParamCounter = itertools.count()
-	#: Store of Python functions to be called as APC.
-	#: This allows us to have a single APC function in the class rather than on
-	#: each instance, which prevents reference cycles.
+	#: Store of Python functions to be called on the I/O thread.
 	_apcStore: ApcStoreT = {}  # noqa: RUF012
-	#: Store of Python functions to be called as Overlapped Completion Routine.
-	#: This allows us to have a single completion routine in the class rather than on
-	#: each instance, which prevents reference cycles.
-	#: Note that we use the address of the OVERLAPPED structure as key in this store,
-	#: eventhough the structure is also stored in the value.
-	#: The OVERLAPPED structure can't be used as key because ctypes does not have OOR (original object return),
-	#: it constructs a new, equivalent object each time you retrieve the contents of a LPOVERLAPPED.
-	_completionRoutineStore: CompletionRoutineStoreTypeT = {}  # noqa: RUF012
 
-	def __init__(self):
+	def __init__(self) -> None:
 		super().__init__(
 			name=f"{self.__class__.__module__}.{self.__class__.__qualname__}",
 			daemon=True,
 		)
+		self._wake = threading.Condition()
+		#: Store keys of functions queued to run, in the order they were queued.
+		self._queued: list[ApcIdT] = []
+		#: For each armed timer, when it falls due on the monotonic clock and its store key.
+		self._timers: dict[WaitableTimer, tuple[float, ApcIdT]] = {}
 
-	@winBindings.kernel32.PAPCFUNC
-	def _internalApc(param: ApcIdT):
+	@staticmethod
+	def _internalApc(param: ApcIdT) -> None:
 		threadinst = threading.current_thread()
 		if not isinstance(threadinst, IoThread):
 			log.error("Internal APC called from unknown thread")
@@ -112,62 +109,21 @@ class IoThread(threading.Thread):
 				exc_info=True,
 			)
 
-	@winBindings.kernel32.LPOVERLAPPED_COMPLETION_ROUTINE
-	def _internalCompletionRoutine(
-		error: int,
-		numberOfBytes: int,
-		overlapped: LPOVERLAPPED,
-	):
-		threadinst = threading.current_thread()
-		if not isinstance(threadinst, IoThread):
-			log.error("Internal APC called from unknown thread")
-			return
-
-		ptr = ctypes.cast(overlapped, ctypes.c_void_p).value
-		(reference, cachedOverlapped) = IoThread._completionRoutineStore.pop(ptr, (None, None))  # noqa: RUF059
-		if reference is None:
-			log.error(
-				f"Internal completion routine called with pointer 0x{ptr:x}, but no such address in store",
-			)
-			return
-
-		function = reference()
-		if not function:
-			log.debugWarning(
-				f"Not executing queued completion routine 0x{ptr:x}:{reference.funcName} because reference died",
-			)
-			return
-
-		try:
-			function(error, numberOfBytes, overlapped)
-		except Exception:
-			log.error(f"Error in overlapped completion routine {function!r}", exc_info=True)  # noqa: G201
-
-	def start(self):
-		super().start()
-		self.handle = winBindings.kernel32.OpenThread(winKernel.THREAD_SET_CONTEXT, False, self.ident)
-
 	def _registerToCallAsApc(
 		self,
 		func: ApcT,
 		param: int = 0,
 	) -> ApcIdT:
-		"""Internal method to store a python function to be called in an Asynchronous Procedure Call (APC).
-		The function and param are saved in a store on the IoThread instance.
-		When our internal APC executes the function, the entry be popped from the store.
-		This method does not queue the APC itself.
-		The saved python function will be weakly referenced,
-		therefore the caller should keep a reference to the python function.
-		@param func: The function to be called in an APC.
-		@param param: The parameter passed to the APC when called.
-		@returns: The internal param to pass to the internal APC.
+		"""Store a python function weakly to be called on this thread.
+
+		:param func: The function to be called.
+		:param param: The parameter passed when called.
+		:returns: The internal param identifying the entry in the store.
 		"""
 		if not self.is_alive():
 			raise RuntimeError("Thread is not running")
 
-		# generate a number to identify the function in the store.
 		internalParam = next(self._apcParamCounter) % 0x100000000
-		# Generate a weak reference to the function
 		reference = BoundMethodWeakref(func) if ismethod(func) else AnnotatableWeakref(func)
 		reference.funcName = repr(func)
 
@@ -178,98 +134,94 @@ class IoThread(threading.Thread):
 		self,
 		func: ApcT,
 		param: int = 0,
-	):
-		"""safely queues a Python function call as an Asynchronous Procedure Call (APC).
-		The function and param are saved in a store on the IoThread instance.
-		When our internal APC executes the function, the entry will be popped from the store.
-		The queued python function will be weakly referenced,
-		therefore the caller should keep a reference to the python function.
-		@param func: The function to be called in an APC.
-		@param param: The parameter passed to the APC when called.
-		"""
+	) -> None:
+		"""Queue func to run on this thread with param, holding func only weakly."""
 		internalParam = self._registerToCallAsApc(func, param)
-		winBindings.kernel32.QueueUserAPC(self._internalApc, self.handle, internalParam)
+		with self._wake:
+			self._queued.append(internalParam)
+			self._wake.notify()
 
 	def setWaitableTimer(
 		self,
-		handle: int | ctypes.wintypes.HANDLE,
+		handle: WaitableTimer,
 		dueTime: int,
 		func: ApcT,
 		param: int = 0,
-	):
-		""" "Safe wrapper around winKernel.setWaitableTimer that uses an internal APC.
-		A weak reference to the function and its param are saved in a store on the IoThread instance.
-		When our internal APC executes the function, the entry will be popped from the store.
-		Note that as the python function is weakly referenced, the caller should
-		keep a reference to the python function.
-		@param handle: A handle to the timer object.
-		@param dueTime: Relative time (in miliseconds).
-		@param func: The function to be executed when the timer elapses.
-		@param param: The parameter passed to the APC when called.
+	) -> None:
+		"""Run func with param on this thread once dueTime milliseconds have passed.
+
+		:param handle: A WaitableTimer; arming it again replaces the call it had pending.
 		"""
+		if not isinstance(handle, WaitableTimer):
+			raise TypeError(f"a Linux waitable timer is a WaitableTimer, not {handle!r}")
 		internalParam = self._registerToCallAsApc(func, param)
-		winKernel.setWaitableTimer(
-			handle,
-			dueTime,
-			completionRoutine=ctypes.cast(self._internalApc, winBindings.kernel32.PTIMERAPCROUTINE),
-			arg=internalParam,
-		)
+		due = time.monotonic() + max(dueTime, 0) / 1000
+		previous = handle._thread
+		if previous is not None and previous is not self:
+			previous._cancelTimer(handle)
+		with self._wake:
+			replaced = self._timers.get(handle)
+			if replaced is not None:
+				IoThread._apcStore.pop(replaced[1], None)
+			self._timers[handle] = (due, internalParam)
+			handle._thread = self
+			self._wake.notify()
 
-	def queueAsCompletionRoutine(
-		self,
-		func: CompletionRoutineT,
-		overlapped: OVERLAPPED,
-	):
-		"""safely queues a Python function call as an overlapped completion routine.
-		A weak reference to the Python function is saved in a store on the IoThread instance
-		When our internal completion routine executes the function, it will be popped from the store.
-		The wrapped python function is weakly referenced, therefore the caller should
-		keep a reference to the python function (not the completion routine itself).
-		@param func: The function to be wrapped in a completion routine.
-		@param overlapped: The overlapped structure
-		@returns: The completion routine.
-		"""
+	def _cancelTimer(self, handle: WaitableTimer) -> None:
+		with self._wake:
+			pending = self._timers.pop(handle, None)
+			if handle._thread is self:
+				handle._thread = None
+		if pending is not None:
+			IoThread._apcStore.pop(pending[1], None)
+
+	def queueAsCompletionRoutine(self, func: CompletionRoutineT, overlapped: typing.Any):
+		raise NoLinuxImplementation("hwIo.ioThread.IoThread.queueAsCompletionRoutine")
+
+	def stop(self, timeout: float | None = None) -> None:
+		"""Stop the thread once it has run every function already queued; pending timers never fire."""
 		if not self.is_alive():
 			raise RuntimeError("Thread is not running")
-
-		addr = ctypes.addressof(overlapped)
-		if addr in self._completionRoutineStore:
-			raise RuntimeError(
-				f"Overlapped structure with address 0x{addr:x} has a completion routine queued already. "
-				"Only one completion routine for one overlapped structure can be queued at a time.",
-			)
-
-		# Generate a weak reference to the function
-		reference = BoundMethodWeakref(func) if ismethod(func) else AnnotatableWeakref(func)
-		reference.funcName = repr(func)
-
-		self._completionRoutineStore[addr] = (reference, overlapped)
-		return self._internalCompletionRoutine
-
-	def stop(self, timeout: float | None = None):
-		if not self.is_alive():
-			raise RuntimeError("Thread is not running")
-		self.exit = True
-		# Wake up the thread. It will exit when it sees exit is True.
-		# We do this by queuing a fake lambda that does nothing.
-		# L{queueAsApc} will ensure that the APC exits early when the thread is about to exit.
-
-		def fakeApc(param):
-			return None
-
-		self.queueAsApc(fakeApc)
+		with self._wake:
+			self.exit = True
+			self._wake.notify()
 		self.join(timeout)
 		self.exit = False
-		winKernel.closeHandle(self.handle)
-		self.handle = None
 
-	def run(self):
-		try:
+	def _takeReady(self) -> list[ApcIdT] | None:
+		"""Wait until something is ready, then take it all; None once the thread is to exit."""
+		with self._wake:
 			while True:
-				winBindings.kernel32.SleepEx(winKernel.INFINITE, True)
+				ready = self._queued
+				self._queued = []
+				now = time.monotonic()
+				due = sorted((when, key, timer) for timer, (when, key) in self._timers.items() if when <= now)
+				for _when, key, timer in due:
+					del self._timers[timer]
+					timer._thread = None
+					ready.append(key)
+				if ready:
+					return ready
 				if self.exit:
-					break
+					return None
+				nextDue = min((when for when, _key in self._timers.values()), default=None)
+				self._wake.wait(None if nextDue is None else nextDue - now)
+
+	def run(self) -> None:
+		try:
+			while (ready := self._takeReady()) is not None:
+				for internalParam in ready:
+					IoThread._internalApc(internalParam)
 		except Exception:
 			log.critical("Exception in IoThread function", exc_info=True)
 			stacks = getFormattedStacksForAllThreads()
 			log.info(f"Listing stacks for Python threads after IoThread crash:\n{stacks}")
+		finally:
+			with self._wake:
+				abandoned = self._queued + [key for _when, key in self._timers.values()]
+				for timer in self._timers:
+					timer._thread = None
+				self._queued = []
+				self._timers.clear()
+			for internalParam in abandoned:
+				IoThread._apcStore.pop(internalParam, None)

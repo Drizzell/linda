@@ -25,7 +25,6 @@ STARTUP_BOUND = 60.0
 #: Seconds for anything that should have happened by now to show.
 SETTLE = 1.0
 ISSUES_URL = "https://github.com/Mudb0y/linda/issues"
-UNAVAILABLE = "Not available on Linux."
 
 GTK = ("gtkFixture", "Fixture window")
 AT_START = ("Fixture window", "Press me button Does nothing Alt plus P")
@@ -324,8 +323,8 @@ def test_settingsLeaveOutWhatLinuxLacks(desktop: DesktopSession):
 	assertExitedCleanly(nvda)
 
 
-#: The global commands of the features Linux lacks.
-HIDDEN_COMMANDS = sorted(
+#: The Windows-only global commands that have been removed from Linda.
+REMOVED_COMMANDS = sorted(
 	[
 		"activateInputCompositionDialog",
 		"activateMagnifierSettingsDialog",
@@ -366,44 +365,25 @@ HIDDEN_COMMANDS = sorted(
 )
 
 
-def test_hiddenCommandsAreBoundToNothingListedNowhereAndSayWhy(tmp_path: Path):
+def test_removedWindowsCommandsAreGoneAndLinuxBrandingHolds(tmp_path: Path):
 	done = harness.runChild(
 		tmp_path,
-		"""
+		f"""
 		import languageHandler
 
 		languageHandler.setLanguage("en")
 		import NVDAHelper  # noqa: F401
 		import globalCommands
 		import keyLabels
-		import platformFeatures
-		import ui
 		from gui import blockAction
 
 		cls = globalCommands.GlobalCommands
-		unavailable = platformFeatures._unavailableScript("x").__code__
-		hidden = sorted(
-			name[len("script_") :]
-			for name, script in vars(cls).items()
-			if name.startswith("script_") and script.__code__ is unavailable
-		)
-		spoken = []
-		ui.message = spoken.append
-		for name in hidden:
-			getattr(globalCommands.commands, f"script_{name}")(None)
-		result = {
-			"hidden": hidden,
-			"described": [name for name in hidden if getattr(cls, f"script_{name}").__doc__],
-			"bound": sorted(
-				gesture
-				for gesture, script in globalCommands.commands._gestureMap.items()
-				if script.__name__[len("script_") :] in hidden
-			),
+		removed = {REMOVED_COMMANDS!r}
+		result = {{
+			"stillPresent": [name for name in removed if hasattr(cls, f"script_{{name}}")],
 			"boundInTheClass": sorted(
-				gesture for gesture, name in vars(cls)["_GlobalCommands__gestures"].items() if name in hidden
+				gesture for gesture, name in vars(cls)["_GlobalCommands__gestures"].items() if name in removed
 			),
-			"spoken": sorted(set(spoken)),
-			"spokenCount": len(spoken),
 			"stillBound": globalCommands.commands._gestureMap["kb:nvda+t"].__name__,
 			"keys": keyLabels.getKeyCombinationLabel("leftWindows+rightWindows+windows+NVDA"),
 			"passNextKey": cls.script_passNextKeyThrough.__doc__,
@@ -411,17 +391,13 @@ def test_hiddenCommandsAreBoundToNothingListedNowhereAndSayWhy(tmp_path: Path):
 			"brailleWindows": cls.script_braille_toggleWindows.__doc__,
 			"brailleWindowsShift": cls.script_braille_toggleWindowsShift.__doc__,
 			"locked": blockAction.Context.WINDOWS_LOCKED.translatedMessage,
-		}
+		}}
 		""",
 	)
 	done.assertClean()
 	assert done.value == {
-		"hidden": HIDDEN_COMMANDS,
-		"described": [],
-		"bound": [],
+		"stillPresent": [],
 		"boundInTheClass": [],
-		"spoken": [UNAVAILABLE],
-		"spokenCount": len(HIDDEN_COMMANDS),
 		"stillBound": "script_title",
 		"keys": "left super+right super+super+Linda",
 		"passNextKey": "The next key that is pressed will not be handled at all by Linda, "
@@ -450,14 +426,10 @@ def filterGestures(desktop: DesktopSession, text: str) -> list[str]:
 	return heard
 
 
-def test_hiddenCommandsAreNotOfferedAndSayWhyWhenStillReached(desktop: DesktopSession, tmp_path: Path):
+def test_removedCommandsAreNotOfferedAndInputHelpUsesLinuxBranding(desktop: DesktopSession, tmp_path: Path):
 	config = tmp_path / "config"
 	config.mkdir()
 	(config / "nvda.ini").write_text(SESSION_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
-	# A gesture a user bound to a command before it was hidden.
-	(config / "gestures.ini").write_text(
-		"[globalCommands.GlobalCommands]\ntoggleMagnifier = kb:f12+shift\n", encoding="utf-8"
-	)
 	nvda = start(desktop, config)
 
 	step(desktop, "Insert+n", "Preferences sub Menu P 1 of 9")
@@ -475,12 +447,11 @@ def test_hiddenCommandsAreNotOfferedAndSayWhyWhenStillReached(desktop: DesktopSe
 		assert shown == ["tree view"], (hidden, shown)
 	step(desktop, "Escape", *AT_START)
 
-	# A hidden command's default key is no longer taken from the application.
+	# A removed command's former default key is no longer taken from the application.
 	mark = desktop.mark()
 	desktop.press("Insert+shift+w")
 	time.sleep(SETTLE)
 	assert desktop.spokenSince(mark) == []
-	step(desktop, "shift+F12", UNAVAILABLE)
 
 	step(desktop, "Insert+1", "input help on…")
 	mark = step(desktop, "Insert+F2", "Linda plus f 2…")

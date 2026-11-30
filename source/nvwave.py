@@ -7,7 +7,6 @@
 """Provides a simple Python interface to playing audio using the Windows Audio Session API (WASAPI), as well as other useful utilities."""
 
 import threading  # noqa: I001
-import sys
 import typing
 from enum import Enum, auto
 from ctypes import (
@@ -19,8 +18,6 @@ from ctypes import (
 	c_char_p,
 	cast,
 )
-from comtypes import HRESULT
-from comtypes.hresult import E_INVALIDARG
 import atexit
 import weakref
 import time
@@ -31,18 +28,18 @@ from logHandler import log, getOnErrorSoundRequested
 import os.path
 import extensionPoints
 import wasapi
+from wasapi import E_INVALIDARG, WAVEFORMATEX as _WAVEFORMATEX
 import core
 import globalVars
-from speech import SpeechSequence
+from speech.types import SpeechSequence
 from speech.commands import BreakCommand
 from synthDriverHandler import pre_synthSpeak
 from utils import _deprecate
-from winBindings.mmeapi import WAVEFORMATEX as _WAVEFORMATEX
 
 __getattr__ = _deprecate.handleDeprecations(
 	_deprecate.MovedSymbol(
 		"WAVEFORMATEX",
-		"winBindings.mmeapi",
+		"wasapi",
 	),
 )
 """Module __getattr__ to handle backward compatibility."""
@@ -91,31 +88,18 @@ def playWaveFile(
 	:param isSpeechWaveFileCommand: whether this wave is played as part of a speech sequence.
 	"""
 	global fileWavePlayer, fileWavePlayerThread
-	if sys.platform != "win32":
-		from linuxPlatform import soundThemes
+	from linuxPlatform import soundThemes
 
-		resolved = soundThemes.resolveWaveFile(fileName)
-		if resolved is None:
-			return
-		fileName = resolved
+	resolved = soundThemes.resolveWaveFile(fileName)
+	if resolved is None:
+		return
+	fileName = resolved
 	f = wave.open(fileName, "r")  # noqa: SIM115
 	if f is None:
 		raise RuntimeError("can not open file %s" % fileName)  # noqa: UP031
-	if sys.platform != "win32":
-		# The loop below tests fileWavePlayer and then reads it again to stop it. Between the two, at
-		# the loop's backward jump, the thread playing the previous file can run and set it to None,
-		# and the stop then raises AttributeError and this file is not played.
-		while (previousPlayer := fileWavePlayer) is not None:
-			previousPlayer.stop()
-	if fileWavePlayer is not None:
-		# There are several race conditions where the background thread might feed
-		# audio after we call stop here in the main thread. Some of these are
-		# difficult to fix with locks because they involve switches between Python
-		# and blocking native code. Just keep calling stop until we know that the
-		# backgroundd thread is done, which means it was successfully stopped. The
-		# background thread sets fileWavePlayer to None when it is done.
-		while fileWavePlayer:
-			fileWavePlayer.stop()
+	# Avoid racing with the background thread setting fileWavePlayer to None between test and stop.
+	while (previousPlayer := fileWavePlayer) is not None:
+		previousPlayer.stop()
 	if not decide_playWaveFile.decide(
 		fileName=fileName,
 		asynchronous=asynchronous,
@@ -246,11 +230,6 @@ class WavePlayer(garbageHandler.TrackedObject):
 		format.nAvgBytesPerSec = samplesPerSec * format.nBlockAlign
 		self._lastActiveTime: float | None = None
 		self._audioDucker = None
-		if wantDucking:
-			import audioDucking
-
-			if audioDucking.isAudioDuckingSupported():
-				self._audioDucker = audioDucking.AudioDucker()
 		self._purpose = purpose
 		if outputDevice == self.DEFAULT_DEVICE_KEY:
 			outputDevice = ""
@@ -554,20 +533,6 @@ fileWavePlayerThread: threading.Thread | None = None
 
 
 def initialize():
-	wasapi.wasPlay_create.restype = c_void_p
-	for func in (
-		wasapi.wasPlay_startup,
-		wasapi.wasPlay_open,
-		wasapi.wasPlay_feed,
-		wasapi.wasPlay_stop,
-		wasapi.wasPlay_sync,
-		wasapi.wasPlay_idle,
-		wasapi.wasPlay_pause,
-		wasapi.wasPlay_resume,
-		wasapi.wasPlay_setChannelVolume,
-		wasapi.wasSilence_init,
-	):
-		func.restype = HRESULT
 	wasapi.wasPlay_startup()
 	getOnErrorSoundRequested().register(playErrorSound)
 

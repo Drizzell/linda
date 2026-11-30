@@ -4,7 +4,6 @@
 # See the file COPYING for more details.
 
 import threading  # noqa: I001
-import sys
 
 import api
 import braille
@@ -15,7 +14,6 @@ import gui
 import inputCore
 import ui
 import wx
-from config import isInstalledCopy
 from keyboardHandler import KeyboardInputGesture, canModifiersPerformAction
 from logHandler import log
 from gui.guiHelper import alwaysCallAfter
@@ -24,12 +22,11 @@ from gui.message import MessageDialog, DefaultButton, ReturnCode, DialogType
 import scriptHandler
 import winUser
 
-from . import configuration, cues, dialogs, serializer, server, urlHandler
+from . import configuration, cues, dialogs, serializer, server
 from .connectionInfo import ConnectionInfo, ConnectionMode
 from .localMachine import LocalMachine
 from .menu import RemoteMenu
 from .protocol import RemoteMessageType, addressToHostPort
-from .secureDesktop import SecureDesktopHandler
 from .session import LeaderSession, FollowerSession
 from .protocol import hostPortToAddress
 from .transport import RelayTransport
@@ -52,7 +49,6 @@ class RemoteClient:
 	followerTransport: RelayTransport | None
 	localControlServer: server.LocalRelayServer | None
 	sendingKeys: bool
-	sdHandler: SecureDesktopHandler | None
 
 	def __init__(
 		self,
@@ -70,35 +66,19 @@ class RemoteClient:
 			self.menu: RemoteMenu | None = RemoteMenu(self)
 		self._connecting = False
 		self._followerConnectFailures: int = 0
-		urlHandler.registerURLHandler()
 		self.leaderTransport = None
 		self.followerTransport = None
 		self.localControlServer = None
 		self.sendingKeys = False
 		self._wasSendingKeysBeforeLock: bool = False
 		self._disconnectConfirmationDialog: MessageDialog | None = None
-		try:
-			# Linux has no secure desktop for a session to follow its user onto.
-			self.sdHandler = SecureDesktopHandler() if sys.platform == "win32" else None
-		except RuntimeError:
-			log.error("Failed to initialise the secure desktop handler.", exc_info=True)  # noqa: G201
-			self.sdHandler = None
-		else:
-			if isRunningOnSecureDesktop():
-				connection = self.sdHandler.initializeSecureDesktop()
-				if connection:
-					self.connectAsFollower(connection)
-					self.followerSession.transport.connectedEvent.wait(
-						self.sdHandler.SD_CONNECT_BLOCK_TIMEOUT,
-					)
 		core.postNvdaStartup.register(self.performAutoconnect)
 		inputCore.decide_handleRawKey.register(self.processKeyInput)
-		if sys.platform != "win32":
-			from linuxPlatform import inputHook
+		from linuxPlatform import inputHook
 
-			# A key the hook blocks reaches no application on Windows; on X only a held keyboard does that.
-			self._takesKeyboard = lambda: self.sendingKeys
-			inputHook.keyboardTakers.append(self._takesKeyboard)
+		# On X only a held keyboard prevents blocked keys from reaching applications.
+		self._takesKeyboard = lambda: self.sendingKeys
+		inputHook.keyboardTakers.append(self._takesKeyboard)
 
 	def performAutoconnect(self):
 		controlServerConfig = configuration.getRemoteConfig()["controlServer"]
@@ -120,8 +100,6 @@ class RemoteClient:
 		self.connect(conInfo)
 
 	def terminate(self):
-		if self.sdHandler is not None:
-			self.sdHandler.terminate()
 		self.disconnect()
 		self.localMachine.terminate()
 		self.localMachine = None
@@ -131,12 +109,9 @@ class RemoteClient:
 		self.localScripts.clear()
 		core.postNvdaStartup.unregister(self.performAutoconnect)
 		inputCore.decide_handleRawKey.unregister(self.processKeyInput)
-		if sys.platform != "win32":
-			from linuxPlatform import inputHook
+		from linuxPlatform import inputHook
 
-			inputHook.keyboardTakers.remove(self._takesKeyboard)
-		if not isInstalledCopy():
-			urlHandler.unregisterURLHandler()
+		inputHook.keyboardTakers.remove(self._takesKeyboard)
 
 	def toggleMute(self):
 		"""Toggle muting of speech and sounds from the remote computer.
@@ -197,14 +172,11 @@ class RemoteClient:
 			ui.delayedMessage(pgettext("remote", "Not connected"))
 			return
 		url = session.getConnectionInfo().getURLToConnect()
-		if sys.platform != "win32":
-			from linuxPlatform import ownGui
+		from linuxPlatform import ownGui
 
-			# On a Wayland display a copy that was not made has already been said to be refused.
-			if not api.copyToClip(str(url)) and ownGui.isWaylandDisplay():
-				return
-		else:
-			api.copyToClip(str(url))
+		# On a Wayland display a copy that was not made has already been said to be refused.
+		if not api.copyToClip(str(url)) and ownGui.isWaylandDisplay():
+			return
 		# Translators: A message indicating that a link has been copied to the clipboard.
 		ui.delayedMessage(_("Copied link"))
 
@@ -317,8 +289,6 @@ class RemoteClient:
 		self.followerSession.close()
 		self.followerSession = None
 		self.followerTransport = None
-		if self.sdHandler is not None:
-			self.sdHandler.followerSession = None
 		if self.menu:
 			self.menu.handleConnected(ConnectionMode.FOLLOWER, False)
 		self._connecting = False
@@ -473,8 +443,6 @@ class RemoteClient:
 			transport=transport,
 			localMachine=self.localMachine,
 		)
-		if self.sdHandler is not None:
-			self.sdHandler.followerSession = self.followerSession
 		self.followerTransport = transport
 		self._followerConnectFailures = 0
 		transport.transportCertificateAuthenticationFailed.register(
@@ -499,11 +467,10 @@ class RemoteClient:
 	@alwaysCallAfter
 	def onDisconnectedAsFollower(self):
 		log.info("Control connector disconnected")
-		if sys.platform != "win32":
-			from linuxPlatform import inputHook
+		from linuxPlatform import inputHook
 
-			# The leaders are gone with the connection, and keys they held would stay down on the X display.
-			inputHook.releaseTypedKeys()
+		# The leaders are gone with the connection, and keys they held would stay down on the X display.
+		inputHook.releaseTypedKeys()
 		if self.menu:
 			self.menu.handleConnected(ConnectionMode.FOLLOWER, False)
 

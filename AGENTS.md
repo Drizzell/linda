@@ -1,44 +1,38 @@
 # AGENTS.md
 
-Guidance for AI coding agents working on **Linda** (NVDA 2026.3.1 ported to Linux).
+Guidance for AI coding agents working on **Linda** (NVDA ported to Linux).
 
 ## Core Rules
 
-1. **Keep upstream NVDA diffs minimal (`tools/check-upstream-edits`).**
-   - Put new Linux code under `source/linuxPlatform/` or `source/NVDAObjects/AtSpi/`.
-   - Any edit to an upstream NVDA Python file must guard Linux-only behavior with `if sys.platform != "win32":` (not `wx.Platform` or other checks, because `tools/check-upstream-edits` evaluates `sys.platform` statically to verify Windows AST parity) and add a matching entry to `tools/upstream-edits.txt`.
-   - Do not place Linux-only tests under `tests/unit/` without registering them; put Linux tests under `tests/linux/`.
-   - Upstream modules replaced via `source/linuxPlatform/finder.py` are tracked in `tools/upstream-forks.txt`.
-   - Always run `nix develop . -c python3 tools/check-upstream-edits` before committing.
-
-2. **Never log user keystrokes.**
+1. **Never log user keystrokes.**
    - Linda's own code must never log keys pressed, key names, key codes, or typed characters at any log level (including debug). NVDA's own speech debug logging is the only exception and is left as upstream has it.
 
-3. **Formatting and linting.**
-   - Follow NVDA's Python style: tabs for indentation, `ruff format` and `ruff check` clean (verified by `tests/linux/test_ruff.py`, line length 110 per `pyproject.toml`).
+2. **Formatting and linting.**
+   - Follow Linda's Python style: tabs for indentation, `ruff format` and `ruff check` clean (verified by `tests/linux/test_ruff.py`, line length 110 per `pyproject.toml`).
 
-4. **Verify changes with tests.**
+3. **Verify changes with tests.**
    - Add regression tests under `tests/linux/` (or Rust unit tests in `engine/crates/vbufengine/`) whenever possible.
 
 ## Repository Layout
 
-- `source/linda.py`: Linux entry point (counterpart to `source/nvda.pyw`).
-- `source/linuxPlatform/`: Linux platform layer — AT-SPI client/handler/roles (`atspi/`), X11/Wayland/kernel key capture (`keys/`), `vbufEngine.py`, `vbufLib.py`, `vbufUpdates.py`, `processes.py`, `inputHook.py`, and upstream module replacements (`replacements/`).
+- `source/linda.py`: Linux entry point.
+- `source/linuxPlatform/`: Linux platform layer — AT-SPI client/handler/roles (`atspi/`), X11/Wayland/kernel key capture (`keys/`), Wine accessibility bridge (`wine/`), `vbufEngine.py`, `vbufLib.py`, `vbufUpdates.py`, `processes.py`, `inputHook.py`.
 - `source/NVDAObjects/AtSpi/`: AT-SPI NVDAObject layer (`__init__.py`, `textInfo.py`, `compoundText.py`, `terminal.py`, `deletion.py`).
+- `source/NVDAObjects/Wine/`: Wine/Proton NVDAObject layer.
 - `source/virtualBuffers/atspi.py`: Browse mode `AtSpiBuffer` and `AtSpiBufferTextInfo`.
 - `engine/crates/vbufengine/`: Rust AT-SPI virtual buffer renderer and watcher (`libbre_vbuf.so` — `engine.rs`, `walk.rs`, `render.rs`, `lib.rs`).
-- `engine/vbuf/`: C++ VBuf storage library (`vbufLinux.cpp`).
+- `engine/vbuf/`: C++ VBuf storage library (`vbufLinux.cpp`, `vbufBase/`, `common/`).
+- `wine/`: Cross-compiled Wine PE bridge and NVDA Controller Client binaries.
 - `linux/`: `linda-keyd` kernel key-capture helper daemon and packaging specs.
-- `tests/linux/`: Sandboxed desktop, browser (Firefox/Chromium), terminal, and Wayland rig tests, plus fixtures in `tests/linux/fixtures/`.
-- `tools/`: `check-upstream-edits`, `upstream-edits.txt`, `upstream-forks.txt`.
+- `tests/linux/`: Sandboxed desktop, browser (Firefox/Chromium), terminal, Wine, and Wayland rig tests, plus fixtures in `tests/linux/fixtures/`.
+- `tools/`: Build and packaging helpers (`build-artifacts`, `cargo-libraries`, `install-tree`).
 
 ## Build and Test Commands
 
 All tests run inside a sandboxed rig (`tests/linux/rig`) so they do not disturb the host desktop or screen reader.
 
-### Upstream-edit and Lint Checks
+### Lint Checks
 ```bash
-nix develop . -c python3 tools/check-upstream-edits
 nix develop . -c tests/linux/rig python3 -m pytest -q tests/linux/test_ruff.py
 ```
 

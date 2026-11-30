@@ -11,12 +11,11 @@ NVDA scripts or GUI call the L{recognizeNavigatorObject} function with the recog
 """
 
 import ctypes  # noqa: I001
-import sys
 from typing import TYPE_CHECKING
 import api
 import ui
-import screenBitmap
-import NVDAObjects.window
+from linuxPlatform import screenBitmap
+import NVDAObjects
 from NVDAObjects.behaviors import LiveText
 import controlTypes
 import browseMode
@@ -35,35 +34,13 @@ if TYPE_CHECKING:
 	import inputCore
 
 
-def _isScreenCurtainActive() -> bool:
-	if sys.platform != "win32":
-		# Whether a curtain is in the way of capture, which is what every caller here asks. Linux's
-		# blacks out what the monitors are sent, not what X gives a program that reads the screen.
-		return False
-	from screenCurtain import screenCurtain
-
-	return screenCurtain is not None and screenCurtain.enabled
+def _shouldBlockScreenCurtainEnable(focusObj: NVDAObjects.NVDAObject) -> bool:
+	"""Return whether enabling Screen Curtain should be blocked for an active recognition result."""
+	# Capture reads the screen as X has it even with the gamma curtain on.
+	return False
 
 
-def _isMagnifierActive() -> bool:
-	import _magnifier
-
-	return _magnifier.isActive()
-
-
-def _shouldUseWgcCapture() -> bool:
-	return _isScreenCurtainActive() or (_isMagnifierActive() and _isWgcCaptureSupported())
-
-
-def _isWgcCaptureSupported() -> bool:
-	if sys.platform != "win32":
-		return False
-	from . import _wgcCapture
-
-	return _wgcCapture.isSupported()
-
-
-def _captureWithGdi(imageInfo: RecogImageInfo) -> ctypes.Array:
+def _captureImage(imageInfo: RecogImageInfo) -> ctypes.Array:
 	sb = screenBitmap.ScreenBitmap(imageInfo.recogWidth, imageInfo.recogHeight)
 	return sb.captureImage(
 		imageInfo.screenLeft,
@@ -73,36 +50,7 @@ def _captureWithGdi(imageInfo: RecogImageInfo) -> ctypes.Array:
 	)
 
 
-def _captureWithWgc(imageInfo: RecogImageInfo) -> ctypes.Array:
-	from . import _wgcCapture
-
-	return _wgcCapture.captureImage(imageInfo)
-
-
-def _shouldBlockScreenCurtainEnable(focusObj: NVDAObjects.NVDAObject) -> bool:
-	"""Return whether enabling Screen Curtain should be blocked for an active recognition result."""
-	if sys.platform != "win32":
-		# Capture reads the screen as X has it with the curtain on.
-		return False
-	return (
-		isinstance(focusObj, RefreshableRecogResultNVDAObject)
-		and focusObj.recognizer.allowAutoRefresh
-		and not _isWgcCaptureSupported()
-	)
-
-
-def _captureImage(imageInfo: RecogImageInfo) -> ctypes.Array:
-	if _shouldUseWgcCapture():
-		try:
-			return _captureWithWgc(imageInfo)
-		except RuntimeError:
-			if _isScreenCurtainActive():
-				raise
-			log.debugWarning("Windows Graphics Capture failed; falling back to GDI.", exc_info=True)
-	return _captureWithGdi(imageInfo)
-
-
-class RecogResultNVDAObject(cursorManager.CursorManager, NVDAObjects.window.Window):
+class RecogResultNVDAObject(cursorManager.CursorManager, NVDAObjects.NVDAObject):
 	"""Fake NVDAObject used to present a recognition result in a cursor manager.
 	This allows the user to read the result with cursor keys, etc.
 	Pressing enter will activate (e.g. click) the text at the cursor.
@@ -116,11 +64,12 @@ class RecogResultNVDAObject(cursorManager.CursorManager, NVDAObjects.window.Wind
 
 	def __init__(self, result=None, obj=None):
 		self.parent = parent = api.getFocusObject()
+		self.processID = parent.processID
 		self._shouldSayAllOnFirstFocus = False
 		self.result = result
 		if result:
 			self._selection = self.makeTextInfo(textInfos.POSITION_FIRST)
-		super().__init__(windowHandle=parent.windowHandle)
+		super().__init__()
 
 	def makeTextInfo(self, position):
 		# Maintain our own fake selection/caret.
@@ -327,16 +276,6 @@ def recognizeNavigatorObject(recognizer: ContentRecognizer):
 		imgInfo = RecogImageInfo.createFromRecognizer(left, top, width, height, recognizer)
 	except ValueError:
 		ui.message(notVisibleMsg)
-		return
-	if _isScreenCurtainActive() and not _isWgcCaptureSupported():
-		ui.message(
-			_(
-				# Translators: Reported when content recognition (e.g. OCR) is attempted while Screen Curtain
-				# is enabled, but the system does not support the required screen capture API.
-				"Content recognition is unavailable while Screen Curtain is enabled on this system. "
-				"Please disable Screen Curtain and try again.",
-			),
-		)
 		return
 	if _activeRecog:
 		_activeRecog.recognizer.cancel()

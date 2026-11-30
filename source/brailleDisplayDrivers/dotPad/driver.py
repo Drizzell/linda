@@ -5,6 +5,7 @@
 
 
 import struct  # noqa: I001
+import time
 import functools
 import operator
 import enum
@@ -15,7 +16,6 @@ import braille
 import braille.display
 import braille.display.driver
 import braille.display.gesture
-import winBindings.kernel32
 import hwIo
 import bdDetect
 from logHandler import log
@@ -157,7 +157,7 @@ class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver):
 				if response is not None and response.cmd == rspCmd and response.dest == dest:
 					break
 				if x > 0:
-					winBindings.kernel32.SleepEx(50, True)
+					time.sleep(0.05)
 			else:
 				raise RuntimeError(f"No response to {cmd.name}")
 			return response.data

@@ -8,7 +8,6 @@
 as well as the associated TextInfo class."""
 
 import time  # noqa: I001
-import sys
 import typing
 from typing import (  # noqa: UP035
 	Dict,  # noqa: F401
@@ -23,7 +22,6 @@ from annotation import (
 from logHandler import log
 import review
 import eventHandler
-from displayModel import DisplayModelTextInfo
 import baseObject
 import documentBase
 import speech
@@ -281,18 +279,12 @@ class NVDAObject(
 		@returns: a generator
 		@rtype: generator
 		"""
-		if sys.platform != "win32":
-			# Linux has no window handles; objects are either bridged Wine windows or AT-SPI accessibles.
-			import NVDAObjects.Wine
+		import NVDAObjects.Wine
 
-			yield NVDAObjects.Wine.WineObject
-			import NVDAObjects.AtSpi
+		yield NVDAObjects.Wine.WineObject
+		import NVDAObjects.AtSpi
 
-			yield NVDAObjects.AtSpi.AtSpi
-			return
-		import NVDAObjects.window
-
-		yield NVDAObjects.window.Window
+		yield NVDAObjects.AtSpi.AtSpi
 
 	@classmethod
 	def kwargsFromSuper(cls, kwargs, relation=None):
@@ -1445,16 +1437,6 @@ class NVDAObject(
 			ti = parent.treeInterceptor
 			if ti and self in ti and ti.rootNVDAObject == parent:
 				return ti.makeTextInfo(self)
-			if issubclass(parent.TextInfo, DisplayModelTextInfo):
-				try:
-					return parent.makeTextInfo(api.getReviewPosition().pointAtStart)
-				except (NotImplementedError, LookupError):
-					pass
-				try:
-					return parent.makeTextInfo(self)
-				except (NotImplementedError, RuntimeError):
-					pass
-				return parent.makeTextInfo(textInfos.POSITION_FIRST)
 			parent = parent.simpleParent
 
 	def _get_basicText(self):

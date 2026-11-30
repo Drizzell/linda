@@ -25,8 +25,6 @@ from autoSettingsUtils.driverSetting import BooleanDriverSetting, DriverSetting,
 from autoSettingsUtils.utils import StringParameterInfo
 
 from abc import abstractmethod
-import os
-import sys
 
 if TYPE_CHECKING:
 	from speech.commands import SynthCommand
@@ -464,9 +462,6 @@ def getSynthList() -> list[tuple[str, str]]:
 	for loader, name, isPkg in pkgutil.iter_modules(synthDrivers.__path__):
 		if name.startswith("_"):
 			continue
-		if sys.platform != "win32" and name in _windowsOnlySynthDrivers and loader.path == _builtInDriversDir:
-			log.debugWarning(f"Skipping synthesizer {name}, which runs only on Windows")
-			continue
 		try:
 			synth = _getSynthDriver(name)
 		except:  # noqa: E722 # Legacy bare except
@@ -494,31 +489,25 @@ def getSynth() -> SynthDriver | None:
 
 def getSynthInstance(name: str, asDefault: bool = False):
 	synthClass = _getSynthDriver(name)
-	newSynth = synthClass.__new__(synthClass)
-	try:
-		newSynth.__init__()
-	except BaseException:
-		# As for a braille display: a synth that failed to start must not have its settings saved.
-		newSynth._unregisterConfigSaveAction()
-		raise
-	if asDefault and newSynth.name == "oneCore":
-		# Will raise an exception if oneCore does not support the system language
-		newSynth._getDefaultVoice(pickAny=False)
+	if isinstance(synthClass, type):
+		newSynth = synthClass.__new__(synthClass)
+		try:
+			newSynth.__init__()
+		except BaseException:
+			# As for a braille display: a synth that failed to start must not have its settings saved.
+			newSynth._unregisterConfigSaveAction()
+			raise
+	else:
+		newSynth = synthClass()
 	newSynth.initSettings()
 	return newSynth
 
 
 # The synthDrivers that should be used by default.
-# The first that successfully initializes will be used when config is set to auto (I.e. new installs of NVDA).
-defaultSynthPriorityList = ["oneCore", "espeak", "silence"]
-if sys.platform != "win32":
-	# oneCore is Windows only. Silence must not come first: auto would save it as the user's choice, and
-	# eSpeak would never take over once it loads. As a fallback it leaves the configuration on auto.
-	defaultSynthPriorityList = ["espeak", "silence"]
-	#: Left out of getSynthList, where each would otherwise log an error for failing to import. Only NVDA's
-	#: own copies are left out: an add-on driver of the same name comes first in the search path and may work.
-	_windowsOnlySynthDrivers = frozenset({"mssp", "oneCore", "sapi4_32", "sapi5", "sapi5_32"})
-	_builtInDriversDir = os.path.abspath(os.path.dirname(synthDrivers.__file__))
+# The first that successfully initializes will be used when config is set to auto.
+# Silence must not come first: auto would save it as the user's choice, and eSpeak would never
+# take over once it loads. As a fallback it leaves the configuration on auto.
+defaultSynthPriorityList = ["espeak", "silence"]
 
 
 def setSynth(name: str | None, isFallback: bool = False, *, _leftToTry: list[str] | None = None) -> bool:

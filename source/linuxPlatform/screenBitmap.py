@@ -75,3 +75,8 @@ class ScreenBitmap:
 				pixels.append(RGBQuad(blue, green, red))
 			rows.append(pixels)
 		return rows
+
+
+def rgbPixelBrightness(p: RGBQuad) -> int:
+	"""Convert an RGBQuad pixel into one grey-scale brightness value."""
+	return int((0.3 * p.rgbBlue) + (0.59 * p.rgbGreen) + (0.11 * p.rgbRed))

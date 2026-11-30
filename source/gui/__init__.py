@@ -6,41 +6,43 @@
 
 from collections.abc import Callable  # noqa: I001
 import os
+from typing import Any
 import warnings
 import wx
 import wx.adv
 import wx.lib.agw.persist
 
-import winBindings.kernel32
+from . import blockAction
+from . import contextHelp  # noqa: F401
+import buildVersion
+import config
+import core
+from documentationUtils import displayLicense, getDocFilePath, reportNoDocumentation
 import globalVars
+from linuxPlatform.files import startfile
+from logHandler import log
+import NVDAState
+import queueHandler
+import speech
+import speechViewer
 import tones
 import ui
-from documentationUtils import getDocFilePath, displayLicense, reportNoDocumentation
-from logHandler import log
-import config
-import buildVersion
 import versionInfo
-import speech
-import queueHandler
-import core
-from typing import Any
-import systemUtils
+from . import logViewer
 from .message import (
 	Button,
+	MessageDialog,
 	Payload,
+	displayDialogAsModal,
 	# messageBox is accessed through `gui.messageBox` as opposed to `gui.message.messageBox` throughout NVDA,
 	# be cautious when removing
 	messageBox,
-	MessageDialog,
-	displayDialogAsModal,
 )
-from . import blockAction
 from .speechDict import (
 	DefaultDictionaryDialog,
-	VoiceDictionaryDialog,
 	TemporaryDictionaryDialog,
+	VoiceDictionaryDialog,
 )
-from .nvdaControls import _ContinueCancelDialog
 
 # ExitDialog is accessed through `import gui.ExitDialog` as opposed to `gui.exit.ExitDialog`.
 # Be careful when removing, and only do in a compatibility breaking release.
@@ -54,9 +56,7 @@ from .settingsDialogs import (
 	BrowseModePanel,
 	DocumentFormattingPanel,
 	GeneralSettingsPanel,
-	InputCompositionPanel,
 	KeyboardSettingsPanel,
-	MagnifierPanel,
 	MouseSettingsPanel,
 	MultiCategorySettingsDialog,
 	NVDASettingsDialog,
@@ -68,27 +68,17 @@ from .settingsDialogs import (
 	SpeechSettingsPanel,
 	SpeechSymbolsDialog,
 	SynthesizerSelectionDialog,
-	TouchInteractionPanel,
-	UwpOcrPanel,
 	VisionSettingsPanel,
 )
 from .startupDialogs import WelcomeDialog
 from .inputGestures import InputGesturesDialog
-from . import logViewer
-import speechViewer
-import winUser
+
+# Imported after settingsDialogs and startupDialogs because ownGui imports settingsDialogs
+# and api imports NVDAObjects/braille which import gui.
 import api
-import NVDAState
-import platformFeatures
-from platformFeatures import Feature
+from linuxPlatform import branding, nvdaAddonStore, ownGui, speakService
 
-import sys
-from linuxPlatform.windowsOnly import startfile
-
-if sys.platform != "win32":
-	from linuxPlatform import ownGui
-
-	ownGui.install()
+ownGui.install()
 
 
 if NVDAState._allowDeprecatedAPI():
@@ -101,15 +91,9 @@ if NVDAState._allowDeprecatedAPI():
 		wx.CallAfter(mainFrame.onExitCommand, None)
 
 
-try:
-	import updateCheck
-except RuntimeError:
-	updateCheck = None
-
 ### Constants
-if sys.platform != "win32":
-	#: Whether the NVDA menu is showing; Windows asks the thread's menu mode instead.
-	_isNvdaMenuOpen = False
+#: Whether the NVDA menu is showing.
+_isNvdaMenuOpen = False
 
 NVDA_PATH = globalVars.appDir
 ICON_PATH = os.path.join(NVDA_PATH, "images", "nvda.ico")
@@ -169,17 +153,6 @@ class MainFrame(wx.Frame):
 		#: The focus ancestors before the last popup or C{None} if unknown.
 		#: @type: list of L{NVDAObject}
 		self.prevFocusAncestors = None
-		# If NVDA has the uiAccess privilege, it can always set the foreground window.
-		if not systemUtils.hasUiAccess():
-			# This makes Windows return to the previous foreground window and also seems to allow NVDA to be brought to the foreground.
-			self.Show()
-			self.Hide()
-			if winUser.isWindowVisible(self.Handle):
-				# HACK: Work around a wx bug where Hide() doesn't actually hide the window,
-				# but IsShown() returns False and Hide() again doesn't fix it.
-				# This seems to happen if the call takes too long.
-				self.Show()
-				self.Hide()
 
 	def prePopup(self):
 		"""Prepare for a popup.
@@ -197,14 +170,6 @@ class MainFrame(wx.Frame):
 		if focus.processID != globalVars.appPid or getattr(focus, "isPrevFocusOnNvdaPopup", False):
 			self.prevFocus = focus
 			self.prevFocusAncestors = api.getFocusAncestors()
-		if sys.platform != "win32":
-			# Windows' foreground window has no counterpart for this process to ask about or take: only
-			# AT-SPI can tell which application is in the foreground, and on GTK raising this hidden frame
-			# would show it.
-			return
-		if winUser.getWindowThreadProcessID(winUser.getForegroundWindow())[0] != globalVars.appPid:
-			# This process is not the foreground process, so bring it to the foreground.
-			self.Raise()
 
 	def postPopup(self):
 		"""Clean up after a popup dialog or menu.
@@ -212,29 +177,14 @@ class MainFrame(wx.Frame):
 		"""
 		self.prevFocus = None
 		self.prevFocusAncestors = None
-		if sys.platform != "win32":
-			# The window manager gives focus back to the window that had it before the popup.
-			from linuxPlatform.wine import arbitrator as wineArbitrator
+		# The window manager gives focus back to the window that had it before the popup.
+		from linuxPlatform.wine import arbitrator as wineArbitrator
 
-			wineArbitrator.onOwnGuiPopupClosed()
-			return
-		if not winUser.isWindowVisible(winUser.getForegroundWindow()):
-			# The current foreground window is invisible, so we want to return to the previous foreground window.
-			# Showing and hiding our main window seems to achieve this.
-			self.Show()
-			self.Hide()
+		wineArbitrator.onOwnGuiPopupClosed()
 
 	def showGui(self):
-		if sys.platform != "win32":
-			# X has no pointer warp that a keyboard user needs here, and Wayland none at all: the menu
-			# takes the keyboard wherever it pops up.
-			ownGui.whenNvdaKeysReleased(lambda: self.sysTrayIcon.onActivate(None))
-			return
-		# The menu pops up at the location of the mouse, which means it pops up at an unpredictable location.
-		# Therefore, move the mouse to the center of the screen so that the menu will always pop up there.
-		location = api.getDesktopObject().location
-		winUser.setCursorPos(*location.center)
-		self.sysTrayIcon.onActivate(None)
+		# The menu takes the keyboard wherever it pops up.
+		ownGui.whenNvdaKeysReleased(lambda: self.sysTrayIcon.onActivate(None))
 
 	def onRevertToSavedConfigurationCommand(self, evt):
 		queueHandler.queueFunction(queueHandler.eventQueue, core.resetConfiguration)
@@ -331,32 +281,6 @@ class MainFrame(wx.Frame):
 	def onTemporaryDictionaryCommand(self, evt):
 		self.popupSettingsDialog(TemporaryDictionaryDialog)
 
-	@blockAction.when(blockAction.Context.SECURE_MODE)
-	def onExecuteUpdateCommand(self, evt):
-		if updateCheck and updateCheck.isPendingUpdate():
-			destPath, version, apiVersion, backCompatToAPIVersion = updateCheck.getPendingUpdate()
-			from addonHandler import getIncompatibleAddons
-
-			if any(getIncompatibleAddons(apiVersion, backCompatToAPIVersion)):
-				confirmUpdateDialog = updateCheck.UpdateAskInstallDialog(
-					parent=mainFrame,
-					destPath=destPath,
-					version=version,
-					apiVersion=apiVersion,
-					backCompatTo=backCompatToAPIVersion,
-				)
-				runScriptModalDialog(confirmUpdateDialog, confirmUpdateDialog.callback)
-			else:
-				updateCheck.executePendingUpdate()
-
-	def evaluateUpdatePendingUpdateMenuItemCommand(self):
-		log.warning(
-			"MainFrame.evaluateUpdatePendingUpdateMenuItemCommand is deprecated. "
-			"Use SysTrayIcon.evaluateUpdatePendingUpdateMenuItemCommand instead.",
-			stack_info=True,
-		)
-		self.sysTrayIcon.evaluateUpdatePendingUpdateMenuItemCommand()
-
 	@blockAction.when(blockAction.Context.MODAL_DIALOG_OPEN)
 	def onExitCommand(self, evt):
 		if config.conf["general"]["askToExit"]:
@@ -402,14 +326,8 @@ class MainFrame(wx.Frame):
 	def onMouseSettingsCommand(self, evt):
 		self.popupSettingsDialog(NVDASettingsDialog, MouseSettingsPanel)
 
-	def onTouchInteractionCommand(self, evt):
-		self.popupSettingsDialog(NVDASettingsDialog, TouchInteractionPanel)
-
 	def onReviewCursorCommand(self, evt):
 		self.popupSettingsDialog(NVDASettingsDialog, ReviewCursorPanel)
-
-	def onInputCompositionCommand(self, evt):
-		self.popupSettingsDialog(NVDASettingsDialog, InputCompositionPanel)
 
 	def onObjectPresentationCommand(self, evt):
 		self.popupSettingsDialog(NVDASettingsDialog, ObjectPresentationPanel)
@@ -423,9 +341,6 @@ class MainFrame(wx.Frame):
 	@blockAction.when(blockAction.Context.SECURE_MODE)
 	def onAddonStoreSettingsCommand(self, evt: wx.CommandEvent):
 		self.popupSettingsDialog(NVDASettingsDialog, AddonStorePanel)
-
-	def onUwpOcrCommand(self, evt):
-		self.popupSettingsDialog(NVDASettingsDialog, UwpOcrPanel)
 
 	@blockAction.when(blockAction.Context.SECURE_MODE)
 	def onRemoteAccessSettingsCommand(self, evt):
@@ -443,18 +358,12 @@ class MainFrame(wx.Frame):
 	def onInputGesturesCommand(self, evt):
 		self.popupSettingsDialog(InputGesturesDialog)
 
-	def onMagnifierSettingsCommand(self, evt: wx.CommandEvent):
-		self.popupSettingsDialog(NVDASettingsDialog, MagnifierPanel)
-
 	@staticmethod
 	def _copyVersionToClipboard(p: Payload):
 		versionStr = f"{versionInfo.version} ({versionInfo.version_detailed})"
-		if sys.platform != "win32":
-			# On a Wayland display a copy that was not made has already been said to be refused.
-			if not api.copyToClip(versionStr) and ownGui.isWaylandDisplay():
-				return
-		else:
-			api.copyToClip(versionStr)
+		# On a Wayland display a copy that was not made has already been said to be refused.
+		if not api.copyToClip(versionStr) and ownGui.isWaylandDisplay():
+			return
 		# Translators: A message when the version number is copied to clipboard
 		# from the about dialog
 		ui.message(_("Copied to clipboard"))
@@ -474,10 +383,6 @@ class MainFrame(wx.Frame):
 			button = next(c for c in aboutDialog.GetChildren() if c.GetId() == copyButton.id)
 			button.Disable()
 		aboutDialog.Show()
-
-	@blockAction.when(blockAction.Context.SECURE_MODE)
-	def onCheckForUpdateCommand(self, evt):
-		updateCheck.UpdateChecker().check()
 
 	def onViewLogCommand(self, evt):
 		logViewer.activate()
@@ -565,114 +470,6 @@ class MainFrame(wx.Frame):
 		globalPluginHandler.reloadGlobalPlugins()
 		NVDAObject.clearDynamicClassCache()
 
-	@blockAction.when(
-		blockAction.Context.SECURE_MODE,
-		blockAction.Context.MODAL_DIALOG_OPEN,
-	)
-	def onCreatePortableCopyCommand(self, evt):
-		self.prePopup()
-		from . import installerGui
-
-		d = installerGui.PortableCreaterDialog(mainFrame)
-		d.Show()
-		self.postPopup()
-
-	@blockAction.when(
-		blockAction.Context.SECURE_MODE,
-		blockAction.Context.MODAL_DIALOG_OPEN,
-	)
-	def onInstallCommand(self, evt):
-		from . import installerGui
-
-		installerGui.showInstallGui()
-
-	_CRFT_INTRO_MESSAGE: str = _(
-		# Translators: Explain the System Accessibility Repair Tool to users before running
-		"Welcome to the System Accessibility Repair Tool.\n\n"
-		"Installing and uninstalling programs, as well as other events, can damage accessibility entries in the "
-		"Windows registry. This can cause previously accessible elements to be presented incorrectly, "
-		'or can cause "unknown" or "pane" to be spoken or brailled in some applications or Windows components, '
-		"instead of the content you were expecting.\n\n"
-		"This tool attempts to fix such common problems. "
-		"Note that the tool must access the system registry, which requires administrative privileges.\n\n"
-		"Press Continue to run the tool now.",
-	)
-	"""
-	Contains the intro dialog contents for the System Accessibility Repair Tool.
-	Used by `gui.MainFrame.onRunCOMRegistrationFixesCommand`.
-	"""
-
-	@blockAction.when(
-		blockAction.Context.SECURE_MODE,
-		blockAction.Context.MODAL_DIALOG_OPEN,
-	)
-	def onRunCOMRegistrationFixesCommand(self, evt: wx.CommandEvent) -> None:
-		"""Manages the interactive running of the System Accessibility Repair Tool.
-		Shows a dialog to the user, giving an overview of what is going to happen.
-		If the user chooses to continue: runs the tool, and displays a completion dialog.
-		Cancels the run attempt if the user fails or declines the UAC prompt.
-		"""
-		# Translators: The title of various dialogs displayed when using the System Accessibility Repair Tool
-		genericTitle: str = _("System Accessibility Repair Tool")
-		introDialog = _ContinueCancelDialog(
-			self,
-			genericTitle,
-			self._CRFT_INTRO_MESSAGE,
-			helpId="RunCOMRegistrationFixingTool",
-		)
-		response: int = introDialog.ShowModal()
-		if response != wx.OK:
-			log.debug("Run of System Accessibility Repair Tool canceled before UAC.")
-			return
-		progressDialog = IndeterminateProgressDialog(
-			mainFrame,
-			genericTitle,
-			# Translators: The message displayed while NVDA is running the System Accessibility Repair Tool
-			_("Please wait while NVDA attempts to repair your system's accessibility registrations..."),
-		)
-		error: str | None = None
-		try:
-			systemUtils.execElevated(config.SLAVE_FILENAME, ["fixCOMRegistrations"])
-		except OSError as e:
-			# 1223 is "The operation was canceled by the user."
-			if e.winerror == 1223:
-				# Same as if the user selected "no" in the initial dialog.
-				log.debug("Run of System Accessibility Repair Tool canceled during UAC.")
-				return
-			else:
-				log.error("Could not execute fixCOMRegistrations command", exc_info=True)  # noqa: G201
-				error = e  # Hold for later display to the user
-				return  # Safe because of finally block
-		except Exception:
-			log.error("Could not execute fixCOMRegistrations command", exc_info=True)  # noqa: G201
-			return  # Safe because of finally block
-		finally:  # Clean up the progress dialog, and display any important error to the user before returning
-			progressDialog.done()
-			del progressDialog
-			self.postPopup()
-			# If there was a Windows error, inform the user because it may have support value
-			if error is not None:
-				messageBox(
-					_(
-						# Translators: message shown to the user on System Accessibility Repair fail
-						"The System Accessibility Repair Tool was unsuccessful. This Windows "
-						"error may provide more information.\n{error}",
-					).format(error=error),
-					# Translators: The title of a System Accessibility Repair Tool dialog, when the tool has failed
-					_("System Accessibility Repair Failed"),
-					wx.OK,
-				)
-		# Display success dialog if there were no errors
-		messageBox(
-			_(
-				# Translators: Message shown when the System Accessibility Repair Tool completes.
-				"The System Accessibility Repair Tool has completed successfully.\n"
-				"It is highly recommended that you restart your computer now, to make sure the changes take full effect.",
-			),
-			genericTitle,
-			wx.OK,
-		)
-
 	@blockAction.when(blockAction.Context.MODAL_DIALOG_OPEN)
 	def onConfigProfilesCommand(self, evt):
 		self.prePopup()
@@ -737,39 +534,22 @@ class SysTrayIcon(wx.adv.TaskBarIcon):
 			self.menu_tools_toggleBrailleViewer.Check(brailleViewer.isBrailleViewerActive())
 			brailleViewer.postBrailleViewerToolToggledAction.register(frame.onBrailleViewerChangedState)
 
-		if not config.isAppX and NVDAState.shouldWriteToDisk():
+		if NVDAState.shouldWriteToDisk():
 			# Translators: The label of a menu item to open the Add-on store
 			item = menu_tools.Append(wx.ID_ANY, _("&Add-on store..."))
 			self.Bind(wx.EVT_MENU, frame.onAddonStoreCommand, item)
-			if sys.platform != "win32":
-				from linuxPlatform import nvdaAddonStore
+			# The window's name says whether NVDA's store is in it, which the user can change.
+			item.SetItemLabel(nvdaAddonStore.menuLabel())
+			self.menu_tools_addonStore = item
 
-				# The window's name says whether NVDA's store is in it, which the user can change.
-				item.SetItemLabel(nvdaAddonStore.menuLabel())
-				self.menu_tools_addonStore = item
-
-		if not globalVars.appArgs.secure and not config.isAppX:
+		if not globalVars.appArgs.secure:
 			# Translators: The label for the menu item to open NVDA Python Console.
 			item = menu_tools.Append(wx.ID_ANY, _("&Python console"))
 			self.Bind(wx.EVT_MENU, frame.onPythonConsoleCommand, item)
 
-		if not globalVars.appArgs.secure and not config.isAppX and not NVDAState.isRunningAsSource():
-			if platformFeatures.isSupported(Feature.PORTABLE_COPY):
-				# Translators: The label for the menu item to create a portable copy of NVDA from an installed or another portable version.
-				item = menu_tools.Append(wx.ID_ANY, _("&Create portable copy..."))
-				self.Bind(wx.EVT_MENU, frame.onCreatePortableCopyCommand, item)
-			if not config.isInstalledCopy() and platformFeatures.isSupported(Feature.INSTALLER):
-				# Translators: The label for the menu item to install NVDA on the computer.
-				item = menu_tools.Append(wx.ID_ANY, _("&Install NVDA..."))
-				self.Bind(wx.EVT_MENU, frame.onInstallCommand, item)
-			if platformFeatures.isSupported(Feature.COM_REGISTRATION_FIXES):
-				# Translators: The label for the menu item to run the System Accessibility Repair Tool
-				item = menu_tools.Append(wx.ID_ANY, _("Run System Accessibility Repair Tool..."))
-				self.Bind(wx.EVT_MENU, frame.onRunCOMRegistrationFixesCommand, item)
-		if not config.isAppX:
-			# Translators: The label for the menu item to reload plugins.
-			item = menu_tools.Append(wx.ID_ANY, _("Reload plugins"))
-			self.Bind(wx.EVT_MENU, frame.onReloadPluginsCommand, item)
+		# Translators: The label for the menu item to reload plugins.
+		item = menu_tools.Append(wx.ID_ANY, _("Reload plugins"))
+		self.Bind(wx.EVT_MENU, frame.onReloadPluginsCommand, item)
 		# Translators: The label for the Tools submenu in NVDA menu.
 		self.menu.AppendSubMenu(menu_tools, _("&Tools"))
 
@@ -782,8 +562,6 @@ class SysTrayIcon(wx.adv.TaskBarIcon):
 			# Translators: The label for the menu item to open donate page.
 			item = self.menu.Append(wx.ID_ANY, _("&Donate"))
 			self.Bind(wx.EVT_MENU, lambda evt: startfile(DONATE_URL), item)
-
-		self._appendPendingUpdateSection(frame)
 
 		self.menu.AppendSeparator()
 		item = self.menu.Append(
@@ -798,38 +576,16 @@ class SysTrayIcon(wx.adv.TaskBarIcon):
 		self.Bind(wx.adv.EVT_TASKBAR_LEFT_DOWN, self.onActivate)
 		self.Bind(wx.adv.EVT_TASKBAR_RIGHT_DOWN, self.onActivate)
 
-	def evaluateUpdatePendingUpdateMenuItemCommand(self):
-		try:
-			self.menu.Remove(self.installPendingUpdateMenuItem)
-		except Exception:
-			log.debug("Error while removing pending update menu item", exc_info=True)
-		if not globalVars.appArgs.secure and updateCheck and updateCheck.isPendingUpdate():
-			self.menu.Insert(self.installPendingUpdateMenuItemPos, self.installPendingUpdateMenuItem)
-
 	def onActivate(self, evt):
-		self.evaluateUpdatePendingUpdateMenuItemCommand()
 		mainFrame.prePopup()
-		import appModules.nvda
-
-		if not appModules.nvda.nvdaMenuIaIdentity:
-			# The NVDA app module doesn't know how to identify the NVDA menu yet.
-			# Signal that the NVDA menu has just been opened.
-			appModules.nvda.nvdaMenuIaIdentity = True
-		if sys.platform != "win32":
-			global _isNvdaMenuOpen
-			ownGui.selectFirstMenuItemWhenShown()
-			# PopupMenu returns once the menu has closed, whichever way it closed.
-			_isNvdaMenuOpen = True
-			try:
-				self.PopupMenu(self.menu)
-			finally:
-				_isNvdaMenuOpen = False
-			mainFrame.postPopup()
-			return
-		self.PopupMenu(self.menu)
-		if appModules.nvda.nvdaMenuIaIdentity is True:
-			# The NVDA menu didn't actually appear for some reason.
-			appModules.nvda.nvdaMenuIaIdentity = None
+		global _isNvdaMenuOpen
+		ownGui.selectFirstMenuItemWhenShown()
+		# PopupMenu returns once the menu has closed, whichever way it closed.
+		_isNvdaMenuOpen = True
+		try:
+			self.PopupMenu(self.menu)
+		finally:
+			_isNvdaMenuOpen = False
 		mainFrame.postPopup()
 
 	def _createSpeechDictsSubMenu(self, frame: MainFrame) -> wx.Menu:
@@ -916,19 +672,8 @@ class SysTrayIcon(wx.adv.TaskBarIcon):
 			# Translators: The label for the menu item to view the NVDA website
 			item = self.helpMenu.Append(wx.ID_ANY, _("NV Access &web site"))
 			self.Bind(wx.EVT_MENU, lambda evt: startfile(buildVersion.url), item)
-			if platformFeatures.isSupported(Feature.NV_ACCESS_SUPPORT):
-				# Translators: The label for the menu item to view the NVDA website's get help section
-				item = self.helpMenu.Append(wx.ID_ANY, _("&Help, training and support"))
-				self.Bind(wx.EVT_MENU, lambda evt: startfile(f"{buildVersion.url}/get-help/"), item)
-				# Translators: The label for the menu item to view the NVDA website's get help section
-				item = self.helpMenu.Append(wx.ID_ANY, _("NV Access &shop"))
-				self.Bind(wx.EVT_MENU, lambda evt: startfile(f"{buildVersion.url}/shop/"), item)
-			else:
-				from linuxPlatform import branding
-
-				# NV Access do not support this build; its own project does.
-				item = self.helpMenu.Append(wx.ID_ANY, f"&Report a problem with {branding.NAME}")
-				self.Bind(wx.EVT_MENU, lambda evt: startfile(branding.ISSUES_URL), item)
+			item = self.helpMenu.Append(wx.ID_ANY, f"&Report a problem with {branding.NAME}")
+			self.Bind(wx.EVT_MENU, lambda evt: startfile(branding.ISSUES_URL), item)
 
 			self.helpMenu.AppendSeparator()
 
@@ -939,11 +684,6 @@ class SysTrayIcon(wx.adv.TaskBarIcon):
 			# Translators: The label for the menu item to open NVDA Welcome Dialog.
 			item = self.helpMenu.Append(wx.ID_ANY, _("We&lcome dialog..."))
 			self.Bind(wx.EVT_MENU, lambda evt: WelcomeDialog.run(), item)
-
-			if updateCheck:
-				# Translators: The label of a menu item to manually check for an updated version of NVDA.
-				item = self.helpMenu.Append(wx.ID_ANY, _("&Check for update..."))
-				self.Bind(wx.EVT_MENU, frame.onCheckForUpdateCommand, item)
 
 		# Translators: The label for the menu item to open About dialog to get information about NVDA.
 		item = self.helpMenu.Append(wx.ID_ABOUT, _("&About..."), _("About NVDA"))
@@ -959,19 +699,6 @@ class SysTrayIcon(wx.adv.TaskBarIcon):
 			return
 		startfile(helpFile)
 
-	def _appendPendingUpdateSection(self, frame: MainFrame) -> None:
-		if not globalVars.appArgs.secure and updateCheck:
-			# installPendingUpdateMenuItemPos is later toggled based on if an update is available.
-			self.installPendingUpdateMenuItemPos = self.menu.GetMenuItemCount()
-			item = self.installPendingUpdateMenuItem = self.menu.Append(
-				wx.ID_ANY,
-				# Translators: The label for the menu item to run a pending update.
-				_("Install pending &update"),
-				# Translators: The description for the menu item to run a pending update.
-				_("Execute a previously downloaded NVDA update"),
-			)
-			self.Bind(wx.EVT_MENU, frame.onExecuteUpdateCommand, item)
-
 
 def initialize():
 	global mainFrame
@@ -983,14 +710,8 @@ def initialize():
 		# otherwise the system default will be used
 		mainFrame.SetLayoutDirection(wxLang.LayoutDirection)
 	wx.GetApp().SetTopWindow(mainFrame)
-	if sys.platform != "win32":
-		ownGui.initialize(wx.GetApp())
-		from linuxPlatform import speakService
-
-		speakService.start()
-	import monkeyPatches
-
-	monkeyPatches.applyWxMonkeyPatches(mainFrame, winUser, wx)
+	ownGui.initialize(wx.GetApp())
+	speakService.start()
 
 	# Set up GUI persistence
 	persistenceManager = wx.lib.agw.persist.PersistenceManager.Get()
@@ -1001,10 +722,7 @@ def initialize():
 
 def terminate():
 	global mainFrame
-	if sys.platform != "win32":
-		from linuxPlatform import speakService
-
-		speakService.stop()
+	speakService.stop()
 	wx.lib.agw.persist.PersistenceManager.Free()
 	mainFrame = None
 
@@ -1064,11 +782,7 @@ class IndeterminateProgressDialog(wx.ProgressDialog):
 			speech.speakMessage(_("Please wait"))
 
 	def IsActive(self):
-		if sys.platform != "win32":
-			# wxGTK's generic progress dialog knows whether it is active; there is no Windows foreground.
-			return super().IsActive()
-		# 4714: In wxPython 3, ProgressDialog.IsActive always seems to return False.
-		return winUser.isDescendantWindow(winUser.getForegroundWindow(), self.Handle)
+		return super().IsActive()
 
 	def done(self):
 		self.timer.Stop()
@@ -1092,12 +806,7 @@ def shouldConfigProfileTriggersBeSuspended():
 	Top-level windows that require this behavior should have a C{shouldSuspendConfigProfileTriggers} attribute set to C{True}.
 	Because these dialogs are often opened via the NVDA menu, this applies to the NVDA menu as well.
 	"""
-	if sys.platform != "win32":
-		# wx on GTK has no thread menu-mode flag to say whether NVDA's menu is open.
-		if _isNvdaMenuOpen:
-			return True
-	elif winUser.getGUIThreadInfo(winBindings.kernel32.GetCurrentThreadId()).flags & 0x00000010:
-		# The NVDA menu is active.
+	if _isNvdaMenuOpen:
 		return True
 	for window in wx.GetTopLevelWindows():
 		if window.IsShown() and getattr(window, "shouldSuspendConfigProfileTriggers", False):

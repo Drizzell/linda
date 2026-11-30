@@ -6,28 +6,21 @@
 """Helper module to ease communication to and from liblouis."""
 
 import os  # noqa: I001
-import sys
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from ctypes import (
-	WINFUNCTYPE,
+	CFUNCTYPE,
 	addressof,
 	c_char_p,
 	c_void_p,
 )
 from enum import IntFlag
-from collections.abc import Generator
+
+import louis
 
 import brailleTables
 import config
-import globalVars
 import languageHandler
 from logHandler import log
-
-if sys.platform == "win32":
-	with os.add_dll_directory(globalVars.appDir):
-		import louis
-else:
-	import louis
 
 
 __all__ = [
@@ -115,7 +108,7 @@ def _resolveTableInner(tables: list[str], base: str | None = None) -> Generator[
 
 # Note: liblouis table resolvers return char**,
 # but POINTER(c_char_p) is unsupported as a ctypes callback return type.
-@WINFUNCTYPE(c_void_p, c_char_p, c_char_p)
+@CFUNCTYPE(c_void_p, c_char_p, c_char_p)
 def _resolveTable(tablesList: bytes, base: bytes | None) -> int | None:
 	"""Resolve braille table file names to file paths.
 

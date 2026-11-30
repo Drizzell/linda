@@ -4,7 +4,6 @@
 # This file is covered by the GNU General Public License.
 # See the file COPYING for more details.
 
-import sys
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
@@ -19,7 +18,7 @@ KNOWN_PLATFORMS: tuple[str, ...] = (WINDOWS, LINUX)
 """The platforms NVDA runs on, by the names an add-on's manifest gives them in its platforms list.
 A manifest may name others, which are kept, so that an add-on can name a platform NVDA comes to run on
 later without breaking older copies of NVDA."""
-CURRENT_PLATFORM: str = WINDOWS if sys.platform == "win32" else LINUX
+CURRENT_PLATFORM: str = LINUX
 """The platform this copy of NVDA runs on."""
 _PLATFORM_DISPLAY_NAMES = {WINDOWS: "Windows", LINUX: "Linux"}
 

@@ -23,12 +23,8 @@ def scaleSize(scaleFactor: float, size: _Size) -> _ScaledSize:
 
 
 def getScaleFactor(windowHandle: int) -> int:
-	"""Helper method to get the window scale factor. The window needs to be constructed first, in
-	order to get the window handle, this likely means calling the wx.window __init__ method prior
-	to calling self.GetHandle()"""
-	import windowUtils
-
-	return windowUtils.getWindowScalingFactor(windowHandle)
+	"""Helper method to get the window scale factor. GTK handles display scaling natively."""
+	return 1
 
 
 class DpiScalingHelperMixin:

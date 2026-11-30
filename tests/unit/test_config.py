@@ -13,7 +13,7 @@ import yaml
 
 import configobj
 import configobj.validate
-from pycaw.constants import DEVICE_STATE
+from utils.mmdevice import DEVICE_STATE
 
 from config import (
 	AggregatedSection,

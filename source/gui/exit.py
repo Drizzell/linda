@@ -1,31 +1,23 @@
 # A part of NonVisual Desktop Access (NVDA)
-# Copyright (C) 2006-2025 NV Access Limited, Peter Vágner, Aleksey Sadovoy, Mesar Hameed, Joseph Lee,
-# Thomas Stivers, Babbage B.V., Accessolutions, Julien Cochuyt, Cyrille Bougot
+# Copyright (C) 2006-2026 NV Access Limited, Peter Vágner, Aleksey Sadovoy, Mesar Hameed, Joseph Lee,
+# Thomas Stivers, Babbage B.V., Accessolutions, Julien Cochuyt, Cyrille Bougot, Linda contributors
 # This file may be used under the terms of the GNU General Public License, version 2 or later.
 # For more details see: https://www.gnu.org/licenses/gpl-2.0.html
 # See the file COPYING for more details.
 
-
-import config  # noqa: I001
-import core
+import weakref
 from enum import auto, unique
+
+import core
 import globalVars
 import languageHandler
-from logHandler import log
 import queueHandler
-from utils.displayString import DisplayStringEnum
-import weakref
 import wx
+from logHandler import log
+from utils.displayString import DisplayStringEnum
 
 from . import guiHelper
-from .message import displayDialogAsModal
 from .startupDialogs import WelcomeDialog
-
-
-try:
-	import updateCheck
-except RuntimeError:
-	updateCheck = None
 
 
 @unique
@@ -35,7 +27,6 @@ class _ExitAction(DisplayStringEnum):
 	RESTART_WITH_ADDONS_DISABLED_AND_DEBUG_LOGGING_ENABLED = auto()
 	RESTART_WITH_ADDONS_DISABLED = auto()
 	RESTART_WITH_DEBUG_LOGGING_ENABLED = auto()
-	INSTALL_PENDING_UPDATE = auto()
 
 	@property
 	def _displayStringLabels(self):
@@ -54,8 +45,6 @@ class _ExitAction(DisplayStringEnum):
 			),
 			# Translators: An option in the combo box to choose exit action.
 			self.RESTART_WITH_DEBUG_LOGGING_ENABLED: _("Restart with debug logging enabled"),
-			# Translators: An option in the combo box to choose exit action.
-			self.INSTALL_PENDING_UPDATE: _("Install pending update"),
 		}
 
 
@@ -103,22 +92,12 @@ class ExitDialog(wx.Dialog):
 		# Translators: The label for actions list in the Exit dialog.
 		labelText = _("What would you like to &do?")
 		allowedActions = list(_ExitAction)
-		# Windows Store version of NVDA does not support add-ons yet.
-		if config.isAppX:
-			allowedActions.remove(_ExitAction.RESTART_WITH_ADDONS_DISABLED_AND_DEBUG_LOGGING_ENABLED)
 		# Changing debug level on secure screen is not allowed.
-		# Logging on secure screens could allow keylogging of passwords and retrieval from the SYSTEM user.
 		if globalVars.appArgs.secure:
 			allowedActions.remove(_ExitAction.RESTART_WITH_DEBUG_LOGGING_ENABLED)
-			try:
-				allowedActions.remove(_ExitAction.RESTART_WITH_ADDONS_DISABLED_AND_DEBUG_LOGGING_ENABLED)
-			except ValueError:  # If already removed before
-				pass
+			allowedActions.remove(_ExitAction.RESTART_WITH_ADDONS_DISABLED_AND_DEBUG_LOGGING_ENABLED)
 		else:
 			allowedActions.remove(_ExitAction.RESTART_WITH_ADDONS_DISABLED)
-		# Installing updates should not happen in secure mode.
-		if globalVars.appArgs.secure or not (updateCheck and updateCheck.isPendingUpdate()):
-			allowedActions.remove(_ExitAction.INSTALL_PENDING_UPDATE)
 		self.actions = [i.displayString for i in allowedActions]
 		self.actionsList = contentSizerHelper.addLabeledControl(labelText, wx.Choice, choices=self.actions)
 		self.actionsList.SetSelection(0)
@@ -161,33 +140,6 @@ class ExitDialog(wx.Dialog):
 			)
 		elif action == _ExitAction.RESTART_WITH_DEBUG_LOGGING_ENABLED:
 			queueHandler.queueFunction(queueHandler.eventQueue, core.restart, debugLogging=True)
-		elif action == _ExitAction.INSTALL_PENDING_UPDATE:
-			if updateCheck:
-				from _remoteClient import _remoteClient
-
-				if (
-					_remoteClient is not None
-					and _remoteClient.isConnectedAsFollower
-					and not updateCheck._warnAndConfirmIfUpdatingRemotely()
-				):
-					return
-				destPath, version, apiVersion, backCompatTo = updateCheck.getPendingUpdate()
-				from addonHandler import getIncompatibleAddons  # noqa: I001
-				from gui import mainFrame
-
-				if any(
-					getIncompatibleAddons(currentAPIVersion=apiVersion, backCompatToAPIVersion=backCompatTo),
-				):
-					confirmUpdateDialog = updateCheck.UpdateAskInstallDialog(
-						parent=mainFrame,
-						destPath=destPath,
-						version=version,
-						apiVersion=apiVersion,
-						backCompatTo=backCompatTo,
-					)
-					confirmUpdateDialog.callback(displayDialogAsModal(confirmUpdateDialog))
-				else:
-					updateCheck.executePendingUpdate()
 		wx.CallAfter(self.Destroy)
 
 	def onCancel(self, evt):

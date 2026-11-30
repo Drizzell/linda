@@ -3,18 +3,12 @@
 # This file may be used under the terms of the GNU General Public License, version 2 or later.
 # For more details see: https://www.gnu.org/licenses/gpl-2.0.html
 
-from functools import lru_cache  # noqa: I001
 import os
-import platform
 import sys
-import sysconfig
 import time
-from linuxPlatform.windowsOnly import winreg
+from importlib.util import find_spec
 
-import buildVersion
 import globalVars
-
-from functools import cached_property
 
 
 class _WritePaths:
@@ -33,12 +27,10 @@ class _WritePaths:
 
 	@property
 	def addonStoreDir(self) -> str:
-		if sys.platform != "win32":
-			# A cache, which the XDG specification keeps apart from configuration.
-			from linuxPlatform import xdg
+		# A cache, which the XDG specification keeps apart from configuration.
+		from linuxPlatform import xdg
 
-			return os.path.join(xdg.cacheDirFor(self.configDir), "addonStore")
-		return os.path.join(self.configDir, "addonStore")
+		return os.path.join(xdg.cacheDirFor(self.configDir), "addonStore")
 
 	@property
 	def addonStoreDownloadDir(self) -> str:
@@ -67,10 +59,6 @@ class _WritePaths:
 	@property
 	def voiceDictsBackupDir(self) -> str:
 		return os.path.join(self.speechDictsDir, "voiceDictsBackup.v0")
-
-	@property
-	def updatesDir(self) -> str:
-		return os.path.join(self.configDir, "updates")
 
 	@property
 	def nvdaConfigFile(self) -> str:
@@ -105,107 +93,8 @@ class _WritePaths:
 		return os.path.join(self.speechDictsDir, "default.dic")
 
 	@property
-	def updateCheckStateFile(self) -> str:
-		if sys.platform != "win32":
-			from linuxPlatform import xdg
-
-			return os.path.join(xdg.cacheDirFor(self.configDir), "updateCheckState.pickle")
-		return os.path.join(self.configDir, "updateCheckState.pickle")
-
-	@property
 	def guiStateFile(self) -> str:
 		return os.path.join(self.configDir, "guiState.ini")
-
-	@property
-	def defaultStartMenuFolder(self) -> str:
-		"""Name of a specific folder in the start menu, not a full path"""
-		return buildVersion.name
-
-	@property
-	@lru_cache(maxsize=1)  # noqa: B019
-	def startMenuFolder(self) -> str | None:
-		"""Name of a specific folder in the start menu, not a full path"""
-		from config.registry import RegistryKey
-
-		try:
-			with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RegistryKey.NVDA.value) as k:
-				return winreg.QueryValueEx(k, "Start Menu Folder")[0]
-		except OSError:
-			return None
-
-	@property
-	@lru_cache(maxsize=1)  # noqa: B019
-	def _startMenuFolderX86(self) -> str | None:
-		"""Name of a specific folder in the start menu, not a full path"""
-		from config.registry import RegistryKey
-
-		try:
-			with winreg.OpenKey(
-				winreg.HKEY_LOCAL_MACHINE,
-				RegistryKey.NVDA.value,
-				access=winreg.KEY_WOW64_32KEY,
-			) as k:
-				return winreg.QueryValueEx(k, "Start Menu Folder")[0]
-		except OSError:
-			return None
-
-	@property
-	@lru_cache(maxsize=1)  # noqa: B019
-	def defaultInstallDir(self) -> str:
-		from config.registry import RegistryKey
-
-		with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RegistryKey.CURRENT_VERSION.value) as k:
-			programFilesPath = winreg.QueryValueEx(k, "ProgramFilesDir")[0]
-		return os.path.join(programFilesPath, buildVersion.name)
-
-	@property
-	@lru_cache(maxsize=1)  # noqa: B019
-	def _defaultInstallDirX86(self) -> str:
-		from config.registry import RegistryKey, _RegistryKeyX86
-
-		if platform.architecture()[0].startswith("64"):
-			# We are a 64-bit process, so we want to get the 32-bit view of the registry.
-			# Using winreg.KEY_WOW64_32KEY in this case raises Access Denied on a non-elevated process.
-			key = _RegistryKeyX86.CURRENT_VERSION.value
-		else:
-			# We are a 32-bit process, so RegistryKey defaults to the 32-bit view of the registry.
-			key = RegistryKey.CURRENT_VERSION.value
-
-		with winreg.OpenKey(
-			winreg.HKEY_LOCAL_MACHINE,
-			key,
-		) as k:
-			programFilesPath = winreg.QueryValueEx(k, "ProgramFilesDir")[0]
-		return os.path.join(programFilesPath, buildVersion.name)
-
-	@property
-	@lru_cache(maxsize=1)  # noqa: B019
-	def installDir(self) -> str | None:
-		from config.registry import RegistryKey
-
-		try:
-			with winreg.OpenKey(
-				winreg.HKEY_LOCAL_MACHINE,
-				RegistryKey.INSTALLED_COPY.value,
-			) as k:
-				return winreg.QueryValueEx(k, "UninstallDirectory")[0]
-		except OSError:
-			return None
-
-	@property
-	@lru_cache(maxsize=1)  # noqa: B019
-	def _installDirX86(self) -> str | None:
-		from config.registry import RegistryKey
-
-		try:
-			with winreg.OpenKey(
-				winreg.HKEY_LOCAL_MACHINE,
-				RegistryKey.INSTALLED_COPY.value,
-				access=winreg.KEY_WOW64_32KEY,
-			) as k:
-				return winreg.QueryValueEx(k, "UninstallDirectory")[0]
-		except OSError:
-			return None
 
 	def getSymbolsConfigFile(self, locale: str) -> str:
 		return os.path.join(self.configDir, f"symbols-{locale}.dic")
@@ -216,65 +105,8 @@ class _WritePaths:
 
 class _ReadPaths:
 	@property
-	def versionedLibPath(self) -> str:
-		versionedLibPath = os.path.join(globalVars.appDir, "lib")
-		if not isRunningAsSource():
-			# When running as a py2exe build, libraries are in a version-specific directory
-			versionedLibPath = os.path.join(versionedLibPath, buildVersion.version)
-		return versionedLibPath
-
-	@property
-	def versionedLibX86Path(self) -> str:
-		return os.path.join(self.versionedLibPath, "x86")
-
-	@cached_property
-	def versionedLibAMD64Path(self) -> str:
-		import winVersion
-
-		arch = winVersion.getWinVer().processorArchitecture
-		return os.path.join(
-			self.versionedLibPath,
-			(
-				# On ARM64 Windows, we use arm64ec libraries for interop with x64 code.
-				"arm64ec" if arch == "ARM64" else "x64"
-			),
-		)
-
-	@property
-	def versionedLibARM64Path(self) -> str:
-		return os.path.join(self.versionedLibPath, "arm64")
-
-	@cached_property
-	def coreArchLibPath(self) -> str:
-		match sysconfig.get_platform():
-			case "win-amd64":
-				return self.versionedLibAMD64Path
-			case "win-arm64":
-				return self.versionedLibARM64Path
-			case "win32":
-				return self.versionedLibX86Path
-			case _:
-				if sys.platform != "win32":
-					from linuxPlatform.windowsOnly import NoWindowsLibrary
-
-					raise NoWindowsLibrary("NVDAState.ReadPaths.coreArchLibPath")
-				raise RuntimeError("Unsupported platform")
-
-	@property
-	def nvdaHelperRemoteDll(self) -> str:
-		return os.path.join(self.coreArchLibPath, "nvdaHelperRemote.dll")
-
-	@property
-	def nvdaHelperLocalDll(self) -> str:
-		return os.path.join(self.coreArchLibPath, "nvdaHelperLocal.dll")
-
-	@property
-	def nvdaHelperLocalWin10Dll(self) -> str:
-		return os.path.join(self.coreArchLibPath, "nvdaHelperLocalWin10.dll")
-
-	@property
 	def cppjiebaDll(self) -> str:
-		return os.path.join(self.coreArchLibPath, "cppjieba.dll")
+		raise FileNotFoundError("cppjieba native library is not built on Linux")
 
 	@property
 	def cppjiebaDictsDir(self) -> str:
@@ -285,31 +117,11 @@ class _ReadPaths:
 		"""
 		Base directory for MathCAT assets (rules etc.).
 		"""
-		if sys.platform != "win32":
-			from importlib.util import find_spec
-
-			if (binding := find_spec("libmathcat_py")) and binding.origin:
-				assets = os.path.join(os.path.dirname(os.path.realpath(binding.origin)), "mathcatAssets")
-				if os.path.isdir(assets):
-					return assets
-		if isRunningAsSource():
-			base = os.path.dirname(globalVars.appDir)
-		else:
-			base = globalVars.appDir
-		return os.path.join(
-			base,
-			"include",
-			"nvda-mathcat",
-			"assets",
-		)
-
-	@property
-	def UIARemoteDll(self) -> str:
-		return os.path.join(self.coreArchLibPath, "UIARemote.dll")
-
-	@property
-	def javaAccessBridgeDLL(self) -> str:
-		return os.path.join(globalVars.appDir, "windowsaccessbridge.dll")
+		if (binding := find_spec("libmathcat_py")) and binding.origin:
+			assets = os.path.join(os.path.dirname(os.path.realpath(binding.origin)), "mathcatAssets")
+			if os.path.isdir(assets):
+				return assets
+		return os.path.join(globalVars.appDir, "mathcatAssets")
 
 
 WritePaths = _WritePaths()
@@ -317,10 +129,7 @@ ReadPaths = _ReadPaths()
 
 
 def isRunningAsSource() -> bool:
-	"""
-	True if NVDA is running as a source copy.
-	When running as an installed copy, py2exe sets sys.frozen to 'windows_exe'.
-	"""
+	"""True if Linda is running from a source checkout."""
 	return getattr(sys, "frozen", None) is None
 
 
@@ -356,9 +165,6 @@ def _setExitCode(exitCode: int) -> None:
 def shouldWriteToDisk() -> bool:
 	"""
 	Never save config or state if running securely or if running from the launcher.
-	When running from the launcher we don't save settings because the user may decide not to
-	install this version, and these settings may not be compatible with the already
-	installed version. See #7688
 	"""
 	return not (globalVars.appArgs.secure or globalVars.appArgs.launcher)
 
@@ -369,7 +175,7 @@ class _TrackNVDAInitialization:
 	core._initializeObjectCaches needs to cache the desktop object,
 	regardless of lock state.
 	Security checks may cause the desktop object to not be set if NVDA starts on the lock screen.
-	As such, during initialization, NVDA should behave as if Windows is unlocked,
+	As such, during initialization, NVDA should behave as if the session is unlocked,
 	i.e. winAPI.sessionTracking.isLockScreenModeActive should return False.
 	"""
 
@@ -388,48 +194,12 @@ class _TrackNVDAInitialization:
 
 
 def _forceSecureModeEnabled() -> bool:
-	if sys.platform != "win32":
-		# An administrator sets this in the registry. Linux has no registry and NVDA reads no other
-		# system-wide store, so nobody can have set it.
-		return False
-	# Avoid circular import
-	from config.registry import RegistryKey
-
-	try:
-		with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RegistryKey.NVDA.value) as k:
-			return bool(winreg.QueryValueEx(k, RegistryKey.FORCE_SECURE_MODE_SUBKEY.value)[0])
-	except OSError:
-		# Expected state by default, forceSecureMode parameter not set
-		return False
+	return False
 
 
 def _serviceDebugEnabled() -> bool:
-	if sys.platform != "win32":
-		# An administrator sets this in the registry. Linux has no registry and NVDA reads no other
-		# system-wide store, so nobody can have set it.
-		return False
-	# Avoid circular import
-	from config.registry import RegistryKey
-
-	try:
-		with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RegistryKey.NVDA.value) as k:
-			return bool(winreg.QueryValueEx(k, RegistryKey.SERVICE_DEBUG_SUBKEY.value)[0])
-	except OSError:
-		# Expected state by default, serviceDebug parameter not set
-		return False
+	return False
 
 
 def _configInLocalAppDataEnabled() -> bool:
-	# Avoid circular imports
-	from config.registry import RegistryKey
-	from logHandler import log
-
-	try:
-		with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RegistryKey.NVDA.value) as k:
-			return bool(winreg.QueryValueEx(k, RegistryKey.CONFIG_IN_LOCAL_APPDATA_SUBKEY.value)[0])
-	except FileNotFoundError:
-		log.debug("Installed user config is not in local app data")
-		return False
-	except OSError:
-		# Expected state by default, configInLocalAppData parameter not set
-		return False
+	return False

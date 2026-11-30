@@ -3,21 +3,18 @@
 # See the file COPYING for more details.
 # Copyright (C) 2008-2023 NV Access Limited, Babbage B.V, Bram Duvigneau
 
-import os  # noqa: I001
-import sys
 import threading
 import time
-import wx
+
 import braille
 import braille.display.driver
 import braille.display.gesture
-from logHandler import log
+import config
 import inputCore
-
-if sys.platform != "win32":
-	import config
-	from braille.constants import AUTO_DISPLAY_NAME, NO_BRAILLE_DISPLAY_NAME
-	from linuxPlatform import brlapiClient
+import wx
+from braille.constants import AUTO_DISPLAY_NAME, NO_BRAILLE_DISPLAY_NAME
+from linuxPlatform import brlapiClient
+from logHandler import log
 
 try:
 	import brlapi
@@ -30,11 +27,6 @@ except ImportError:
 
 KEY_CHECK_INTERVAL = 50
 
-# BRLAPI named pipes for local connections are numbered and all start with a common name.
-# This name is set on compile time and should be the same for all BRLTTY releases,
-# however, if a user compiles their own version this may differ
-BRLAPI_NAMED_PIPE_PREFIX = "BrlAPI"
-
 
 class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver):
 	"""brltty braille display driver."""
@@ -42,113 +34,77 @@ class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver):
 	name = "brltty"
 	description = "brltty"
 	isThreadSafe = True
-	if sys.platform != "win32":
-		# A BrlAPI server comes and goes with BRLTTY, which on Linux is the only way to a display.
-		supportsAutomaticDetection = True
-		# Until it has connected, and when it could not, a driver has no link, and is still described in
-		# the log as a display of no cells.
-		_link: "brlapiClient.Link | None" = None
-
-		@classmethod
-		def registerAutomaticDetection(cls, driverRegistrar):
-			driverRegistrar.addDeviceScanner(brlapiClient.scan, moveToStart=True)
-
-	# Type info for auto property: _get_brlapi_pipes
-	brlapi_pipes: list[str]
+	# A BrlAPI server comes and goes with BRLTTY, which on Linux is the only way to a display.
+	supportsAutomaticDetection = True
+	# Until it has connected, and when it could not, a driver has no link, and is still described in
+	# the log as a display of no cells.
+	_link: "brlapiClient.Link | None" = None
 
 	@classmethod
-	def _get_brlapi_pipes(cls) -> list[str]:
-		"""Get the BrlAPI named pipes
-
-		Every BRLTTY instance with the BrlAPI enabled will have it's own named pipe to accept API connections.
-		The brlapi.Connection constructor takes either a `host:port` argument or just `:port`.
-		If only a port is given, this corresponds to the number at the end of the named pipe.
-		"""
-		return [
-			pipe.name for pipe in os.scandir("//./pipe/") if pipe.name.startswith(BRLAPI_NAMED_PIPE_PREFIX)
-		]
+	def registerAutomaticDetection(cls, driverRegistrar):
+		driverRegistrar.addDeviceScanner(brlapiClient.scan, moveToStart=True)
 
 	@classmethod
 	def check(cls):
 		if not bool(brlapi):
 			return False
-		if sys.platform != "win32":
-			return brlapiClient.isReachable()
-		# Since this driver only supports local connections for now,
-		# we can mark it as unavailable if there are no BrlAPI named pipes present
-		return bool(cls.brlapi_pipes)
+		return brlapiClient.isReachable()
 
 	def __init__(self):
 		super().__init__()
-		if sys.platform != "win32":
-			self._initLinux()
-			return
-		self._con = brlapi.Connection()
-		self._con.enterTtyModeWithPath()
-		self._keyCheckTimer = wx.PyTimer(self._handleKeyPresses)
-		self._keyCheckTimer.Start(KEY_CHECK_INTERVAL)
-		# BRLTTY simulates key presses for braille typing keys, so let BRLTTY handle them.
-		# NVDA may eventually implement this itself, but there's no reason to deny BRLTTY users this functionality in the meantime.
-		self._con.ignoreKeys(brlapi.rangeType_type, (brlapi.KEY_TYPE_SYM,))
-
-	if sys.platform != "win32":
-
-		def _initLinux(self):
-			self._lost = False
-			self._closed = False
-			self._keyCheckTimer = None
-			# Held while the timer is made, so that a terminate on another thread cannot miss it.
-			self._timerLock = threading.Lock()
-			try:
-				# What Windows asks of the server each time it is needed is asked once here, where waiting
-				# for the answer is bounded.
-				self._link = brlapiClient.connect(
-					# As on Windows: typing keys are BRLTTY's.
-					lambda con: con.ignoreKeys(brlapi.rangeType_type, (brlapi.KEY_TYPE_SYM,)),
-					onLost=self._connectionLost,
-				)
-			except Exception:
-				if config.conf["braille"]["display"] == self.name:
-					brlapiClient.watch()
-				raise
-			self._con = self._link.connection
-			# Automatic detection makes the driver on its own thread, and wx starts timers on the main one.
-			brlapiClient.onMainThread(self._startKeyCheckTimer)
-
-		def _startKeyCheckTimer(self):
-			with self._timerLock:
-				# Without a wx application there is no main loop for the timer to run in.
-				if self._closed or wx.GetApp() is None:
-					return
-				self._keyCheckTimer = wx.PyTimer(self._handleKeyPresses)
-				self._keyCheckTimer.Start(KEY_CHECK_INTERVAL)
-
-		def _connectionLost(self):
-			"""Give up the connection once, from any thread, as handleDisplayUnavailable does but with a
-			warning: BRLTTY restarting is no fault of NVDA's, and an error on every key check would fill
-			the log."""
-			if self._lost:
-				return
-			self._lost = True
-			log.warning("Lost the connection to BRLTTY", exc_info=True)  # noqa: LOG014
-			brlapiClient.onMainThread(self._replaceAfterLoss)
-
-		def _replaceAfterLoss(self):
-			if braille.handler is None or braille.handler.display is not self:
-				return
-			fallback = (
-				AUTO_DISPLAY_NAME
-				if config.conf["braille"]["display"] == AUTO_DISPLAY_NAME
-				else NO_BRAILLE_DISPLAY_NAME
+		self._lost = False
+		self._closed = False
+		self._keyCheckTimer = None
+		# Held while the timer is made, so that a terminate on another thread cannot miss it.
+		self._timerLock = threading.Lock()
+		try:
+			# Ask display metadata once on connect, where waiting for the answer is bounded.
+			self._link = brlapiClient.connect(
+				# BRLTTY simulates key presses for braille typing keys, so let BRLTTY handle them.
+				lambda con: con.ignoreKeys(brlapi.rangeType_type, (brlapi.KEY_TYPE_SYM,)),
+				onLost=self._connectionLost,
 			)
-			braille.handler.setDisplayByName(fallback, isFallback=True)
-			brlapiClient.watch()
+		except Exception:
+			if config.conf["braille"]["display"] == self.name:
+				brlapiClient.watch()
+			raise
+		self._con = self._link.connection
+		# Automatic detection makes the driver on its own thread, and wx starts timers on the main one.
+		brlapiClient.onMainThread(self._startKeyCheckTimer)
+
+	def _startKeyCheckTimer(self):
+		with self._timerLock:
+			# Without a wx application there is no main loop for the timer to run in.
+			if self._closed or wx.GetApp() is None:
+				return
+			self._keyCheckTimer = wx.PyTimer(self._handleKeyPresses)
+			self._keyCheckTimer.Start(KEY_CHECK_INTERVAL)
+
+	def _connectionLost(self):
+		"""Give up the connection once, from any thread, as handleDisplayUnavailable does but with a
+		warning: BRLTTY restarting is no fault of NVDA's, and an error on every key check would fill
+		the log."""
+		if self._lost:
+			return
+		self._lost = True
+		log.warning("Lost the connection to BRLTTY", exc_info=True)  # noqa: LOG014
+		brlapiClient.onMainThread(self._replaceAfterLoss)
+
+	def _replaceAfterLoss(self):
+		if braille.handler is None or braille.handler.display is not self:
+			return
+		fallback = (
+			AUTO_DISPLAY_NAME
+			if config.conf["braille"]["display"] == AUTO_DISPLAY_NAME
+			else NO_BRAILLE_DISPLAY_NAME
+		)
+		braille.handler.setDisplayByName(fallback, isFallback=True)
+		brlapiClient.watch()
 
 	def terminate(self):
 		super().terminate()
-		if sys.platform != "win32":
-			with self._timerLock:
-				self._closed = True
+		with self._timerLock:
+			self._closed = True
 		# Exceptions might be raised if initialisation failed. Just ignore them.
 		try:
 			self._keyCheckTimer.Stop()
@@ -158,49 +114,34 @@ class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver):
 		try:
 			# Give BRLTTY a chance to write the last piece of data to the display.
 			time.sleep(0.05)
-			if sys.platform != "win32":
-				self._link.close()
-			else:
-				self._con.leaveTtyMode()
+			self._link.close()
 		except:  # noqa: E722, S110
 			pass
 
 	def _get_numCols(self) -> int:
-		if sys.platform != "win32":
-			return self._link.displaySize[0] if self._link else 0
-		return self._con.displaySize[0]
+		return self._link.displaySize[0] if self._link else 0
 
 	def _get_numRows(self) -> int:
-		if sys.platform != "win32":
-			return self._link.displaySize[1] if self._link else 0
-		return self._con.displaySize[1]
+		return self._link.displaySize[1] if self._link else 0
 
 	def display(self, cells: list[int]):
 		cells = bytes(cells)
-		if sys.platform != "win32" and (self._closed or self._lost):
+		if self._closed or self._lost:
 			return
 		# HACK: Temporarily work around a bug which causes brltty to freeze if data is written while there are key presses waiting.
 		# Simply consume and act upon any waiting key presses.
 		self._handleKeyPresses()
-		if sys.platform != "win32":
-			self._link.write(cells)
-			return
-		self._con.writeDots(cells)
+		self._link.write(cells)
 
 	def _get_driverName(self):
-		if sys.platform != "win32":
-			return self._link.driverName
-		return self._con.driverName.decode()
+		return self._link.driverName
 
 	def _handleKeyPresses(self):
 		while True:
 			try:
 				key = self._con.readKey(False)
 			except:  # noqa: E722
-				if sys.platform != "win32":
-					self._connectionLost()
-					return
-				log.error("Error reading key press from brlapi", exc_info=True)  # noqa: G201
+				self._connectionLost()
 				return
 			if not key:
 				break

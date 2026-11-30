@@ -381,7 +381,6 @@ def test_gestureModifierLogic(tmp_path: Path):
 		("KeyboardInputGesture(set(), 0xBA, 0x27, False).mainKeyName", "keyboard layout lookup"),
 		# Sending a key reads the key states first, and with no key source there are none.
 		("KeyboardInputGesture.fromName('control+a').send()", "keyboard state"),
-		("keyboardHandler.injectRawKeyboardInput(True, 0x1E, False)", "user32.GetKeyboardLayout"),
 	),
 )
 def test_whatNeedsTheLiveKeyboardRaises(tmp_path: Path, call: str, missing: str):
@@ -692,26 +691,6 @@ def test_mouseInitializesAndTerminates(tmp_path: Path):
 		"running": False,
 		"timer": None,
 	}
-
-
-def test_touchIsNotSupported(tmp_path: Path):
-	done, value = run(
-		tmp_path,
-		"""
-		import touchHandler
-
-		supported = touchHandler.touchSupported(debugLog=True)
-		# core.main reads NotImplementedError from initialize as "no touch screen".
-		try:
-			touchHandler.initialize()
-		except NotImplementedError as e:
-			raised = type(e).__name__
-		touchHandler.terminate()
-		result = {"supported": supported, "raised": raised, "handler": touchHandler.handler}
-		""",
-	)
-	done.assertClean()
-	assert value == {"supported": False, "raised": "NotImplementedError", "handler": None}
 
 
 BRAILLE_UP = """

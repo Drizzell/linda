@@ -14,7 +14,7 @@ import re  # noqa: I001
 import typing
 from typing import List, Optional, Union  # noqa: F401, UP035
 
-from NVDAObjects.window import Window
+from NVDAObjects import NVDAObject
 import controlTypes
 import api
 import virtualBuffers
@@ -25,7 +25,6 @@ import ui
 import textInfos
 
 if typing.TYPE_CHECKING:
-	from NVDAObjects import NVDAObject
 	from speech.commands import SpeechCommand
 
 
@@ -126,7 +125,7 @@ def initialize() -> None:
 			)
 
 
-class MathInteractionNVDAObject(Window):
+class MathInteractionNVDAObject(NVDAObject):
 	"""Base class for a fake NVDAObject which can be focused while interacting with math.
 	Subclasses can bind commands to interact with the content
 	and produce speech and braille output as they wish.
@@ -135,7 +134,7 @@ class MathInteractionNVDAObject(Window):
 	"""
 
 	role = controlTypes.Role.MATH
-	# Override the window name.
+	# Override the object name.
 	name = None
 	# Any tree interceptor should not apply here.
 	treeInterceptor = None
@@ -153,9 +152,10 @@ class MathInteractionNVDAObject(Window):
 		:param sourceObj: The source object containing the math, if known.
 		"""
 		self.parent = parent = api.getFocusObject()
+		self.processID = parent.processID
 		self.provider = provider
 		self.sourceObj: NVDAObject | None = sourceObj
-		super().__init__(windowHandle=parent.windowHandle)
+		super().__init__()
 
 	def setFocus(self):
 		ti = self.parent.treeInterceptor

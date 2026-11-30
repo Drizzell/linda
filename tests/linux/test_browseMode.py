@@ -7,7 +7,7 @@ LINDA_RIG_WM=marco nix develop . -c tests/linux/rig python3 -m pytest -q tests/l
 
 The two libraries are built with:
 
-	nix develop . -c bash engine/vbuf/build.sh nvdaHelper engine/target/vbuf/libnvdaVbuf.so
+	nix develop . -c bash engine/vbuf/build.sh engine/target/vbuf/libnvdaVbuf.so
 	cd engine && nix develop .. -c cargo build --release --offline -p linda-vbufengine
 """
 

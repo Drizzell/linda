@@ -10,7 +10,7 @@ import globalVars
 import gui
 import gui.contextHelp
 from gui import blockAction
-import sys
+from linuxPlatform import logView
 
 
 #: The singleton instance of the log viewer UI.
@@ -71,22 +71,7 @@ class LogViewer(
 		# Ignore if log is not initialized
 		if globalVars.appArgs.logFileName is None:
 			return
-		if sys.platform != "win32":
-			from linuxPlatform import logView
-
-			logView.refresh(self)
-			return
-		pos = self.outputCtrl.GetInsertionPoint()
-		# Append new text to the output control which has been written to the log file since the last refresh.
-		try:
-			f = open(globalVars.appArgs.logFileName, "r", encoding="UTF-8")  # noqa: SIM115
-			f.seek(self._lastFilePos)
-			self.outputCtrl.AppendText(f.read())
-			self._lastFilePos = f.tell()
-			self.outputCtrl.SetInsertionPoint(pos)
-			f.close()
-		except OSError:
-			pass
+		logView.refresh(self)
 
 	def onActivate(self, evt):
 		if evt.GetActive():
@@ -107,11 +92,8 @@ class LogViewer(
 		if not filename:
 			return
 		try:
-			if sys.platform != "win32":
-				from linuxPlatform import logView
-
-				if logView.saveWholeLog(self, filename):
-					return
+			if logView.saveWholeLog(self, filename):
+				return
 			# #9038: work with UTF-8 from the start.
 			with open(filename, "w", encoding="UTF-8") as f:
 				f.write(self.outputCtrl.GetValue())

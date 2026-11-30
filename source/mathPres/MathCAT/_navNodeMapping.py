@@ -6,7 +6,6 @@
 """Map MathCAT NavNode ids to source MathML rectangles."""
 
 from xml.etree import ElementTree  # noqa: I001
-import sys
 from collections.abc import Generator
 from typing import TYPE_CHECKING
 
@@ -118,40 +117,5 @@ def prepareMathMlForNavigation(
 	mathml: str,
 	sourceObj: "NVDAObject | None",
 ) -> tuple[str, dict[MathMlNodeId, "RectLTRB"]]:
-	"""Add missing ids to MathML and map node ids to IA2 rectangles."""
-	if sys.platform != "win32" or not sourceObj:
-		return mathml, {}
-	# Avoid importing ia2Web at startup.
-	from NVDAObjects.IAccessible.ia2Web import Math as Ia2WebMath
-
-	if not isinstance(sourceObj, Ia2WebMath):
-		return mathml, {}
-	mathmlWithIds, mathMlNodeInfoById = _addNavigationIdsToMathMl(mathml)
-	if not mathMlNodeInfoById:
-		return mathml, {}
-	try:
-		ia2NodeInfoByPath = sourceObj._getMathNodeInfoByPath()
-	except RuntimeError:
-		# Fall back to normal math interaction if IA2 rectangle mapping fails.
-		log.debugWarning("Math highlight could not build IA2 rectangle map", exc_info=True)
-		return mathml, {}
-	nodeRectsById: dict[MathMlNodeId, RectLTRB] = {}
-	missingPathCount = 0
-	tagMismatchCount = 0
-	for nodeId, mathMlNodeInfo in mathMlNodeInfoById.items():
-		ia2NodeInfo = ia2NodeInfoByPath.get(mathMlNodeInfo.path)
-		if ia2NodeInfo is None:
-			missingPathCount += 1
-			continue
-		if ia2NodeInfo.tag != mathMlNodeInfo.tag:
-			tagMismatchCount += 1
-			continue
-		nodeRectsById[nodeId] = ia2NodeInfo.rect
-	log.debug(
-		f"Math highlight prepared ids for {len(mathMlNodeInfoById)} MathML nodes; "
-		f"mapped {len(nodeRectsById)} ids to IA2 rectangles; "
-		f"missing IA2 paths: {missingPathCount}; tag mismatches: {tagMismatchCount}",
-	)
-	if not nodeRectsById:
-		return mathml, {}
-	return mathmlWithIds, nodeRectsById
+	"""Prepare MathML for navigation."""
+	return mathml, {}

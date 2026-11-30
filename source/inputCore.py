@@ -19,7 +19,6 @@ from typing import (
 	TypeVar,
 )
 from collections.abc import Callable, Generator
-from gui import blockAction
 import configobj
 from speech import sayAll
 import baseObject
@@ -463,11 +462,17 @@ class GlobalGestureMap:
 						outSect[script] = [outVal, gesture]
 		return out
 
-	@blockAction.when(blockAction.Context.SECURE_MODE)
 	def save(self):
 		"""Save this gesture map to disk.
 		@precondition: L{load} must have been called.
 		"""
+		from gui import blockAction
+
+		if blockAction.Context.SECURE_MODE.blockActionIf():
+			import ui
+
+			ui.delayedMessage(blockAction.Context.SECURE_MODE.translatedMessage)
+			return
 		if not shouldWriteToDisk():
 			log.debug("Not saving user gesture map, as shouldWriteToDisk returned false.")
 			return

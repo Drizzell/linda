@@ -556,15 +556,13 @@ def test_overlappedCompletionHasNoLinuxImplementation(tmp_path: Path):
 	done = runWithThread(
 		tmp_path,
 		"""
-		from serial.win32 import OVERLAPPED
-
 		from linuxPlatform import NoLinuxImplementation
 
 		def onDone(error: int, numberOfBytes: int, overlapped: object) -> None:
 			pass
 
 		try:
-			hwIo.bgThread.queueAsCompletionRoutine(onDone, OVERLAPPED())
+			hwIo.bgThread.queueAsCompletionRoutine(onDone, object())
 		except NoLinuxImplementation as e:
 			result = e.what
 		hwIo.terminate()

@@ -9,12 +9,8 @@ import controlTypes
 import textInfos
 import ui
 import config
-from NVDAObjects.window.winword import WordDocumentTextInfo
-from NVDAObjects.window.winword import BrowseModeWordDocumentTextInfo
-from displayModel import EditableTextDisplayModelTextInfo
 from collections.abc import Generator
 from enum import IntEnum
-import sys
 
 MAX_LINES = 250  # give up after searching this many lines
 PREFERRED_CHUNK_SIZE = 1024  # preferred size of chunk sent to synthesizer at one time
@@ -50,14 +46,7 @@ def _getTextInfoAtCaret() -> textInfos.TextInfo:
 
 
 def _isAcceptableTextInfo(ti: textInfos.TextInfo) -> bool:
-	acceptable = True
-	# disallow if in a Word document and not using UIA, as Word has performance issues
-	if isinstance(ti, WordDocumentTextInfo) or isinstance(ti, BrowseModeWordDocumentTextInfo):  # noqa: SIM101
-		acceptable = False
-	# disallow if EditableTextDisplayModelTextInfo, as has performance issues (TextPad for example)
-	if isinstance(ti, EditableTextDisplayModelTextInfo):
-		acceptable = False
-	return acceptable
+	return True
 
 
 def _isLastLineOfParagraph(line: str) -> bool:
@@ -198,15 +187,6 @@ def moveToSingleLineBreakParagraph(
 	moved = _moveTextInfoToSingleLineBreakParagraph(nextParagraph, ti)
 	if moved:
 		ti.updateCaret()
-		if sys.platform == "win32":
-			from NVDAObjects.UIA import UIATextInfo
-		else:
-			# Linux has no UI Automation; isinstance against an empty tuple is always False.
-			UIATextInfo = ()
-
-		if isinstance(ti, UIATextInfo):
-			# Updating caret position in UIATextInfo does not scroll the display. Force it to scroll here.
-			ti._rangeObj.ScrollIntoView(False)
 		if speakNew:
 			speakSingleLineBreakParagraph(ti)
 	else:
@@ -293,15 +273,6 @@ def moveToMultiLineBreakParagraph(
 	moved = _moveTextInfoToMultiLineBreakParagraph(nextParagraph, ti)
 	if moved:
 		ti.updateCaret()
-		if sys.platform == "win32":
-			from NVDAObjects.UIA import UIATextInfo
-		else:
-			# Linux has no UI Automation; isinstance against an empty tuple is always False.
-			UIATextInfo = ()
-
-		if isinstance(ti, UIATextInfo):
-			# Updating caret position in UIATextInfo does not scroll the display. Force it to scroll here.
-			ti._rangeObj.ScrollIntoView(False)
 		if speakNew:
 			speakMultiLineBreakParagraph(ti)
 	else:

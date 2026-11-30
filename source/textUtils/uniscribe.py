@@ -6,15 +6,9 @@
 """Wrapper functions for NVDAHelper uniscribe functions."""
 
 import ctypes
-import sys
 from collections.abc import Generator
 
-# The boundaries come back in UTF-16 code units, and the buffer is sliced with them; a c_wchar
-# buffer counts code units only on Windows.
-if sys.platform == "win32":
-	_createUtf16Buffer = ctypes.create_unicode_buffer
-else:
-	from linuxPlatform.utf16 import Utf16Buffer as _createUtf16Buffer
+from linuxPlatform.utf16 import Utf16Buffer as _createUtf16Buffer
 
 
 def splitAtCharacterBoundaries(text: str) -> Generator[str]:

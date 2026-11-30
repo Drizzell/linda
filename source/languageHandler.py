@@ -3,81 +3,45 @@
 # This file may be used under the terms of the GNU General Public License, version 2 or later, as modified by the NVDA license.
 # For full terms and any additional permissions, see the NVDA license file: https://github.com/nvaccess/nvda/blob/master/copying.txt
 
-"""Language and localization support.
-This module assists in NVDA going global through language services
-such as converting Windows locale ID's to friendly names and presenting available languages.
-"""
+"""Language and localization support."""
 
-import os  # noqa: I001
-import ctypes
-
+import enum
+import gettext
+import locale
+import os
 import weakref
 
-import locale
-import gettext
-import enum
 import globalVars
+from linuxPlatform import branding, posixLocale
 from logHandler import log
-import winBindings.kernel32
-import winKernel
 from utils._deprecate import RemovedSymbol, handleDeprecations
 
-import sys
-
-if sys.platform != "win32":
-	from linuxPlatform import posixLocale
-
-# a few Windows locale constants
 LOCALE_USER_DEFAULT = 0x400
 LOCALE_CUSTOM_UNSPECIFIED = 0x1000
-
-# A constant returned when asking Windows for a default code page for a given locale
-# and its code page is the default code page for non Unicode programs set in Windows.
 CP_ACP = "0"
-
-#: Returned from L{localeNameToWindowsLCID} when the locale name cannot be mapped to a locale identifier.
-#: This might be because Windows doesn't know about the locale (e.g. "an"),
-#: because it is not a standardized locale name anywhere (e.g. "zz")
-#: or because it is not a legal locale name (e.g. "zzzz").
-LCID_NONE = 0  # 0 used instead of None for backwards compatibility.
+LCID_NONE = 0
 
 LANGS_WITHOUT_TRANSLATIONS: frozenset[str] = frozenset(("en",))
 
 _language: str | None = None
-"""Language of NVDA's UI.
-"""
-
 installedTranslation: weakref.ReferenceType | None = None
-"""Saved copy of the installed translation for ease of wrapping.
-"""
 
 _LCID_TO_LOCALE_NAME_OVERRIDES = {
-	# Windows reports these as "ku-Arab-IQ".
 	0x0092: "ckb",  # Central Kurdish
 	0x0492: "ckb",  # Central Kurdish - Iraq
 	0x7C92: "ckb",  # Central Kurdish
 }
-"""
-Map Windows locale identifiers to the language codes NVDA uses,
-for identifiers where NVDA's code differs from the one reported by Windows.
-Checked before `winKernel.LCIDToLocaleName`.
-"""
-
 
 __getattr__ = handleDeprecations(
 	RemovedSymbol(
 		"LCIDS_TO_TRANSLATED_LOCALES",
 		_LCID_TO_LOCALE_NAME_OVERRIDES,
-		message="Use languageHandler.windowsLCIDToLocaleName or winKernel.LCIDToLocaleName instead.",
+		message="Use languageHandler.windowsLCIDToLocaleName instead.",
 	),
 )
-"""Module level `__getattr__` used to preserve backward compatibility."""
 
 
 class LOCALE(enum.IntEnum):
-	# Represents NLS constants which can be used with `GetLocaleInfoEx` or `GetLocaleInfoW`
-	# Full list of these constants is available at:
-	# https://docs.microsoft.com/en-us/windows/win32/intl/locale-information-constants
 	SLANGUAGE = 0x2
 	SLIST = 0xC
 	IMEASURE = 0xD
@@ -88,94 +52,40 @@ class LOCALE(enum.IntEnum):
 
 
 def isNormalizedWin32Locale(localeName: str) -> bool:
-	"""Checks if the given locale is in a form which can be used by Win32 locale functions such as
-	`GetLocaleInfoEx`. See `normalizeLocaleForWin32` for more comments."""
 	hyphensCount = localeName.count("-")
 	underscoresCount = localeName.count("_")
 	if not hyphensCount and not underscoresCount:
 		return True
-	if hyphensCount:  # noqa: SIM103
-		return True
-	return False
+	return bool(hyphensCount)
 
 
 def normalizeLocaleForWin32(localeName: str) -> str:
-	"""Converts given locale to a form which can be used by Win32 locale functions such as
-	`GetLocaleInfoEx` unless locale is normalized already.
-	Uses hyphen as a language/country separator taking care not to replace underscores used
-	as a separator between country name and alternate order specifiers.
-	For example locales using alternate sorts see:
-	https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-lcid/e6a54e86-9660-44fa-a005-d00da97722f2
-	While NVDA does not support locales requiring multiple sorting orders users may still have their Windows
-	set to such locale and if all underscores were replaced unconditionally
-	we would be unable to generate Python locale from their default UI language.
-	"""
 	if not isNormalizedWin32Locale(localeName):
 		localeName = localeName.replace("_", "-", 1)
 	return localeName
 
 
 def localeNameToWindowsLCID(localeName: str) -> int:
-	"""Retrieves the Windows locale identifier (LCID) for the given locale name
-	@param localeName: a string of 2letterLanguage_2letterCountry
-	or just language (2letterLanguage or 3letterLanguage)
-	@returns: a Windows LCID or L{LCID_NONE} if it could not be retrieved.
-	"""
-	if sys.platform != "win32":
-		# Locale identifiers are Windows' own; Linux names locales and has nothing to convert to.
-		return LCID_NONE
-	# Windows Vista (NT 6.0) and later is able to convert locale names to LCIDs.
-	# Because NVDA supports Windows 7 (NT 6.1) SP1 and later, just use it directly.
-	localeName = normalizeLocaleForWin32(localeName)
-	LCID = winBindings.kernel32.LocaleNameToLCID(localeName, 0)
-	# #6259: In Windows 10, LOCALE_CUSTOM_UNSPECIFIED is returned for any locale name unknown to Windows.
-	# This was observed for Aragonese ("an").
-	# See https://msdn.microsoft.com/en-us/library/system.globalization.cultureinfo.lcid(v=vs.110).aspx.
-	if LCID == LOCALE_CUSTOM_UNSPECIFIED:
-		LCID = LCID_NONE
-	return LCID
+	return LCID_NONE
 
 
 def windowsLCIDToLocaleName(lcid: int) -> str | None:
-	"""
-	Gets a normalized locale from a Windows LCID.
-
-	NVDA should avoid relying on LCIDs in future, as they have been deprecated by MS:
-	https://docs.microsoft.com/en-us/globalization/locale/locale-names
-	"""
+	"""Gets a normalized locale from a Windows LCID."""
 	localeName = _LCID_TO_LOCALE_NAME_OVERRIDES.get(lcid)
-	if not localeName and sys.platform != "win32":
-		# Python's own table of Windows locale identifiers, for identifiers that come with content.
+	if not localeName:
 		localeName = locale.windows_locale.get(lcid)
-	elif not localeName:
-		localeName = winKernel.LCIDToLocaleName(lcid)
 	if localeName:
 		return normalizeLanguage(localeName)
+	return None
 
 
 def getLanguageDescription(language: str) -> str | None:
-	"""Finds out the description (localized full name) of a given local name"""
+	"""Finds out the description (localized full name) of a given locale name."""
 	if language == "Windows":
-		# Translators: the label for the Windows default NVDA interface language.
+		# Translators: the label for the system default NVDA interface language.
 		return _("User default")
-	desc: str | None = None
-	LCID = localeNameToWindowsLCID(language)
-	if LCID is not LCID_NONE:
-		buf = ctypes.create_unicode_buffer(1024)
-		# If the original locale didn't have country info (was just language) then make sure we just get language from Windows
-		if "_" not in language:
-			res = winBindings.kernel32.GetLocaleInfo(LCID, LOCALE.SLANGDISPLAYNAME, buf, 1024)
-		else:
-			res = 0
-		if res == 0:
-			res = winBindings.kernel32.GetLocaleInfo(LCID, LOCALE.SLANGUAGE, buf, 1024)
-		desc = str(buf.value)
-	if sys.platform != "win32":
-		desc = posixLocale.languageDescription(language)
+	desc: str | None = posixLocale.languageDescription(language)
 	if not desc:
-		# Some hard-coded descriptions where we know the language fails on various configurations.
-		# Imported lazily since langs description are translatable
-		# and `languageHandler` is responsible for setting the translation.
 		import localesData
 
 		desc = localesData.LANG_NAMES_TO_LOCALIZED_DESCS.get(language, None)
@@ -185,122 +95,41 @@ def getLanguageDescription(language: str) -> str | None:
 
 
 def englishLanguageNameFromNVDALocale(localeName: str) -> str | None:
-	"""Returns either English name of the given language  using `GetLocaleInfoEx` or None
-	if the given locale is not known to Windows."""
-	if sys.platform != "win32":
-		return posixLocale.englishLanguageName(localeName)
-	localeName = normalizeLocaleForWin32(localeName)
-	buffLength = winBindings.kernel32.GetLocaleInfoEx(localeName, LOCALE.SENGLISHLANGUAGENAME, None, 0)
-	if buffLength:
-		buf = ctypes.create_unicode_buffer(buffLength)
-		winBindings.kernel32.GetLocaleInfoEx(localeName, LOCALE.SENGLISHLANGUAGENAME, buf, buffLength)
-		langName = buf.value
-		if "Unknown" in langName:
-			# Windows 10 returns 'Unknown' for locales not known to Windows
-			# even though documentation states that in case of an unknown locale 0 is returned.
-			return None
-		try:
-			langName.encode("ascii")
-			return langName
-		except UnicodeEncodeError:
-			# The language name cannot be encoded in ASCII which unfortunately means we wonn't be able
-			# to set Python's locale to it (Python issue 26024).
-			# this has been observed for Norwegian
-			# (language name as returned from Windows is 'Norwegian Bokmål').
-			# Thankfully keeping just the ASCII part of the string yields the desired result.
-			partsList = []
-			for part in langName.split():
-				try:
-					part.encode("ascii")
-					partsList.append(part)
-				except UnicodeEncodeError:
-					continue
-			return " ".join(partsList)
-	return None
+	return posixLocale.englishLanguageName(localeName)
 
 
 def englishCountryNameFromNVDALocale(localeName: str) -> str | None:
-	"""Returns either English name of the given country using GetLocaleInfoEx or None
-	if the given locale is not known to Windows."""
-	if sys.platform != "win32":
-		return posixLocale.englishCountryName(localeName)
-	localeName = normalizeLocaleForWin32(localeName)
-	buffLength = winBindings.kernel32.GetLocaleInfoEx(localeName, LOCALE.SENGLISHCOUNTRYNAME, None, 0)
-	if buffLength:
-		buf = ctypes.create_unicode_buffer(buffLength)
-		winBindings.kernel32.GetLocaleInfoEx(localeName, LOCALE.SENGLISHCOUNTRYNAME, buf, buffLength)
-		if "Unknown" in buf.value:
-			# Windows 10 returns 'Unknown region' for locales not known to Windows
-			# even though documentation states that in case of an unknown locale 0 is returned.
-			return None
-		# Country name can contain dots such as 'Hong Kong S.A.R.'.
-		# Python's `setlocale` cannot deal with that.
-		# Removing dots works though.
-		return buf.value.replace(".", "")
-	return None
+	return posixLocale.englishCountryName(localeName)
 
 
 def ansiCodePageFromNVDALocale(localeName: str) -> str | None:
-	"""Returns either ANSI code page for a given locale using GetLocaleInfoEx or None
-	if the given locale is not known to Windows."""
-	if sys.platform != "win32":
-		return posixLocale.ansiCodePage(localeName)
-	localeName = normalizeLocaleForWin32(localeName)
-	# Windows 10 returns English code page (1252) for locales not known to Windows
-	# even though documentation states that in case of an unknown locale 0 is returned.
-	# This means that it is impossible to differentiate locales that are unknown
-	# and locales using 1252 as ANSI code page.
-	# Use `englishCountryNameFromNVDALocale` to determine if the given locale is supported or not
-	# before attempting to retrieve code page.
-	if not englishCountryNameFromNVDALocale(localeName):
-		return None
-	buffLength = winBindings.kernel32.GetLocaleInfoEx(localeName, LOCALE.IDEFAULTANSICODEPAGE, None, 0)
-	if buffLength:
-		buf = ctypes.create_unicode_buffer(buffLength)
-		winBindings.kernel32.GetLocaleInfoEx(localeName, LOCALE.IDEFAULTANSICODEPAGE, buf, buffLength)
-		codePage = buf.value
-		if codePage == CP_ACP:
-			# Some locales such as Hindi are Unicode only i.e. they don't have specific ANSI code page.
-			# In such case code page should be set to the default ANSI code page of the system.
-			codePage = str(winBindings.kernel32.GetACP())
-		return codePage
-	return None
+	return posixLocale.ansiCodePage(localeName)
 
 
 def listNVDALocales() -> list[str]:
-	# Make a list of all the locales found in NVDA's locale dir
 	localesDir = os.path.join(globalVars.appDir, "locale")
 	locales = [
 		x
 		for x in os.listdir(localesDir)
 		if os.path.isfile(os.path.join(localesDir, x, "LC_MESSAGES", "nvda.mo"))
 	]
-	# Make sure that en (english) is in the list as it may not have any locale files, but is default
 	if "en" not in locales:
 		locales.append("en")
 		locales.sort()
-	# include a 'user default, windows' language,
-	# which just represents the default language for this user account
 	locales.insert(0, "Windows")
 	return locales
 
 
 def getAvailableLanguages(presentational: bool = False) -> list[tuple[str, str]]:
-	"""generates a list of locale names, plus their full localized language and country names.
-	@param presentational: whether this is meant to be shown alphabetically by language description
-	"""
+	"""Generates a list of locale names, plus their full localized language and country names."""
 	locales = listNVDALocales()
-	# Prepare a 2-tuple list of language code and human readable language description.
 	langs = [(lc, getLanguageDescription(lc)) for lc in locales]
-	# Translators: The pattern defining how languages are displayed and sorted in in the general
-	# setting panel language list. Use "{desc}, {lc}" (most languages) to display first full language
-
-	# name and then ISO; use "{lc}, {desc}" to display first ISO language code and then full language name.
+	# Translators: The pattern defining how languages are displayed and sorted in the general
+	# setting panel language list.
 	fullDescPattern = _("{desc}, {lc}")
 	isDescFirst = fullDescPattern.find("{desc}") < fullDescPattern.find("{lc}")
 	if presentational and isDescFirst:
 		langs.sort(key=lambda lang: locale.strxfrm(lang[1] if lang[1] else lang[0]))
-	# Make sure that the 'user default' language is first in the list.
 	for index, lang in enumerate(langs):
 		if lang[0] == "Windows":
 			break
@@ -317,18 +146,8 @@ def isLanguageForced() -> bool:
 
 
 def getWindowsLanguage():
-	"""
-	Fetches the locale name of the user's configured language in Windows.
-	"""
-	if sys.platform != "win32":
-		return posixLocale.uiLanguage(listNVDALocales())
-	windowsLCID = winBindings.kernel32.GetUserDefaultUILanguage()
-	localeName = windowsLCIDToLocaleName(windowsLCID)
-	if localeName:
-		localeName = normalizeLanguage(localeName)
-	else:
-		localeName = "en"
-	return localeName
+	"""Fetches the locale name of the user's configured UI language."""
+	return posixLocale.uiLanguage(listNVDALocales())
 
 
 def _createGettextTranslation(
@@ -345,24 +164,13 @@ def _createGettextTranslation(
 
 
 def setLanguage(lang: str) -> None:
-	"""
-	Sets the following using `lang` such as "en", "ru_RU", or "es-ES". Use "Windows" to use the system locale
-	 - the windows locale for the thread (fallback to system locale)
-	 - the translation service (fallback to English)
-	 - Current NVDA language (match the translation service)
-	 - the python locale for the thread (match the translation service, fallback to system default)
-	"""
+	"""Sets the translation service and process locale for `lang`."""
 	global _language
 
 	if lang == "Windows":
 		localeName = getWindowsLanguage()
 	else:
 		localeName = lang
-		# Set the windows locale for this thread (NVDA core) to this locale.
-		LCID = localeNameToWindowsLCID(lang)
-		# Threads have no locale of their own on Linux; setLocale below sets the process's.
-		if sys.platform == "win32" and winBindings.kernel32.SetThreadLocale(LCID) == 0:
-			log.debugWarning(f"couldn't set windows thread locale to {lang}")
 
 	trans, validatedLocalName = _createGettextTranslation(localeName)
 	if trans is None and "_" in localeName:
@@ -372,10 +180,7 @@ def setLanguage(lang: str) -> None:
 		trans, validatedLocalName = _createGettextTranslation("en")
 	_language = validatedLocalName
 
-	if sys.platform != "win32":
-		from linuxPlatform import branding
-
-		trans = branding.RenamingTranslations(trans)
+	trans = branding.RenamingTranslations(trans)
 	trans.install(names=["pgettext", "npgettext", "ngettext"])
 	setLocale(getLanguage())
 
@@ -384,25 +189,16 @@ def setLanguage(lang: str) -> None:
 
 
 def localeStringFromLocaleCode(localeCode: str) -> str:
-	"""Given an NVDA locale such as 'en' or or a Windows locale such as 'pl_PL'
-	creates a locale representation in a standard form for Win32
-	which can be safely passed to Python's `setlocale`.
-	The required format is:
-	'englishLanguageName_englishCountryName.localeANSICodePage'
-	Raises exception if the given locale is not known to Windows.
-	"""
 	normalizedLocaleCode = normalizeLocaleForWin32(localeCode)
 	langName = englishLanguageNameFromNVDALocale(normalizedLocaleCode)
 	if langName is None:
-		raise ValueError(f"Locale code {localeCode} not supported by Windows")
+		raise ValueError(f"Locale code {localeCode} not supported")
 	countryName = englishCountryNameFromNVDALocale(normalizedLocaleCode)
 	codePage = ansiCodePageFromNVDALocale(normalizedLocaleCode)
 	return f"{langName}_{countryName}.{codePage}"
 
 
 def _setPythonLocale(localeString: str) -> bool:
-	"""Sets Python locale to a specified one.
-	Returns `True` if succesfull `False` if locale cannot be set or retrieved."""
 	try:
 		locale.setlocale(locale.LC_ALL, localeString)
 		locale.getlocale()
@@ -417,53 +213,7 @@ def _setPythonLocale(localeString: str) -> bool:
 
 
 def setLocale(localeName: str) -> None:
-	"""
-	Set python's locale using a `localeName` such as "en", "ru_RU", or "es-ES".
-	Will fallback on current NVDA language if it cannot be set and finally fallback to the system locale.
-	Passing NVDA locales straight to python `locale.setlocale` does now work since it tries to normalize the
-	parameter using `locale.normalize` which results in locales unknown to Windows (Python issue 37945).
-	For example executing: `locale.setlocale(locale.LC_ALL, "pl")`
-	results in locale being set to `('pl_PL', 'ISO8859-2')`
-	which is meaningless to Windows,
-	"""
-	if sys.platform != "win32":
-		posixLocale.setLocale(localeName)
-		return
-	originalLocaleName = localeName
-	localeString = ""
-	try:
-		localeString = localeStringFromLocaleCode(localeName)
-		log.debug(f"Win32 locale string from locale code is {localeString}")
-	except ValueError:
-		log.debugWarning(f"Locale {localeName} not supported by Windows")
-	if localeString and _setPythonLocale(localeString):
-		return
-	# The full form langName_country either cannot be retrieved from Windows
-	# or Python cannot be set to that locale.
-	# Try just with the language name.
-	if "_" in localeName:
-		localeName = localeName.split("_")[0]
-		try:
-			localeString = localeStringFromLocaleCode(localeName)
-			log.debug(f"Win32 locale string from locale code is {localeString}")
-		except ValueError:
-			log.debugWarning(f"Locale {localeName} not supported by Windows")
-	if localeString and _setPythonLocale(localeString):
-		return
-	# As a final fallback try setting locale just to the English name of the given language.
-	localeFromLang = englishLanguageNameFromNVDALocale(localeName)
-	if localeFromLang and _setPythonLocale(localeFromLang):
-		return
-	# Either Windows does not know the locale, or Python is unable to handle it.
-	# reset to default locale
-	if originalLocaleName == getLanguage():
-		# reset to system locale default if we can't set the current lang's locale
-		locale.setlocale(locale.LC_ALL, "")
-		log.debugWarning("set python locale to system default")
-	else:
-		log.debugWarning(f"setting python locale to the current language {getLanguage()}")
-		# fallback and try to reset the locale to the current lang
-		setLocale(getLanguage())
+	posixLocale.setLocale(localeName)
 
 
 def getLanguage() -> str:
@@ -471,10 +221,7 @@ def getLanguage() -> str:
 
 
 def normalizeLanguage(lang: str) -> str | None:
-	"""
-	Normalizes a  language-dialect string  in to a standard form we can deal with.
-	Converts  any dash to underline, and makes sure that language is lowercase and dialect is upercase.
-	"""
+	"""Normalizes a language-dialect string into a standard form."""
 	lang = lang.replace("-", "_")
 	ld = lang.split("_")
 	ld[0] = ld[0].lower()
@@ -487,23 +234,10 @@ def normalizeLanguage(lang: str) -> str | None:
 
 
 def useImperialMeasurements() -> bool:
-	"""
-	Whether or not measurements should be reported as imperial, rather than metric.
-	"""
-	if sys.platform != "win32":
-		return posixLocale.usesImperialMeasurements()
-	bufLength = 2
-	buf = ctypes.create_unicode_buffer(bufLength)
-	if not winBindings.kernel32.GetLocaleInfoEx(None, LOCALE.IMEASURE, buf, bufLength):
-		raise RuntimeError("LOCALE.IMEASURE not supported")
-	return buf.value == "1"
+	"""Whether measurements should be reported as imperial rather than metric."""
+	return posixLocale.usesImperialMeasurements()
 
 
 def stripLocaleFromLangCode(langWithOptionalLocale: str) -> str:
-	"""
-	Get the lang code eg "en" for "en-au" or "chr" for "chr-US-Qaaa-x-west".
-	@param langWithOptionalLocale: may already be language only, or include locale specifier
-	(e.g. "en" or "en-au").
-	@return The language only part, before the first dash.
-	"""
+	"""Get the lang code e.g. 'en' for 'en-au' or 'chr' for 'chr-US-Qaaa-x-west'."""
 	return langWithOptionalLocale.split("-")[0]

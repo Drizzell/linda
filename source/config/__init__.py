@@ -10,15 +10,11 @@ In addition, this module provides three actions: profile switch notifier, an act
 For the latter two actions, one can perform actions prior to and/or after they take place.
 """
 
-from collections.abc import Collection  # noqa: I001
-from enum import Enum
+from enum import Enum  # noqa: I001
 from typing import Any
 from addonAPIVersion import BACK_COMPAT_TO
 
-import globalVars
-from linuxPlatform.windowsOnly import winreg
 import os
-import sys
 import errno
 import itertools
 import contextlib
@@ -28,9 +24,6 @@ from configobj import ConfigObj
 from configobj.validate import Validator
 from logHandler import log
 import logging
-from utils.caseInsensitiveCollections import CaseInsensitiveSet
-import winBindings.shell32
-from shlobj import FolderId, SHGetKnownFolderPath
 import baseObject
 import easeOfAccess
 from fileUtils import FaultTolerantFile
@@ -123,77 +116,12 @@ def saveOnExit():
 
 
 def isInstalledCopy() -> bool:
-	"""Checks to see if this running copy of NVDA is installed on the system"""
-	if sys.platform != "win32":
-		# Nothing installs NVDA on Linux, so every copy runs from where it was unpacked.
-		return False
-	try:
-		k = winreg.OpenKey(
-			winreg.HKEY_LOCAL_MACHINE,
-			_RegistryKey.INSTALLED_COPY.value,
-		)
-	except FileNotFoundError:
-		log.debug(
-			f"Unable to find isInstalledCopy registry key {_RegistryKey.INSTALLED_COPY}"
-			"- this is not an installed copy.",
-		)
-		return False
-	except OSError:
-		log.error(  # noqa: G201
-			f"Unable to open isInstalledCopy registry key {_RegistryKey.INSTALLED_COPY}",
-			exc_info=True,
-		)
-		return False
-
-	try:
-		instDir = winreg.QueryValueEx(k, "UninstallDirectory")[0]
-	except FileNotFoundError:
-		log.debug(
-			f"Unable to find UninstallDirectory value for {_RegistryKey.INSTALLED_COPY}"
-			"- this may not be an installed copy.",
-		)
-		return False
-	except OSError:
-		log.error("Unable to query isInstalledCopy registry key", exc_info=True)  # noqa: G201
-		return False
-
-	k.Close()
-	try:
-		return os.stat(instDir) == os.stat(globalVars.appDir)
-	except (OSError, FileNotFoundError):
-		log.error(  # noqa: G201
-			"Failed to access the installed NVDA directory,"
-			"or, a portable copy failed to access the current NVDA app directory",
-			exc_info=True,
-		)
-		return False
+	"""Checks to see if this running copy of NVDA is installed on the system."""
+	return False
 
 
 def getInstalledUserConfigPath() -> str | None:
-	if sys.platform != "win32":
-		# Nothing installs NVDA on Linux, so there is no installed copy's configuration.
-		return None
-	try:
-		winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _RegistryKey.NVDA.value)
-	except FileNotFoundError:
-		log.debug("Could not find nvda registry key, NVDA is not currently installed")
-		return None
-	except OSError:
-		log.error("Could not open nvda registry key", exc_info=True)  # noqa: G201
-		return None
-
-	if NVDAState._configInLocalAppDataEnabled():
-		configFolder = FolderId.LOCAL_APP_DATA
-	else:
-		configFolder = FolderId.ROAMING_APP_DATA
-
-	configParent = SHGetKnownFolderPath(configFolder)
-	try:
-		return os.path.join(configParent, "nvda")
-	except OSError:
-		# (#13242) There is some uncertainty as to how this could be caused
-		log.debugWarning("Installed user config is not in local app data", exc_info=True)
-		return None
+	return None
 
 
 def getUserDefaultConfigPath(useInstalledPathIfExists=False):
@@ -202,24 +130,9 @@ def getUserDefaultConfigPath(useInstalledPathIfExists=False):
 	which includes temporary copies.
 	Most callers will want the C{NVDAState.WritePaths.configDir variable} instead.
 	"""
-	if sys.platform != "win32":
-		# The XDG configuration directory wherever NVDA runs from, so no copy writes into its own tree.
-		from linuxPlatform import xdg
+	from linuxPlatform import xdg
 
-		return xdg.userConfigDir()
-	installedUserConfigPath = getInstalledUserConfigPath()
-	if installedUserConfigPath and (
-		isInstalledCopy() or isAppX or (useInstalledPathIfExists and os.path.isdir(installedUserConfigPath))
-	):
-		if isAppX:
-			# NVDA is running as a Windows Store application.
-			# Although Windows will redirect %APPDATA% to a user directory specific to the Windows Store application,
-			# It also makes existing %APPDATA% files available here.
-			# We cannot share NVDA user config directories  with other copies of NVDA as their config may be using add-ons
-			# Therefore add a suffix to the directory to make it specific to Windows Store application versions.
-			installedUserConfigPath += "_appx"
-		return installedUserConfigPath
-	return os.path.join(globalVars.appDir, "userConfig")
+	return xdg.userConfigDir()
 
 
 SCRATCH_PAD_ONLY_DIRS = (
@@ -296,16 +209,8 @@ def setStartAfterLogon(enable: bool) -> None:
 	easeOfAccess.setAutoStart(easeOfAccess.AutoStartContext.AFTER_LOGON, enable)
 
 
-SLAVE_FILENAME = os.path.join(globalVars.appDir, "nvda_slave.exe")
-
-
 def getStartOnLogonScreen() -> bool:
-	"""Not to be confused with getStartAfterLogon.
-
-	Checks if NVDA is set to start on the logon screen.
-
-	Checks related easeOfAccess local machine registry keys.
-	"""
+	"""Checks if NVDA is set to start on the logon screen."""
 	return easeOfAccess.willAutoStart(easeOfAccess.AutoStartContext.ON_LOGON_SCREEN)
 
 
@@ -313,166 +218,11 @@ def _setStartOnLogonScreen(enable: bool) -> None:
 	easeOfAccess.setAutoStart(easeOfAccess.AutoStartContext.ON_LOGON_SCREEN, enable)
 
 
-def setSystemConfigToCurrentConfig(*, addonsToCopy: Collection[str] = ()):
-	"""
-	Replaces the system configuration with the current user configuration.
-
-	:param addonsToCopy: IDs of the add-ons to copy, defaults to ()
-		.. warning::
-			Only enabled add-ons should be copied.
-			Providing IDs of add-ons that are disabled may cause unexpected results,
-			especially for add-ons that are not compatible with the current API version.
-	:raises installer.RetriableFailure: If copying the user to the system config fails.
-	:raises RuntimeError: If calling ``nvda_slave`` fails for some other reason.
-	"""
-	fromPath = WritePaths.configDir
-	if winBindings.shell32.IsUserAnAdmin():
-		_setSystemConfig(fromPath, addonsToCopy=addonsToCopy)
-	else:
-		import systemUtils
-
-		res = systemUtils.execElevated(
-			SLAVE_FILENAME,
-			("setNvdaSystemConfig", fromPath, *addonsToCopy),
-			wait=True,
-		)
-		if res == 2:
-			import installer
-
-			raise installer.RetriableFailure
-		elif res != 0:
-			raise RuntimeError("Slave failure")
-
-
-def _setSystemConfig(
-	fromPath: str,
-	*,
-	prefix: str = sys.prefix,
-	addonsToCopy: Collection[str] = (),
-	isMigration: bool = False,
-):
-	"""
-	Sets the system config to that in ``fromPath``.
-
-	:param fromPath: Path to config directory to copy.
-	:param prefix: Directory in which to set the system config, defaults to :attr:`sys.prefix`.
-			The system config will be in a ``systemConfig`` subdirectory of this directory.
-	:param addonsToCopy: List of add-on IDs to include in the system configuration, defaults to `()`.
-	:param isMigration: Whether this is a migration from one system config location to another, defaults to ``False``.
-		When this is ``True``, the ``addons/`` directory and ``addonsState.pickle``/``addonsState.json`` in ``fromPath`` will be copied as-is, if they exist.
-	"""
-	import installer  # noqa: I001
-	import addonHandler
-
-	toPath = os.path.join(prefix, "systemConfig")
-	log.debug("Copying config to systemconfig dir: %s", toPath)
-	if os.path.isdir(toPath):
-		installer.tryRemoveFile(toPath)
-	for curSourceDir, subDirs, files in os.walk(fromPath):
-		if curSourceDir == fromPath:
-			curDestDir = toPath
-			# Don't copy from top-level config dirs we know will be ignored due to security risks.
-			removeSubs = set(SCRATCH_PAD_ONLY_DIRS).intersection(subDirs)
-			for subPath in removeSubs:
-				log.debug("Ignored folder that may contain unpackaged addons: %s", subPath)
-				subDirs.remove(subPath)
-			if not isMigration:
-				# Don't copy the addons state file,
-				# as we will generate a new one based on which add-ons are being copied.
-				# Just in case it still exists, also exclude the old one.
-				stateFilenames = (
-					addonHandler.STATE_FILENAME.casefold(),
-					addonHandler._OLD_STATE_FILENAME.casefold(),
-				)
-				files = [filename for filename in files if filename.casefold() not in stateFilenames]
-		else:
-			relativePath = os.path.relpath(curSourceDir, fromPath)
-			curDestDir = os.path.join(toPath, relativePath)
-			if not isMigration and relativePath.casefold() == "addons":
-				_prepareToCopyAddons(fromPath, toPath, subDirs, addonsToCopy)
-		if not os.path.isdir(curDestDir):
-			os.makedirs(curDestDir)
-		for f in files:
-			# Do not copy executables to the system configuration, as this may cause security risks.
-			# This will also exclude pending updates.
-			if f.casefold().endswith(".exe"):
-				log.debug(
-					"Ignored file %s while copying current user configuration to system configuration" % f,  # noqa: UP031
-				)
-				continue
-			sourceFilePath = os.path.join(curSourceDir, f)
-			destFilePath = os.path.join(curDestDir, f)
-			installer.tryCopyFile(sourceFilePath, destFilePath)
-
-
-def _prepareToCopyAddons(fromPath: str, toPath: str, addonDirs: list[str], addonsToCopy: Collection[str]):
-	"""Determine which add-on directories to copy to the system profile, and create the appropriate addonsState file.
-
-	.. Note::
-		While this function returns ``None``, it has two major side-effects:
-		1. The ``addonDirs`` list is mutated to contain only the add-ons that should be copied.
-		2. A new `addonsState.pickle` is created in ``toPath``.
-
-	:param fromPath: Root of the source configuration directory.
-	:param toPath: Root of the destination configuration directory
-	:param addonDirs: Subdirectories of ``addons/`` in ``fromPath``.
-		This will be mutated to only contain the add-ons that should be copied.
-	:param addonsToCopy: Add-on IDs of the add-ons that should be copied.
-	"""
-	from addonStore.models.status import AddonStateCategory  # noqa: I001
-	import addonHandler
-
-	addonsToCopy = CaseInsensitiveSet(addonsToCopy)
-	allAddons = addonDirs[:]
-	addonDirs.clear()
-	addonDirs.extend(addon for addon in allAddons if addon.casefold() in addonsToCopy)
-	if addonDirs:
-		log.debug(f"Copying add-ons: {', '.join(addonDirs)}")
-		# We are copying add-ons, so we need to generate a new addons state file.
-		# If no add-ons have their compatibility overridden, the file will not be saved, but this is fine.
-		userAddonsState = addonHandler.AddonsState()
-		userAddonsState._load(os.path.join(fromPath, addonHandler.STATE_FILENAME))
-		systemAddonsState = addonHandler.AddonsState()
-		systemAddonsState.manualOverridesAPIVersion = userAddonsState.manualOverridesAPIVersion
-		systemAddonsState[AddonStateCategory.OVERRIDE_COMPATIBILITY] = (
-			userAddonsState[AddonStateCategory.OVERRIDE_COMPATIBILITY] & addonsToCopy
-		)
-		systemAddonsState._save(statePath=os.path.join(toPath, addonHandler.STATE_FILENAME))
-	else:
-		log.debug("No add-ons to copy.")
-
-
 def setStartOnLogonScreen(enable: bool) -> None:
-	"""
-	Not to be confused with setStartAfterLogon.
-
-	Toggle whether NVDA starts on the logon screen automatically.
-	On failure to set, retries with escalated permissions.
-
-	Raises a RuntimeError on failure.
-	"""
+	"""Toggle whether NVDA starts on the logon screen automatically."""
 	if getStartOnLogonScreen() == enable:
 		return
-	try:
-		# Try setting it directly.
-		_setStartOnLogonScreen(enable)
-	except OSError:
-		log.debugWarning(
-			"Failed to set start on logon screen's config, retrying elevated.",
-			exc_info=True,
-		)
-		# We probably don't have admin privs, so we need to elevate to do this using the slave.
-		import systemUtils
-
-		if (
-			systemUtils.execElevated(
-				SLAVE_FILENAME,
-				("config_setStartOnLogonScreen", "%d" % enable),  # noqa: UP031
-				wait=True,
-			)
-			!= 0
-		):
-			raise RuntimeError("Slave failed to set startOnLogonScreen")
+	_setStartOnLogonScreen(enable)
 
 
 def _transformSpec(spec: ConfigObj):

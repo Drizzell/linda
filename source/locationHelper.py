@@ -7,7 +7,6 @@
 
 import math  # noqa: I001
 from typing import NamedTuple
-import windowUtils
 import winUser
 from ctypes.wintypes import RECT, POINT, DWORD
 import wx
@@ -173,22 +172,6 @@ class Point(_Point):
 		"""Converts self to a L{ctypes.wintypes.POINT}"""
 		return POINT(self.x, self.y)
 
-	def toLogical(self, hwnd):
-		"""Converts self from physical to logical coordinates and returns a new L{Point}."""
-		return Point(*windowUtils.physicalToLogicalPoint(hwnd, *self))
-
-	def toPhysical(self, hwnd):
-		"""Converts self from logical to physical coordinates and returns a new L{Point}"""
-		return Point(*windowUtils.logicalToPhysicalPoint(hwnd, *self))
-
-	def toClient(self, hwnd):
-		"""Converts self from screen to client coordinates and returns a new L{Point}"""
-		return Point(*winUser.ScreenToClient(hwnd, *self))
-
-	def toScreen(self, hwnd):
-		"""Converts self from client to screen coordinates and returns a new L{Point}"""
-		return Point(*winUser.ClientToScreen(hwnd, *self))
-
 
 class _RectMixin:
 	"""Mix-in class for properties shared between RectLTRB and RectLTWH classes"""
@@ -267,32 +250,6 @@ class _RectMixin:
 	def toRECT(self):
 		"""Converts self to a L{ctypes.wintypes.RECT}"""
 		return RECT(self.left, self.top, self.right, self.bottom)
-
-	def toLogical(self, hwnd):
-		left, top = self.topLeft.toLogical(hwnd)
-		right, bottom = self.bottomRight.toLogical(hwnd)
-		if isinstance(self, RectLTWH):
-			return RectLTWH(left, top, right - left, bottom - top)
-		return RectLTRB(left, top, right, bottom)
-
-	def toPhysical(self, hwnd):
-		left, top = self.topLeft.toPhysical(hwnd)
-		right, bottom = self.bottomRight.toPhysical(hwnd)
-		if isinstance(self, RectLTWH):
-			return RectLTWH(left, top, right - left, bottom - top)
-		return RectLTRB(left, top, right, bottom)
-
-	def toClient(self, hwnd):
-		left, top = self.topLeft.toClient(hwnd)
-		if isinstance(self, RectLTWH):
-			return RectLTWH(left, top, self.width, self.height)
-		return RectLTRB(left, top, left + self.width, top + self.height)
-
-	def toScreen(self, hwnd):
-		left, top = self.topLeft.toScreen(hwnd)
-		if isinstance(self, RectLTWH):
-			return RectLTWH(left, top, self.width, self.height)
-		return RectLTRB(left, top, left + self.width, top + self.height)
 
 	def toLTRB(self) -> "RectLTRB":
 		if isinstance(self, RectLTWH):

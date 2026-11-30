@@ -144,11 +144,11 @@ def _isTypeChecking(test: ast.expr) -> bool:
 #: The platforms a guard may name, each with whether `sys.platform == platform` holds on Linux.
 GUARD_PLATFORMS = {"win32": False, "linux": True}
 
-#: Standard-library modules that exist only on Windows, apart from winsound, which has a stand-in.
-#: Kept code imports one only under a Windows guard, or takes the name from a linuxPlatform module,
-#: as in `from linuxPlatform.someModule import winreg`, which imports no winreg.
+#: Standard-library modules that exist only on Windows.
+#: Kept code must not import them directly (unless under a Windows guard, or taking an unrelated
+#: name from a linuxPlatform module).
 WINDOWS_ONLY_STDLIB = frozenset(
-	{"_msi", "_overlapped", "_winapi", "_wmi", "msilib", "msvcrt", "nt", "winreg"}
+	{"_msi", "_overlapped", "_winapi", "_wmi", "msilib", "msvcrt", "nt", "winreg", "winsound"}
 )
 
 
@@ -374,7 +374,7 @@ def sweep(tmp_path_factory: pytest.TempPathFactory) -> dict:
 def test_coreMainImportsInOrder(tmp_path: Path):
 	"""Every import core.main() performs succeeds, in core.main()'s order."""
 	result = runProbe(tmp_path, "core")
-	assert len(result["core"]) > 40, "found too few imports in core.main(); has core.py changed shape?"
+	assert len(result["core"]) > 30, "found too few imports in core.main(); has core.py changed shape?"
 	failures = failedCoreSteps(result)
 	assert not failures, "\n\n".join(
 		f"{step['step']} (core.py:{step['line']})\n{describe(step)}" for step in failures
@@ -459,15 +459,6 @@ def test_windowsStdlibModulesAbsent(tmp_path: Path, module: str):
 	assert found == {"inSysModules": False, "findable": False}
 
 
-def test_shadowsRefused(tmp_path: Path):
-	"""A file named after a refused module, anywhere on sys.path or added to a replaced package's
-	search path, never imports."""
-	hazard = runProbe(tmp_path, "hazard", "shadowsRefused")["hazard"]
-	assert hazard["paths"] == {"NVDAHelper": [], "comtypes.gen": []}
-	imported = {module: o for module, o in hazard["outcomes"].items() if o["raised"] != "ModuleNotFoundError"}
-	assert not imported, imported
-
-
 def test_mimetypesKnowsHtml(tmp_path: Path):
 	"""mimetypes reads the Windows registry when winreg imports; with none, it uses its own table."""
 	assert runProbe(tmp_path, "hazard", "mimetypes")["hazard"]["guess"] == "text/html"
@@ -480,7 +471,7 @@ def test_subprocessRuns(tmp_path: Path):
 
 
 def test_louisLoadedThroughCdll(tmp_path: Path):
-	"""liblouis's binding chooses windll when it can import it, so it must load before bootstrap adds it."""
+	"""liblouis's binding loads through ctypes.cdll and CFUNCTYPE on Linux."""
 	hazard = runProbe(tmp_path, "hazard", "louisLoader")["hazard"]
 	assert hazard["loaderIsCdll"]
 	assert hazard["functypeIsCfunctype"]
@@ -493,165 +484,29 @@ def test_installWithoutLouisFails(tmp_path: Path):
 	result = runProbe(tmp_path, "noLouis")
 	assert result["raised"] == "RuntimeError"
 	assert "liblouis" in result["message"]
-	assert not result["windllAdded"]
 	assert not result["windowsErrorAdded"]
-	assert not result["findersAdded"]
-
-
-def test_standInCallsRaise(tmp_path: Path):
-	"""Binding to Windows functions works; calling any of them raises NoLinuxImplementation, a
-	NotImplementedError, and announces it as an audit event even when the caller swallows it."""
-	hazard = runProbe(tmp_path, "hazard", "standInCalls", ignoring={"noLinuxImplementation"})["hazard"]
-	notRaising = {
-		call: o
-		for call, o in hazard["outcomes"].items()
-		if o["raised"] != "NoLinuxImplementation" or not o["isNotImplementedError"]
-	}
-	assert not notRaising, notRaising
-	assert "kernel32.GetTickCount" in hazard["outcomes"]["ctypes.windll.kernel32.GetTickCount()"]["message"]
-	assert len(hazard["audited"]) == len(hazard["outcomes"]), hazard["audited"]
-	assert "kernel32.GetTickCount" in hazard["audited"]
-	assert hazard["callbackIsCFuncPtr"], "WINFUNCTYPE applied to a Python callable must make a real callback"
-	assert hazard["callbackResult"] == 42
-	# A caller that truth-tests a library, as the Lilli braille driver's check() does, asks whether
-	# it can be used.
-	assert not any(hazard["truthiness"].values()), hazard["truthiness"]
-	# copy, pickle and ctypes itself probe private and special names; a Windows function in answer
-	# would mislead them.
-	assert hazard["privateAttribute"]["raised"] == "AttributeError"
-
-
-#: Stand-in functions that build COM method declarations for an interface's _methods_; they call
-#: nothing.
-COM_DECLARATION_BUILDERS = {"comtypes.COMMETHOD", "comtypes.DISPMETHOD", "comtypes.STDMETHOD"}
-#: Stand-in classes that are neither COM objects nor ctypes types, and construct: a DISPID is an
-#: integer, and AudioUtilities is only a namespace for static methods, each of which raises.
-CONSTRUCTIBLE_CLASSES = {"comtypes.dispid", "pycaw.utils.AudioUtilities"}
-#: Class categories that only declare a type: constructing one calls nothing in Windows.
-DECLARING_CATEGORIES = {"exception", "enum", "interface", "ctypesType"}
-
-
-def test_standInSurfaceNeverAnswers(tmp_path: Path):
-	"""Every function, method and property a stand-in defines raises NoLinuxImplementation, and so
-	does constructing any class of it that is not a type declaration; the only values are integer
-	constants. A new stand-in name that returned something plausible would fail here."""
-	surface = runProbe(tmp_path, "hazard", "standInSurface", ignoring={"noLinuxImplementation"})["hazard"]
-	answering = {}
-	for name, o in surface.items():
-		raisedNoLinux = o.get("raised") == "NoLinuxImplementation" and o.get("isNotImplementedError")
-		if o["kind"] == "value":
-			ok = o["type"] == "int"
-		elif name in COM_DECLARATION_BUILDERS:
-			ok = o["raised"] is None and o["returned"].startswith("(")
-		elif o["kind"] == "class" and (
-			o["category"] in DECLARING_CATEGORIES or name in CONSTRUCTIBLE_CLASSES
-		):
-			ok = True
-		else:
-			ok = raisedNoLinux
-		if not ok:
-			answering[name] = o
-	assert not answering, answering
-	listed = COM_DECLARATION_BUILDERS | CONSTRUCTIBLE_CLASSES
-	assert listed <= surface.keys(), f"listed here but no longer in the stand-ins: {listed - surface.keys()}"
-	assert {"comtypes.GUID.from_progid", "comtypes.automation.tagVARIANT.value"} <= surface.keys()
-
-
-def test_replacedModulesAnswerMissingNamesLoudly(tmp_path: Path):
-	"""Kept code that reads a name the IAccessibleHandler or UIAHandler replacement lacks gets an
-	exception that NVDA's NotImplementedError handlers read as the feature being absent and that the
-	audit hook records, and that is still the AttributeError, or for `from ... import` the
-	ImportError, that code testing for the name expects; special names raise a plain AttributeError,
-	as Python's own probes of a module expect."""
-	hazard = runProbe(tmp_path, "hazard", "replacedNames", ignoring={"noLinuxImplementation"})["hazard"]
-	raised = {name: o["raised"] for name, o in hazard["outcomes"].items()}
-	assert raised == {
-		"IAccessibleHandler.NVDARoleFromAttr": "NoLinuxAttribute",
-		"UIAHandler.UIA_NativeWindowHandlePropertyId": "NoLinuxAttribute",
-		"from UIAHandler import getUIAUnitFromNVDAUnit": "ImportError",
-		"UIAHandler.__wrapped__": "AttributeError",
-		"from IAccessibleHandler import *": None,
-		"IAccessibleHandler.RelationType": None,
-		"UIAHandler.handler": None,
-		"hasattr(UIAHandler, 'UIA')": None,
-		"getattr(IAccessibleHandler, 'IA2', None)": None,
-	}
-	assert hazard["outcomes"]["hasattr(UIAHandler, 'UIA')"]["returned"] == "False"
-	assert hazard["outcomes"]["getattr(IAccessibleHandler, 'IA2', None)"]["returned"] == "None"
-	assert hazard["caughtAs"] == ["AttributeError", "NotImplementedError"]
-	# The import system reads a name more than once for `from package import name`.
-	assert list(dict.fromkeys(hazard["audited"])) == [
-		"IAccessibleHandler.NVDARoleFromAttr",
-		"UIAHandler.UIA_NativeWindowHandlePropertyId",
-		"UIAHandler.getUIAUnitFromNVDAUnit",
-		"UIAHandler.UIA",
-		"IAccessibleHandler.IA2",
-		"IAccessibleHandler.accFocus",
-	]
-
-
-def test_addonAppModuleUsingAMissingNameKeepsItsName(tmp_path: Path):
-	"""An add-on's app module that uses a name the replacements lack fails to import; working out the
-	application's name must still give the executable's name, as for any app module that fails to
-	import, and leave the failure for fetchAppModule to report."""
-	# The add-ons' own use of the missing names is reported, as any is.
-	hazard = runProbe(tmp_path, "hazard", "addonAppModules", ignoring={"noLinuxImplementation"})["hazard"]
-	assert hazard == {
-		"addonfromimport": {"raised": None, "returned": "'addonfromimport'"},
-		"addonattribute": {"raised": None, "returned": "'addonattribute'"},
-	}
 
 
 def test_uiaGuardsTakeTheLinuxBranch(tmp_path: Path):
-	"""Paragraph navigation and browse mode's style extraction, which on Windows check for UI
-	Automation and Word objects, run on Linux and treat every object as neither."""
+	"""Paragraph navigation and browse mode's style extraction run cleanly on Linux."""
 	hazard = runProbe(tmp_path, "hazard", "uiaGuards")["hazard"]
 	assert hazard["paragraphs"] == {
 		"moveToSingleLineBreakParagraph": {"raised": None, "returned": "(False, True)", "caret": 6},
 		"moveToMultiLineBreakParagraph": {"raised": None, "returned": "(False, True)", "caret": 14},
 	}
-	# Word reports link colours wrongly, so in Word they are replaced; nowhere else.
 	assert hazard["linkStyle"] == [{"color": "blue"}]
 
 
-def test_guidIsAValue(tmp_path: Path):
-	"""A GUID is data, not a call into Windows, so it compares, hashes and prints as on Windows."""
-	assert runProbe(tmp_path, "hazard", "guid")["hazard"] == {
-		"str": "{618736E0-3C3D-11CF-810C-00AA00389B71}",
-		"repr": 'GUID("{618736E0-3C3D-11CF-810C-00AA00389B71}")',
-		"size": 16,
-		"nullIsFalse": True,
-		"setIsTrue": True,
-		"equalByValue": True,
-		"unequal": True,
-		"notEqualToText": True,
-		"hashByValue": True,
-	}
-
-
-def test_finderRefusesBadTables(tmp_path: Path):
-	"""A mistake in the finder's tables stops the install rather than making a module importable
-	that must not be, or quietly leaving one out."""
-	hazard = runProbe(tmp_path, "hazard", "finderTables")["hazard"]
-	assert hazard["asListed"]["raised"] is None
-	assert {name: o["raised"] for name, o in hazard.items() if name != "asListed"} == {
-		"neverProvidedListed": "RuntimeError",
-		"listedTwice": "RuntimeError",
-		"keptWithoutReplacedPackage": "RuntimeError",
-		"noFile": "FileNotFoundError",
-	}
-
-
 def test_hotPathsAnswerWithoutError(tmp_path: Path):
-	"""The lock-screen check runs on every focus and navigator change, and IAccessibleHandler.pumpAll
+	"""The lock-screen check runs on every focus and navigator change, and accessibility.pumpAll
 	on every core pump cycle; neither may raise or log an error, which runProbe's clean check sees."""
 	hazard = runProbe(tmp_path, "hazard", "lockScreen")["hazard"]
 	assert hazard["objectBelowLockScreen"] == {"raised": None, "returned": "False"}
-	assert hazard["IAccessibleHandler.pumpAll"] == {"raised": None, "returned": "None"}
+	assert hazard["accessibility.pumpAll"] == {"raised": None, "returned": "None"}
 
 
 def test_windowsErrorIsDistinct(tmp_path: Path):
-	"""An alias of OSError would send every Linux OSError down upstream's `exc.winerror` paths."""
+	"""An alias of OSError would send every Linux OSError down `exc.winerror` paths."""
 	hazard = runProbe(tmp_path, "hazard", "windowsError")["hazard"]
 	assert hazard == {
 		"osErrorIsWindowsError": False,
@@ -666,39 +521,16 @@ def test_windowsErrorIsDistinct(tmp_path: Path):
 def test_installTwiceIsHarmless(tmp_path: Path):
 	hazard = runProbe(tmp_path, "hazard", "installTwice")["hazard"]
 	assert hazard["before"] == hazard["after"]
-	assert hazard["after"]["finders"] == 1
 
 
-@pytest.mark.parametrize(
-	("condition", "raised", "ctypesNames"),
-	[
-		("winregImported", "RuntimeError", []),
-		# The condition itself puts HRESULT there.
-		("ctypesNameTaken", "RuntimeError", ["HRESULT"]),
-		("windowsErrorTaken", "RuntimeError", []),
-		("missingReplacement", "FileNotFoundError", []),
-	],
-)
-def test_refusedInstallChangesNothing(tmp_path: Path, condition: str, raised: str, ctypesNames: list[str]):
-	"""A refusal a caller catches must not leave the Windows names in ctypes without the finder:
-	upstream modules imported then would bind against them and be told a Windows library loaded."""
-	result = runProbe(tmp_path, "refuseWhen", condition)
-	assert result["raised"] == [raised, raised]
-	assert not result["installed"]
-	assert result["ctypesNames"] == ctypesNames
-	assert not result["windowsErrorIsLinux"]
-	assert result["findersAdded"] == 0
-
-
-def test_refusedWindowsCtypesInstallChangesNothing(tmp_path: Path):
-	"""windowsCtypes.install() called on its own refuses before it adds the first name, not partway
-	through; the name it refuses over is the one the condition put there."""
-	result = runProbe(tmp_path, "refuseWhen", "ctypesNameTaken", "windowsCtypes")
+def test_refusedInstallChangesNothing(tmp_path: Path):
+	result = runProbe(tmp_path, "refuseWhen", "windowsErrorTaken")
 	assert result["raised"] == ["RuntimeError", "RuntimeError"]
-	assert result["ctypesNames"] == ["HRESULT"]
+	assert not result["installed"]
+	assert not result["windowsErrorIsLinux"]
 
 
 def test_installRefusesOffLinux(tmp_path: Path):
 	result = runProbe(tmp_path, "refuse")
 	assert result["raised"] == "RuntimeError"
-	assert not result["windllAdded"]
+	assert not result["windowsErrorAdded"]

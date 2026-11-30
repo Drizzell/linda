@@ -4,8 +4,7 @@
 # See the file COPYING for more details.
 
 
-import sys  # noqa: I001
-import wx
+import wx  # noqa: I001
 from wx.adv import BannerWindow
 
 from addonStore.dataManager import addonDataManager
@@ -34,9 +33,7 @@ from .actions import _MonoActionsContextMenu
 from .addonList import AddonVirtualList
 from .details import AddonDetails
 from .messageDialogs import _SafetyWarningDialog
-
-if sys.platform != "win32":
-	from linuxPlatform import nvdaAddonStore
+from linuxPlatform import nvdaAddonStore
 
 
 class AddonStoreDialog(SettingsDialog):
@@ -54,10 +51,9 @@ class AddonStoreDialog(SettingsDialog):
 		self._actionsContextMenu = _MonoActionsContextMenu(self._storeVM)
 		self.openToTab = openToTab
 		self._tabKeys: list[_StatusFilterKey] = list(_statusFilters)
-		if sys.platform != "win32":
-			self.title = nvdaAddonStore.windowName()
-			if not nvdaAddonStore.isEnabled():
-				self._tabKeys = self._installedTabKeys()
+		self.title = nvdaAddonStore.windowName()
+		if not nvdaAddonStore.isEnabled():
+			self._tabKeys = self._installedTabKeys()
 		super().__init__(parent, resizeable=True, buttons={wx.CLOSE})
 		if addonDataManager.storeSettings.showWarning:
 			displayDialogAsModal(_SafetyWarningDialog(parent))

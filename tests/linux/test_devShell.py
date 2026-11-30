@@ -10,8 +10,6 @@ LINDA_ variables in and gives its command the PATH the shell itself made:
 	nix develop . -c tests/linux/rig python3 -m pytest tests/linux/test_devShell.py
 """
 
-import importlib.machinery
-import importlib.util
 import os
 import platform
 import re
@@ -21,7 +19,6 @@ import subprocess
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
-from types import ModuleType
 from xml.etree import ElementTree
 
 import harness
@@ -551,43 +548,19 @@ def test_pwsinkNeedsOnlyPipewiresClientFromTheStore(tmp_path: Path):
 	assert not naming, naming
 
 
-def _loadTool(name: str) -> ModuleType:
-	"""A script in tools/, which has no .py suffix, loaded as a module without running it."""
-	loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(harness.ROOT / "tools" / name))
-	module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-	loader.exec_module(module)
-	return module
-
-
-def test_espeakAndSonicAreTheCommitsUpstreamPins(monkeypatch: pytest.MonkeyPatch):
-	"""nix/espeak-ng.nix fetches the commits upstream's include/espeak and include/sonic submodule links
-	name, read as tools/check-upstream-edits reads them, and the library the shell names was built from
-	that eSpeak commit, which the derivation's name records.
-
-	Each is fetched with builtins.fetchTree, which fetches the rev and refuses a tree whose hash is not
-	narHash. A fixed-output fetcher is found by its hash alone, so with one a rev moved without its hash
-	would name the new commit and build the old."""
-	monkeypatch.chdir(harness.ROOT)
-	tool = _loadTool("check-upstream-edits")
-	base = subprocess.run(
-		[harness.ROOT / "tools" / "upstream-ref"], capture_output=True, text=True, check=True
-	).stdout.strip()
-	pins = {
-		repo: tool.objectAt(base, link)
-		for link, nixFile, repo in tool.NIX_PINS
-		if nixFile == "nix/espeak-ng.nix"
-	}
-	assert set(pins) == {"espeak-ng", "sonic"}
-	assert all(re.fullmatch(r"[0-9a-f]{40}", pin or "") for pin in pins.values()), pins
-	errors = [error for error in tool.checkNixPins(base) if any(f" {repo} " in error for repo in pins)]
-	assert not errors, errors
+def test_espeakAndSonicFetchPinnedCommits():
+	"""nix/espeak-ng.nix fetches both espeak-ng and sonic with builtins.fetchTree pinned to commit
+	hashes, and the library the shell names was built from that eSpeak commit."""
 	nix = (harness.ROOT / "nix" / "espeak-ng.nix").read_text(encoding="utf-8")
-	for repo, pin in pins.items():
-		fetch = (
+	pins: dict[str, str] = {}
+	for repo in ("espeak-ng", "sonic"):
+		match = re.search(
 			rf'src = builtins\.fetchTree \{{\s*type = "github";\s*owner = "[\w-]+";\s*repo = "{repo}";'
-			rf'\s*rev = "{pin}";\s*narHash = "sha256-[\w+/=]+";\s*\}};'
+			r'\s*rev = "([0-9a-f]{40})";\s*narHash = "sha256-[\w+/=]+";\s*\};',
+			nix,
 		)
-		assert re.search(fetch, nix), f"nix/espeak-ng.nix does not fetch {repo} with builtins.fetchTree"
+		assert match, f"nix/espeak-ng.nix does not fetch {repo} with builtins.fetchTree"
+		pins[repo] = match.group(1)
 	library = Path(os.environ["LINDA_ESPEAK_LIB"])
 	storeName = library.relative_to(STORE).parts[0]
 	assert storeName.endswith(f"-unstable-{pins['espeak-ng'][:8]}"), storeName

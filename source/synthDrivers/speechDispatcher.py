@@ -35,7 +35,6 @@ import re
 import shutil
 import socket
 import subprocess
-import sys
 import threading
 import time
 from collections import OrderedDict, deque
@@ -416,8 +415,6 @@ class SynthDriver(BaseSynthDriver):
 
 	@classmethod
 	def check(cls) -> bool:
-		if sys.platform == "win32":
-			return False
 		family, address = daemonAddress()
 		try:
 			with socket.socket(family, socket.SOCK_STREAM) as probe:

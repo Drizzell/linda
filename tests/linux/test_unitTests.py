@@ -12,6 +12,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import types
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -693,11 +694,19 @@ def test_expectationMatchesAnyExceptionInTheChain():
 	assert not rununittests.Expectation("KeyError", "outer").matches(chain)
 
 
-def test_standInIsInPlaceOnlyWhileItsTestModuleIsImported():
-	name = "synthDrivers.oneCore"
+def test_standInIsInPlaceOnlyWhileItsTestModuleIsImported(monkeypatch: pytest.MonkeyPatch):
+	name = "fakeMod.standIn"
 	assert name not in sys.modules
-	with rununittests.standingIn("tests.unit.test_synthDriverHandler"):
-		assert sys.modules[name].SynthDriver.check() is False
+	standIn = rununittests.StandIn(
+		name,
+		rununittests.Expectation("ModuleNotFoundError", name),
+		lambda: types.ModuleType(name),
+		"test stand-in",
+	)
+	monkeypatch.setitem(rununittests.STAND_INS, "tests.unit.test_example", standIn)
+	with rununittests.standingIn("tests.unit.test_example"):
+		assert name in sys.modules
+		assert sys.modules[name].__name__ == name
 	assert name not in sys.modules
 	with rununittests.standingIn("tests.unit.test_other"):
 		assert name not in sys.modules

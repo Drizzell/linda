@@ -102,11 +102,10 @@ def test_backEndAloneMapsNothingThatCouldSound(tmp_path: Path):
 		import os
 
 		import wasapi
-		from winBindings.mmeapi import WAVEFORMATEX
 
 		calls = []
 		callback = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint)(lambda h, i: calls.append(i))
-		fmt = WAVEFORMATEX(wFormatTag=1, nChannels=1, nSamplesPerSec=8000, wBitsPerSample=16, nBlockAlign=2)
+		fmt = wasapi.WAVEFORMATEX(wFormatTag=1, nChannels=1, nSamplesPerSec=8000, wBitsPerSample=16, nBlockAlign=2)
 		wasapi.wasPlay_startup()
 		player = wasapi.wasPlay_create("", fmt, callback)
 		wasapi.wasPlay_open(player)
@@ -458,13 +457,12 @@ def test_messageBoxSoundsReachCapture(tmp_path: Path):
 		import ctypes
 
 		import tones
-		import winsound
 		from NVDAHelper import localLib
 		from linuxPlatform import messageSounds
 
 		tones.initialize()
 		expected = []
-		for soundId in (winsound.MB_ICONHAND, winsound.MB_ICONASTERISK):
+		for soundId in (messageSounds.MB_ICONHAND, messageSounds.MB_ICONASTERISK):
 			messageSounds.play(soundId)
 			tones.player.sync()
 			frames = b""
@@ -1884,7 +1882,6 @@ def test_unsupportedFormatFailsToOpenAsWasapiDoes(tmp_path: Path):
 		import wasapi
 		from linuxPlatform import audioOutput
 		from linuxPlatform.audioOutput.nullSink import NullSink
-		from winBindings.mmeapi import WAVEFORMATEX
 
 		class CountingSink(NullSink):
 			opened = 0
@@ -1895,7 +1892,7 @@ def test_unsupportedFormatFailsToOpenAsWasapiDoes(tmp_path: Path):
 
 		audioOutput._sink = CountingSink()
 		callback = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint)(lambda h, i: None)
-		fmt = WAVEFORMATEX(wFormatTag=1, nChannels=1, nSamplesPerSec=8000, wBitsPerSample=12, nBlockAlign=2)
+		fmt = wasapi.WAVEFORMATEX(wFormatTag=1, nChannels=1, nSamplesPerSec=8000, wBitsPerSample=12, nBlockAlign=2)
 		player = wasapi.wasPlay_create("", fmt, callback)
 		try:
 			wasapi.wasPlay_open(player)
@@ -1996,36 +1993,12 @@ def test_pcmHandlesEveryFormatThePlayerAccepts(tmp_path: Path):
 	}
 
 
-def test_soundSplitRefusesAnyStateButOff(tmp_path: Path):
-	done = harness.runChild(
-		tmp_path,
-		"""
-		import NVDAHelper
-		import audio
-
-		refused = []
-		for state in audio.SoundSplitState:
-			if state is audio.SoundSplitState.OFF:
-				continue
-			try:
-				audio._setSoundSplitState(state)
-			except NotImplementedError as e:
-				refused.append(str(e))
-		result = refused
-		""",
-	)
-	done.assertClean(ignoring={"noLinuxImplementation"})
-	assert done.value == ["audio.soundSplit._setSoundSplitState has no Linux implementation"] * 7
-	assert done.noLinuxImplementation == ["audio.soundSplit._setSoundSplitState"] * 7
-
-
 def test_outputDevicesListTheSinksDevicesWhenActiveOnesAreAsked(tmp_path: Path):
 	value = runAudio(
 		tmp_path,
 		"""
 		from linuxPlatform import audioOutput
 		from linuxPlatform.audioOutput.nullSink import NullSink
-		from pycaw.constants import DEVICE_STATE
 		from utils import mmdevice
 
 		class ListingSink(NullSink):
@@ -2036,7 +2009,7 @@ def test_outputDevicesListTheSinksDevicesWhenActiveOnesAreAsked(tmp_path: Path):
 		result = {
 			"active": list(mmdevice.getOutputDevices()),
 			"withDefault": list(mmdevice.getOutputDevices(includeDefault=True)),
-			"unplugged": list(mmdevice.getOutputDevices(stateMask=DEVICE_STATE.UNPLUGGED)),
+			"unplugged": list(mmdevice.getOutputDevices(stateMask=mmdevice.DEVICE_STATE.UNPLUGGED)),
 		}
 		""",
 	)
@@ -2390,61 +2363,16 @@ def test_aCollectionInsideTheCaptureSinksLocksDoesNotHang(tmp_path: Path):
 	assert value["delivered"] == kept >= 2 * 400
 
 
-def test_duckingReportsUnsupported(tmp_path: Path):
-	value = runAudio(
-		tmp_path,
-		"""
-		import audioDucking
-
-		audioDucking.initialize()
-		player = nvwave.WavePlayer(1, 8000, 16)
-		result = {"supported": audioDucking.isAudioDuckingSupported(), "ducker": repr(player._audioDucker)}
-		""",
-	)
-	assert value == {"supported": False, "ducker": "None"}
-
-
-def test_soundSplitDegradesAndItsToggleSaysSo(tmp_path: Path):
-	value = runAudio(
-		tmp_path,
-		"""
-		import audio
-		import config
-		import globalCommands
-		import ui
-
-		spoken = []
-		ui.message = spoken.append
-		audio.soundSplit.initialize()
-		stateBefore = config.conf["audio"]["soundSplitState"]
-		globalCommands.commands.script_cycleSoundSplit(None)
-		offResult = audio._setSoundSplitState(audio.SoundSplitState.OFF)
-		audio.soundSplit.terminate()
-		result = {
-			"spoken": spoken,
-			"stateUnchanged": config.conf["audio"]["soundSplitState"] == stateBefore,
-			"offResult": offResult,
-		}
-		""",
-	)
-	assert value == {
-		"spoken": ["Not available on Linux."],
-		"stateUnchanged": True,
-		"offResult": {"foundSessionWithNot2Channels": False},
-	}
-
-
 def test_outputDevicesAreTheDefaultOnly(tmp_path: Path):
 	value = runAudio(
 		tmp_path,
 		"""
-		from pycaw.constants import DEVICE_STATE
 		from utils import mmdevice
 
 		result = {
 			"withDefault": list(mmdevice.getOutputDevices(includeDefault=True)),
 			"withoutDefault": list(mmdevice.getOutputDevices()),
-			"unplugged": list(mmdevice.getOutputDevices(includeDefault=False, stateMask=DEVICE_STATE.UNPLUGGED)),
+			"unplugged": list(mmdevice.getOutputDevices(includeDefault=False, stateMask=mmdevice.DEVICE_STATE.UNPLUGGED)),
 		}
 		""",
 	)

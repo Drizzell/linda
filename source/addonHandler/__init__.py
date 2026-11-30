@@ -32,7 +32,6 @@ from config.registry import ADDON_BUNDLE_EXTENSION
 import languageHandler
 from logHandler import log
 from utils.security import isRunningOnSecureDesktop
-import winBindings.kernel32
 import addonAPIVersion
 import importlib
 import NVDAState
@@ -730,9 +729,8 @@ class Addon(AddonBase):
 			suffix=DELETEDIR_SUFFIX,
 			dir=os.path.dirname(self.path),
 		)
-		if sys.platform != "win32":
-			# Linux puts a directory in the place of an empty directory only, never of a file.
-			os.remove(tempPath)
+		# Linux puts a directory in the place of an empty directory only, never of a file.
+		os.remove(tempPath)
 		try:
 			os.replace(self.path, tempPath)
 		except OSError:
@@ -1084,12 +1082,6 @@ class AddonBundle(AddonBase):
 
 		with zipfile.ZipFile(self._path, "r") as z:
 			for info in z.infolist():
-				if isinstance(info.filename, bytes):
-					# #2505: Handle non-Unicode file names.
-					# Most archivers seem to use the local OEM code page, even though the spec says only cp437.
-					# HACK: Overriding info.filename is a bit ugly, but it avoids a lot of code duplication.
-					oemcp = winBindings.kernel32.GetOEMCP()
-					info.filename = info.filename.decode(f"cp{oemcp}")
 				z.extract(info, addonPath)
 
 	@property

@@ -219,9 +219,6 @@ def test_startsSpeaksAndExitsThroughTriggerNVDAExit(start: Start):
 	assert "_doShutdown has been queued" in log
 	assert "Exiting on" not in log
 	assert "NVDA exit" in log
-	# Java applications are reached through AT-SPI, so the missing Windows bridge is no warning.
-	assert "Java Access Bridge not available" not in log
-	assert "No Java Access Bridge on Linux" in log
 	print(f"start-up to speech: {toSpeech:.2f} s")
 
 
@@ -1165,16 +1162,6 @@ def test_dialogReopenedForEverEndsNVDA(start: Start, route: str):
 	assert f"linda: {given[0]}\n" in nvda.text("stderr.txt")
 	assert nvda.result().logErrors == [f"ERROR: {given[0]}"]
 	nvda.assertClean(ignoring={"returnCode", "logErrors", "stderr"}, logNames=("nvda.log",))
-
-
-def test_magnifierToggleSaysItCannotStart(start: Start):
-	nvda = start("magnifier", "magnifier")
-	nvda.waitForSpeech(SENTENCE, STARTUP_BOUND)
-	assert nvda.waitForExit(SHUTDOWN_BOUND) == 0, nvda.describe()
-	nvda.assertClean(logNames=("nvda.log",))
-	spoken = nvda.spokenTexts()
-	assert "Cannot start magnifier. Linda's magnifier is not available on Linux." in spoken
-	assert "Magnifier enabled" not in spoken
 
 
 def test_exitsOnSignalAsSoonAsItHoldsTheLock(start: Start):

@@ -23,7 +23,6 @@ import braille.input.gesture
 import inputCore
 import bdDetect
 import hwIo
-from serial.win32 import INVALID_HANDLE_VALUE
 from logHandler import log
 
 MAX_READ_ATTEMPTS = 30
@@ -183,7 +182,7 @@ class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver):
 			)
 
 	def _getDeviceInfo(self, dev: hwIo.IoBase) -> bool:
-		if not dev or dev._file == INVALID_HANDLE_VALUE:
+		if not dev or dev._file is None:
 			log.debug("No MINI-SEIKA display found, open error")
 			return False
 

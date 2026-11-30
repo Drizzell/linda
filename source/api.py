@@ -9,17 +9,14 @@ Functions should mostly refer to getting an object (NVDAObject) or a position (T
 """
 
 import typing  # noqa: I001
-import sys
 
 import config
 import textInfos
 import review
 import globalVars
 from logHandler import log
-import ui
 import treeInterceptorHandler
 import NVDAObjects
-from NVDAObjects.window import Window
 import winUser
 import controlTypes
 import eventHandler
@@ -117,7 +114,7 @@ def setFocusObject(obj: NVDAObjects.NVDAObject) -> bool:
 				log.error(
 					"Never ending focus ancestry:"
 					f" last object: {tempObj.name}, {controlTypes.Role(tempObj.role).displayString},"
-					f" window class {tempObj.windowClassName if isinstance(tempObj, Window) else type(tempObj)}, "
+					f" type {type(tempObj)}, "
 					f"application name {tempObj.appModule.appName}",
 				)
 			except:  # noqa: E722, S110
@@ -381,15 +378,13 @@ def moveMouseToNVDAObject(obj):
 
 def processPendingEvents(processEventQueue=True):
 	# Import late to avoid circular import.
-	import IAccessibleHandler  # noqa: I001
-	import JABHandler
-	import wx
 	import queueHandler
+	import wx
+	from linuxPlatform import accessibility
 
 	watchdog.alive()
 	wx.Yield()
-	JABHandler.pumpAll()
-	IAccessibleHandler.pumpAll()
+	accessibility.pumpAll()
 	import baseObject
 
 	baseObject.AutoPropertyObject.invalidateCaches()
@@ -398,50 +393,24 @@ def processPendingEvents(processEventQueue=True):
 
 
 def copyToClip(text: str, notify: bool | None = False) -> bool:
-	"""Copies the given text to the windows clipboard.
+	"""Copies the given text to the clipboard.
 	@returns: True if it succeeds, False otherwise.
 	@param text: the text which will be copied to the clipboard
 	@param notify: whether to emit a confirmation message
 	"""
-	if sys.platform != "win32":
-		from linuxPlatform import clipboard
+	from linuxPlatform import clipboard
 
-		return clipboard.copyToClip(text, notify)
-	if not isinstance(text, str) or len(text) == 0:
-		return False
-	import gui
-
-	try:
-		with winUser.openClipboard(gui.mainFrame.Handle):
-			winUser.emptyClipboard()
-			winUser.setClipboardData(winUser.CF_UNICODETEXT, text)
-		got = getClipData()
-	except OSError:
-		if notify:
-			ui.reportTextCopiedToClipboard()  # No argument reports a failure.
-		return False
-	if got == text:
-		if notify:
-			ui.reportTextCopiedToClipboard(text)
-		return True
-	if notify:
-		ui.reportTextCopiedToClipboard()  # No argument reports a failure.
-	return False
+	return clipboard.copyToClip(text, notify)
 
 
 def getClipData():
-	"""Receives text from the windows clipboard.
+	"""Receives text from the clipboard.
 	@returns: Clipboard text
 	@rtype: string
 	"""
-	if sys.platform != "win32":
-		from linuxPlatform import clipboard
+	from linuxPlatform import clipboard
 
-		return clipboard.getText()
-	import gui
-
-	with winUser.openClipboard(gui.mainFrame.Handle):
-		return winUser.getClipboardData(winUser.CF_UNICODETEXT) or ""
+	return clipboard.getText()
 
 
 def getStatusBar() -> NVDAObjects.NVDAObject | None:

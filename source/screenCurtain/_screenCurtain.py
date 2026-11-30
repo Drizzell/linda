@@ -4,48 +4,39 @@
 # For full terms and any additional permissions, see the NVDA license file: https://github.com/nvaccess/nvda/blob/master/copying.txt
 
 import os
-import sys
 from typing import Final, TypedDict, cast
 
 import config
 import globalVars
 import nvwave
+import platformFeatures
 import wx
 from core import postNvdaStartup
 from gui.guiHelper import BoxSizerHelper, ButtonHelper
 from gui.message import MessageDialog as ModernMessageDialog
 from gui.nvdaControls import MessageDialog
+from linuxPlatform import gammaCurtain
 from logHandler import log
-from NVDAHelper.localLib import isScreenFullyBlack
 from NVDAState import _TrackNVDAInitialization
-from winBindings import magnification
-
-if sys.platform != "win32":
-	import platformFeatures
-	from linuxPlatform import gammaCurtain
-
-	def _isSupported() -> bool:
-		return platformFeatures.isSupported(platformFeatures.Feature.SCREEN_CURTAIN)
-
-	def _sayUnsupported() -> None:
-		postNvdaStartup.unregister(_sayUnsupported)
-		import speech
-		import ui
-
-		ui.message(
-			# Translators: Said once as NVDA starts on Linux when the Screen Curtain is switched on in its
-			# settings but cannot work in this session, so that the screen is not black.
-			_("Screen Curtain is not available in this Wayland session. The screen can be seen."),
-			# As the curtain's own word that it was lost: whoever relies on it must hear this first.
-			speechPriority=speech.priorities.Spri.NOW,
-		)
 
 
-# homogeneous matrix for a 4-space transformation (red, green, blue, opacity).
-# https://docs.microsoft.com/en-gb/windows/win32/gdiplus/-gdiplus-using-a-color-matrix-to-transform-a-single-color-use
-TRANSFORM_BLACK = magnification.MAGCOLOREFFECT()  # empty transformation
-TRANSFORM_BLACK.transform[4][4] = 1.0  # retain as an affine transformation
-TRANSFORM_BLACK.transform[3][3] = 1.0  # retain opacity, while scaling other colours to zero (#12491)
+def _isSupported() -> bool:
+	return platformFeatures.isSupported(platformFeatures.Feature.SCREEN_CURTAIN)
+
+
+def _sayUnsupported() -> None:
+	postNvdaStartup.unregister(_sayUnsupported)
+	import speech
+	import ui
+
+	ui.message(
+		# Translators: Said once as NVDA starts on Linux when the Screen Curtain is switched on in its
+		# settings but cannot work in this session, so that the screen is not black.
+		_("Screen Curtain is not available in this Wayland session. The screen can be seen."),
+		# As the curtain's own word that it was lost: whoever relies on it must hear this first.
+		speechPriority=speech.priorities.Spri.NOW,
+	)
+
 
 # Translators: Description for a Screen Curtain setting that shows a warning when enabling
 # the screen curtain.
@@ -180,7 +171,7 @@ class ScreenCurtain:
 
 	# Whether an X server has gamma ramps to set does not change between attempts, and one that does
 	# not answer would hold NVDA's main thread through each of them.
-	_MAX_ENABLE_RETRIES: Final[int] = 3 if sys.platform == "win32" else 1
+	_MAX_ENABLE_RETRIES: Final[int] = 1
 	"""Maximum number of times to try enabling Screen Curtain."""
 
 	def __init__(self):
@@ -188,7 +179,7 @@ class ScreenCurtain:
 		super().__init__()
 		self._settings: ScreenCurtainSettings = cast(ScreenCurtainSettings, config.conf["screenCurtain"])
 		self._enabled: bool = False
-		if sys.platform != "win32" and self.settings["enabled"] and not _isSupported():
+		if self.settings["enabled"] and not _isSupported():
 			# The setting is kept, for a session where the curtain works again, as one brought from X.
 			if _TrackNVDAInitialization.isInitializationComplete():
 				_sayUnsupported()
@@ -216,7 +207,7 @@ class ScreenCurtain:
 	@property
 	def enabled(self) -> bool:
 		"""Whether the Screen Curtain is currently enabled."""
-		if sys.platform != "win32" and self._enabled and not gammaCurtain.isActive():
+		if self._enabled and not gammaCurtain.isActive():
 			# Lost since, as when the X server closed the connection it was kept on: the screen shows again.
 			self._enabled = False
 		return self._enabled
@@ -233,36 +224,15 @@ class ScreenCurtain:
 			log.debug("ScreenCurtain is already enabled.")
 			return
 
-		# Notify magnifier that screen curtain is being enabled
-		import _magnifier
-
-		magnifierInstance = _magnifier.getMagnifier()
-		if magnifierInstance:
-			magnifierInstance.onScreenCurtainEnabled()
-
 		log.debug("Enabling ScreenCurtain")
 		for attempt in range(self._MAX_ENABLE_RETRIES):
 			exception: Exception | None = None
 			try:
-				if sys.platform != "win32":
-					gammaCurtain.enable()
-					break
-				magnification.MagInitialize()
-				magnification.MagSetFullscreenColorEffect(TRANSFORM_BLACK)
-				magnification.MagShowSystemCursor(False)
-				if not isScreenFullyBlack():
-					raise RuntimeError("Screen is not black.")
+				gammaCurtain.enable()
 				break
 			except Exception as e:  # noqa: BLE001
-				if sys.platform != "win32":
-					exception = e
-					continue
-				# We must call MagUninitialize at least as many times as we call MagInitialize,
-				# as if we don't, we are liable to get permission errors
-				# when attempting to use the magnification API
-				magnification.MagUninitialize()
-				log.debugWarning(f"Failed to enable Screen Curtain on attempt {attempt + 1}.", exc_info=e)
 				exception = e
+				continue
 		else:
 			log.debug(f"Failed to enable Screen Curtain after {self._MAX_ENABLE_RETRIES} attempts.")
 			raise RuntimeError("Failed to enable screen curtain") from exception
@@ -287,11 +257,7 @@ class ScreenCurtain:
 			log.debug("ScreenCurtain is already disabled")
 			return
 		log.debug("Disabling ScreenCurtain")
-		if sys.platform != "win32":
-			gammaCurtain.disable()
-		else:
-			magnification.MagShowSystemCursor(True)
-			magnification.MagUninitialize()
+		gammaCurtain.disable()
 		self._enabled = False
 		if persist:
 			self.settings["enabled"] = False
@@ -300,13 +266,6 @@ class ScreenCurtain:
 				nvwave.playWaveFile(os.path.join(globalVars.appDir, "waves", "screenCurtainOff.wav"))
 			except Exception:
 				log.exception()
-		# Notify magnifier that screen curtain is being disabled
-
-		import _magnifier
-
-		magnifierInstance = _magnifier.getMagnifier()
-		if magnifierInstance:
-			magnifierInstance.onScreenCurtainDisabled()
 
 	def __del__(self) -> None:
 		"""Custom deleter that disables the Screen Curtain if necessary when this object is garbage collected."""

@@ -703,11 +703,9 @@ def test_registryQuestionsAnswerWithoutARegistry(tmp_path):
 		import config
 		import NVDAState
 		import systemUtils
-		import winVersion
 		from utils.security import isRunningOnSecureDesktop
 		from winAPI.sessionTracking import isLockScreenModeActive
 
-		version = winVersion.getWinVer()
 		result = {
 			"isInstalledCopy": config.isInstalledCopy(),
 			"installedUserConfigPath": config.getInstalledUserConfigPath(),
@@ -718,20 +716,13 @@ def test_registryQuestionsAnswerWithoutARegistry(tmp_path):
 			"uiAccess": systemUtils.hasUiAccess(),
 			"secureDesktop": isRunningOnSecureDesktop(),
 			"lockScreen": isLockScreenModeActive(),
-			"version": [version.major, version.minor, version.build],
-			"belowWindows10": version < winVersion.WIN10,
-			"versionText": repr(version),
-			"architecture": version.processorArchitecture,
 		}
 		systemUtils.resetThreadExecutionState()
 		""",
 		env={"XDG_SESSION_CLASS": "user"},
 	)
 	done.assertClean()
-	value = done.value
-	assert value.pop("versionText").startswith("Linux ")
-	assert value.pop("architecture") in ("AMD64", "ARM64", os.uname().machine)
-	assert value == {
+	assert done.value == {
 		"isInstalledCopy": False,
 		"installedUserConfigPath": None,
 		"forceSecureMode": False,
@@ -741,8 +732,6 @@ def test_registryQuestionsAnswerWithoutARegistry(tmp_path):
 		"uiAccess": True,
 		"secureDesktop": False,
 		"lockScreen": False,
-		"version": [0, 0, 0],
-		"belowWindows10": True,
 	}
 
 
@@ -1357,131 +1346,6 @@ def test_helpNamesTheLinuxLogFile(tmp_path):
 	assert "TEMP" not in done.stdout
 
 
-def test_windowsOnlyNamesFailLoudly(tmp_path):
-	done = run(
-		tmp_path,
-		"""
-		import sys
-
-		# Every module that imports the stand-in.
-		startCore()
-		import config.registry
-		import installer
-		import hwPortUtils
-		import NVDAState
-		import systemUtils
-		import winVersion
-		from _remoteClient import localMachine, urlHandler
-		from gui.addonStoreGui.viewModels import store
-		from linuxPlatform.windowsOnly import winreg
-
-		key = winreg.HKEY_LOCAL_MACHINE
-		combined = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
-		uses = {
-			"function": lambda: winreg.OpenKey,
-			"type": lambda: winreg.HKEYType,
-			"call": lambda: key(),
-			"truth": lambda: bool(key),
-			"number": lambda: int(key),
-			"comparison": lambda: key == 0x80000002,
-			"text": lambda: f"{key}",
-			"attribute": lambda: key.Close,
-			"and": lambda: key & 0x100,
-			"invert": lambda: ~key,
-			"add": lambda: key + 1,
-			"hasattr": lambda: hasattr(winreg, "OpenKey"),
-			"getattr": lambda: getattr(winreg, "OpenKey", None),
-			"combined": lambda: int(combined),
-			"combinedWithNumber": lambda: int(winreg.KEY_READ | 0x100),
-		}
-		outcomes = {}
-		for name, use in uses.items():
-			try:
-				use()
-				outcomes[name] = "returned"
-			except NotImplementedError as e:
-				outcomes[name] = str(e)
-		result = {
-			"outcomes": outcomes,
-			"sameEachTime": key is winreg.HKEY_LOCAL_MACHINE,
-			"repr": repr(key),
-			"probedUnderscore": hasattr(winreg, "__wrapped__"),
-			# The standard library takes a winreg it finds there for Windows.
-			"registered": [name for name in ("winreg", "msvcrt", "_winapi") if name in sys.modules],
-		}
-		""",
-	)
-	done.assertClean(ignoring={"noLinuxImplementation"})
-	value = done.value
-	assert value["outcomes"] == {
-		"function": "winreg.OpenKey has no Linux implementation",
-		"type": "winreg.HKEYType has no Linux implementation",
-		"call": "winreg.HKEY_LOCAL_MACHINE has no Linux implementation",
-		"truth": "winreg.HKEY_LOCAL_MACHINE has no Linux implementation",
-		"number": "winreg.HKEY_LOCAL_MACHINE has no Linux implementation",
-		"comparison": "winreg.HKEY_LOCAL_MACHINE has no Linux implementation",
-		"text": "winreg.HKEY_LOCAL_MACHINE has no Linux implementation",
-		"attribute": "winreg.HKEY_LOCAL_MACHINE.Close has no Linux implementation",
-		"and": "winreg.HKEY_LOCAL_MACHINE has no Linux implementation",
-		"invert": "winreg.HKEY_LOCAL_MACHINE has no Linux implementation",
-		"add": "winreg.HKEY_LOCAL_MACHINE has no Linux implementation",
-		"hasattr": "winreg.OpenKey has no Linux implementation",
-		"getattr": "winreg.OpenKey has no Linux implementation",
-		"combined": "winreg.KEY_READ combined with winreg.KEY_WOW64_64KEY has no Linux implementation",
-		"combinedWithNumber": "winreg.KEY_READ combined with 256 has no Linux implementation",
-	}
-	assert value["sameEachTime"] is True
-	assert value["repr"] == "<winreg.HKEY_LOCAL_MACHINE, which Linux does not have>"
-	assert value["probedUnderscore"] is False
-	assert value["registered"] == []
-	assert len(done.noLinuxImplementation) == len(value["outcomes"])
-
-
-def test_registryPathsRaiseNoLinuxImplementation(tmp_path):
-	done = run(
-		tmp_path,
-		"""
-		startCore()
-		import config.registry
-		import NVDAState
-		from _remoteClient import urlHandler
-		from _remoteClient.localMachine import LocalMachine, SoftwareSASGeneration
-
-		paths = {
-			# What a silent install asks first.
-			"installDirX86": lambda: NVDAState.WritePaths._installDirX86,
-			"startMenuFolder": lambda: NVDAState.WritePaths.startMenuFolder,
-			"deleteKey": lambda: config.registry._deleteKeyAndSubkeys(0, "key"),
-			"registerURLHandler": urlHandler.registerURLHandler,
-		}
-		result = {}
-		for name, ask in paths.items():
-			try:
-				ask()
-				result[name] = "returned"
-			except NotImplementedError as e:
-				result[name] = str(e)
-			except Exception as e:
-				result[name] = f"{type(e).__name__}: {e}"
-		result["canSendSAS"] = LocalMachine._canSendSAS()
-		result["sasKey"] = repr(SoftwareSASGeneration.KEY)
-		""",
-		env=xdgEnv(tmp_path),
-	)
-	done.assertClean(ignoring={"noLinuxImplementation"})
-	assert done.value == {
-		"installDirX86": "winreg.OpenKey has no Linux implementation",
-		"startMenuFolder": "winreg.OpenKey has no Linux implementation",
-		"deleteKey": "winreg.OpenKey has no Linux implementation",
-		# Nothing on Linux opens an nvdaremote link, and Remote Access starts without one.
-		"registerURLHandler": "returned",
-		# Control+alt+delete is Windows' secure attention sequence; a remote request for it is refused.
-		"canSendSAS": False,
-		"sasKey": "<winreg.HKEY_LOCAL_MACHINE, which Linux does not have>",
-	}
-	assert done.noLinuxImplementation == ["winreg.OpenKey"] * 3
-
-
 def test_addonStoreOpensLinksWithTheDefaultApplication(tmp_path):
 	fakeBin = tmp_path / "bin"
 	fakeBin.mkdir()
@@ -1525,36 +1389,9 @@ def test_addonStoreOpensLinksWithTheDefaultApplication(tmp_path):
 	done.assertClean(ignoring={"noLinuxImplementation"})
 	assert done.value == {
 		"opened": ["https://example.org/addon", "/somewhere/readme.txt"],
-		"printed": "os.startfile(operation='print') has no Linux implementation",
+		"printed": "startfile(operation='print') has no Linux implementation",
 	}
-	assert done.noLinuxImplementation == ["os.startfile(operation='print')"]
-
-
-def test_customWindowFailsAtItsFirstWindowsCall(tmp_path):
-	done = run(
-		tmp_path,
-		"""
-		startCore()
-		import windowUtils
-
-
-		class Window(windowUtils.CustomWindow):
-			className = "test"
-
-			def windowProc(self, hwnd, msg, wParam, lParam):
-				return None
-
-
-		try:
-			Window()
-			result = "created"
-		except NotImplementedError as e:
-			result = str(e)
-		""",
-	)
-	done.assertClean(ignoring={"noLinuxImplementation"})
-	assert done.value == "user32.RegisterClassExW is a Windows function with no Linux implementation"
-	assert done.noLinuxImplementation == ["user32.RegisterClassExW"]
+	assert done.noLinuxImplementation == ["startfile(operation='print')"]
 
 
 def test_chineseWordSegmentationIsUnavailableWithoutItsLibrary(tmp_path):
@@ -1569,17 +1406,16 @@ def test_chineseWordSegmentationIsUnavailableWithoutItsLibrary(tmp_path):
 			ReadPaths.cppjiebaDll
 			raised = []
 		except Exception as e:
-			raised = [type(e).__name__, isinstance(e, NotImplementedError), isinstance(e, OSError)]
+			raised = [type(e).__name__, isinstance(e, FileNotFoundError)]
 		# A user who sets Chinese word segmentation starts this with the library missing.
 		ChineseWordSegmentationStrategy._initCppJieba(forceInit=True)
 		result = {"raised": raised, "loaded": ChineseWordSegmentationStrategy._lib is not None}
 		""",
 		env=xdgEnv(tmp_path),
 	)
-	done.assertClean(ignoring={"noLinuxImplementation", "logErrors"})
-	assert done.value == {"raised": ["NoWindowsLibrary", True, True], "loaded": False}
-	assert done.noLinuxImplementation == ["NVDAState.ReadPaths.coreArchLibPath"] * 2
-	# Upstream logs a library that will not load, on Windows too, and carries on without it.
+	done.assertClean(ignoring={"logErrors"})
+	assert done.value == {"raised": ["FileNotFoundError", True], "loaded": False}
+	# A library that will not load is logged, and execution carries on without it.
 	assert done.logErrors == ["ERROR: Failed to load cppjieba library"]
 
 
@@ -1665,7 +1501,6 @@ def test_cachesLiveInTheXdgCacheDirectoryUnlessTheConfigurationWasChosen(tmp_pat
 			return [
 				WritePaths.addonStoreDir,
 				WritePaths.addonStoreDownloadDir,
-				WritePaths.updateCheckStateFile,
 				WritePaths.addonsDir,
 				WritePaths.guiStateFile,
 			]
@@ -1688,7 +1523,6 @@ def test_cachesLiveInTheXdgCacheDirectoryUnlessTheConfigurationWasChosen(tmp_pat
 		"default": [
 			str(cache / "addonStore"),
 			str(cache / "addonStore" / "_dl"),
-			str(cache / "updateCheckState.pickle"),
 			str(config / "addons"),
 			str(config / "guiState.ini"),
 		],
@@ -1696,7 +1530,6 @@ def test_cachesLiveInTheXdgCacheDirectoryUnlessTheConfigurationWasChosen(tmp_pat
 		"chosen": [
 			str(chosen / "addonStore"),
 			str(chosen / "addonStore" / "_dl"),
-			str(chosen / "updateCheckState.pickle"),
 			str(chosen / "addons"),
 			str(chosen / "guiState.ini"),
 		],

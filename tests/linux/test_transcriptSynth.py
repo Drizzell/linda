@@ -14,7 +14,6 @@ from pathlib import Path
 import harness
 
 HERE = Path(__file__).resolve().parent
-WINDOWS_ONLY_DRIVERS = {"mssp", "oneCore", "sapi4_32", "sapi5", "sapi5_32"}
 
 
 _spec = importlib.util.spec_from_file_location(
@@ -948,9 +947,7 @@ def test_autoFallsBackToSilenceWithoutEspeakAndStaysAuto(tmp_path: Path):
 	assert done.logErrors == ["ERROR: setSynth failed for espeak"]
 
 
-def test_excludedDriversAreExactlyThoseThatCannotImport(tmp_path: Path):
-	# The list in synthDriverHandler is written out by hand; this keeps it true as upstream adds,
-	# removes or ports drivers.
+def test_allBundledSynthDriversImport(tmp_path: Path):
 	done = harness.runChild(
 		tmp_path,
 		"""
@@ -958,7 +955,6 @@ def test_excludedDriversAreExactlyThoseThatCannotImport(tmp_path: Path):
 		import NVDAHelper
 		import importlib
 		import pkgutil
-		import synthDriverHandler
 		import synthDrivers
 
 		failing = []
@@ -969,9 +965,8 @@ def test_excludedDriversAreExactlyThoseThatCannotImport(tmp_path: Path):
 				importlib.import_module(f"synthDrivers.{name}")
 			except Exception:
 				failing.append(name)
-		result = {"failing": sorted(failing), "excluded": sorted(synthDriverHandler._windowsOnlySynthDrivers)}
+		result = {"failing": sorted(failing)}
 		""",
 	)
 	done.assertClean()
-	assert done.value["failing"] == sorted(WINDOWS_ONLY_DRIVERS)
-	assert done.value["excluded"] == sorted(WINDOWS_ONLY_DRIVERS)
+	assert done.value["failing"] == []
