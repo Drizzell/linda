@@ -268,3 +268,29 @@ def test_pythonReplPromptImmediateAndOnFullScreen(desktop: DesktopSession):
 
 	desktop.press("ctrl+d")
 	assertExitedCleanly(desktop, nvda)
+
+
+def test_reviewMarkAndCopyInTerminal(desktop: DesktopSession):
+	"""NVDA+F9 / NVDA+F10 in MATE Terminal announces the selected text on the first press
+	and copies the marked text to the clipboard on the double press (issue #92)."""
+	import subprocess
+
+	nvda = startTerminal(desktop, SESSION_CONFIG)
+	run(desktop, "echo alpha beta gamma", "alpha beta gamma", "$")
+
+	# Move the review cursor onto "alpha beta gamma", mark the start, move onto "beta".
+	step(desktop, "KP_Home", "alpha beta gamma")
+	step(desktop, "Insert+F9", "Start marked")
+	step(desktop, "KP_Right", "beta")
+	# First NVDA+F10 selects in GTK 3 VTE and announces the selection rather than staying silent.
+	step(desktop, "Insert+F10", "alpha b selected")
+	# Pressing NVDA+F10 twice copies the marked range ("alpha b", start through current char) to the clipboard.
+	mark = desktop.mark()
+	desktop.press("Insert+F10", "Insert+F10", gap=0.05)
+	desktop.expect("Copied to clipboard: alpha b", since=mark)
+	clip = subprocess.run(
+		["xclip", "-o", "-selection", "clipboard"], capture_output=True, text=True, check=True
+	)
+	assert clip.stdout == "alpha b", repr(clip.stdout)
+
+	assertExitedCleanly(desktop, nvda)

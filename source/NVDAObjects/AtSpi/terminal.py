@@ -27,6 +27,7 @@ from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 
 import api
+import braille
 import config
 import queueHandler
 import speech
@@ -1279,3 +1280,10 @@ class VteTerminal(EnhancedTermTypedCharSupport):
 			super()._deleteScriptHelper(unit, gesture)
 			return
 		gesture.send()
+
+	def reportSelectionChange(self, oldTextInfo) -> None:
+		api.processPendingEvents(processEventQueue=False)
+		newInfo = self.makeTextInfo(textInfos.POSITION_SELECTION)
+		self._updateSelectionAnchor(oldTextInfo, newInfo)
+		speech.speakSelectionChange(oldTextInfo, newInfo)
+		braille.handler.handleCaretMove(self)

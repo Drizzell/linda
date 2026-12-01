@@ -227,9 +227,12 @@ class AtspiTextInfo(OffsetsTextInfo):
 
 	def _setSelectionOffsets(self, start: int, end: int) -> None:
 		try:
-			self.textSource.setSelection(start, end)
+			selected = self.textSource.setSelection(start, end)
 		except NodeGone:
 			log.debugWarning("Could not select text", exc_info=True)
+			return
+		if start != end and not selected:
+			raise NotImplementedError("Control does not support setting selection")
 
 	def _getLineOffsets(self, offset: int) -> tuple[int, int]:
 		try:
