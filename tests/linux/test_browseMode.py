@@ -179,6 +179,11 @@ def test_loadSaysAllThenReadsByLineCharacterAndWord(desktop: DesktopSession, tmp
 def test_quickNavigationAndRefresh(desktop: DesktopSession, tmp_path: Path):
 	nvda = browse(desktop, tmp_path, "basic.html", "Basic page", "heading level 1 Basic page", "Write to us.")
 	step(desktop, "control+Home", "heading level 1 Basic page")
+	step(desktop, "p", "The first paragraph has link a link to the contact section on this page.")
+	step(desktop, "p", "main landmark An emoji  grinning face  sits in this sentence.")
+	step(desktop, "shift+p", "The first paragraph has link a link to the contact section on this page.")
+	step(desktop, "shift+p", "no previous text paragraph")
+	step(desktop, "control+Home", "heading level 1 Basic page")
 	step(desktop, "h", "main landmark Text heading level 2")
 	step(desktop, "shift+h", "Basic page heading level 1")
 	step(desktop, "2", "main landmark Text heading level 2")
@@ -208,6 +213,8 @@ def test_quickNavigationAndRefresh(desktop: DesktopSession, tmp_path: Path):
 	step(desktop, "o", "Embedded application application")
 	step(desktop, "h", "content info landmark Contact heading level 2")
 	step(desktop, "h", "no next heading")
+	step(desktop, "p", "Write to us.")
+	step(desktop, "p", "no next text paragraph")
 	step(desktop, "Insert+F5", "Refreshed")
 	# While the rest of a page is still to come, a failed search says so, until the rest arrives.
 	hook(desktop, "partial")
