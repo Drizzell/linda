@@ -409,6 +409,24 @@ class VirtualBufferTextInfo(browseMode.BrowseModeDocumentTextInfo, textInfos.off
 			if attrVal is not None:
 				attrs[attr] = int(attrVal)
 
+		for attr in (
+			"table-rownumber-presentational",
+			"table-columnnumber-presentational",
+			"table-rowcount-presentational",
+			"table-columncount-presentational",
+		):
+			attrVal = attrs.get(attr)
+			if attrVal is not None:
+				try:
+					intVal = int(attrVal)
+				except (TypeError, ValueError):
+					attrs[attr] = None
+				else:
+					if attr.endswith("number-presentational") and intVal <= 0:
+						attrs[attr] = None
+					else:
+						attrs[attr] = intVal
+
 		isHidden = attrs.get("isHidden")
 		if isHidden:
 			attrs["isHidden"] = isHidden == "1"

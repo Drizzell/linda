@@ -2202,6 +2202,10 @@ def getPropertiesSpeech(
 
 
 def _rowAndColumnCountText(rowCount: int, columnCount: int) -> str | None:
+	if rowCount and rowCount < 0:
+		rowCount = 0
+	if columnCount and columnCount < 0:
+		columnCount = 0
 	if rowCount and columnCount:
 		rowCountTranslation: str = _rowCountText(rowCount)
 		colCountTranslation: str = _columnCountText(columnCount)
