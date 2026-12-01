@@ -297,6 +297,37 @@ class TestTables:
 		step(tables, "Control_L+Alt_L+Right", "Points column 2 7")
 
 
+@pytest.fixture(scope="class")
+def emptyRowTables(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Session]:
+	yield from _openPage(
+		tmp_path_factory,
+		"featureEmptyRowTable.html",
+		"heading level 1 Empty row table",
+		workspaceKeysOff=True,
+	)
+
+
+class TestEmptyRowTables:
+	def test_moveAcrossEmptyRowAndRowspan(self, emptyRowTables: Session):
+		"""Table navigation skips an empty <tr></tr> row instead of reporting 'Edge of table' (issue #102),
+		and moving forward by column into a cell spanned from an earlier row reaches that cell."""
+		requireTableKeys(emptyRowTables)
+		stepSaying(emptyRowTables, "Control_L+Home", "heading level 1 Empty row table")
+		stepSaying(emptyRowTables, "t", "table with 4 rows and 3 columns")
+		stepSaying(emptyRowTables, "Control_L+Alt_L+Down", "Alfreds Futterkiste")
+		stepSaying(emptyRowTables, "Control_L+Alt_L+Down", "Centro comercial Moctezuma")
+		step(emptyRowTables, "Control_L+Alt_L+Down", "Edge of table")
+		stepSaying(emptyRowTables, "Control_L+Alt_L+Up", "Alfreds Futterkiste")
+		stepSaying(emptyRowTables, "Control_L+Alt_L+Right", "Maria Anders")
+		stepSaying(emptyRowTables, "Control_L+Alt_L+Down", "Francisco Chang")
+		stepSaying(emptyRowTables, "Control_L+Alt_L+Up", "Maria Anders")
+		# Second table: moving right from Beta (row 3 col 1) must reach Shared (row 2..3 col 2).
+		stepSaying(emptyRowTables, "t", "table with 3 rows and 2 columns")
+		stepSaying(emptyRowTables, "Control_L+Alt_L+Down", "Alpha")
+		stepSaying(emptyRowTables, "Control_L+Alt_L+Down", "Beta")
+		stepSaying(emptyRowTables, "Control_L+Alt_L+Right", "Shared")
+
+
 def languagesOf(session: Session, mark: int, text: str) -> list[str | None]:
 	"""The languages speech was switched to before text, in the speak records after mark that hold it."""
 	found = []

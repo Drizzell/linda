@@ -784,6 +784,47 @@ class VirtualBuffer(browseMode.BrowseModeDocumentTreeInterceptor):
 		for item in results:
 			yield item.textInfo
 
+	def _findTableCellCovering(
+		self,
+		tableID: int,
+		startPos: textInfos.TextInfo,
+		destRow: int,
+		destCol: int,
+		movement: documentBase._Movement,
+		axis: documentBase._Axis,
+	) -> textInfos.TextInfo | None:
+		# Optimisation: Try searching for exact destination coordinates.
+		# This won't work if they are covered by a cell spanning multiple rows/cols, but this won't be true in the majority of cases.
+		try:
+			return self._getTableCellAt(tableID, startPos, destRow, destCol)
+		except LookupError:
+			pass
+
+		# Cells are grouped by row, so in most cases, we simply need to search in the right direction.
+		for info in self._iterTableCells(tableID, direction=movement, startPos=startPos):
+			cell = self._getTableCellCoords(info)
+			if cell.row <= destRow < (cell.row + cell.rowSpan) and cell.col <= destCol < (
+				cell.col + cell.colSpan
+			):
+				return info
+			elif cell.row > destRow and movement == "next":
+				# Optimisation: We've gone forward past destRow, so we know we won't find the cell.
+				# We can't reverse this logic when moving backwards because there might be a prior cell on an earlier row which spans multiple rows.
+				break
+
+		if axis == "column" and movement == "next":
+			# We're moving forward by column.
+			# In this case, there might be a cell on an earlier row which spans multiple rows.
+			# Therefore, try searching backwards.
+			for info in self._iterTableCells(tableID, direction="previous", startPos=startPos):
+				cell = self._getTableCellCoords(info)
+				if cell.row <= destRow < (cell.row + cell.rowSpan) and cell.col <= destCol < (
+					cell.col + cell.colSpan
+				):
+					return info
+
+		return None
+
 	def _getNearestTableCell(
 		self,
 		startPos: textInfos.TextInfo,
@@ -806,45 +847,22 @@ class VirtualBuffer(browseMode.BrowseModeDocumentTreeInterceptor):
 		elif axis == "column":
 			destCol += origColSpan if movement == "next" else -1
 
-		if destCol < 1:
-			# Optimisation: We're definitely at the edge of the column.
-			raise LookupError
-
-		# Optimisation: Try searching for exact destination coordinates.
-		# This won't work if they are covered by a cell spanning multiple rows/cols, but this won't be true in the majority of cases.
-		try:
-			return self._getTableCellAt(tableID, startPos, destRow, destCol)
-		except LookupError:
-			pass
-
-		# Cells are grouped by row, so in most cases, we simply need to search in the right direction.
-		for info in self._iterTableCells(tableID, direction=movement, startPos=startPos):
-			cell = self._getTableCellCoords(info)
-			if cell.row <= destRow < (cell.row + cell.rowSpan) and cell.col <= destCol < (
-				cell.col + cell.colSpan
-			):
-				return info
-			elif cell.row > destRow and movement == "next":
-				# Optimisation: We've gone forward past destRow, so we know we won't find the cell.
-				# We can't reverse this logic when moving backwards because there might be a prior cell on an earlier row which spans multiple rows.
-				break
-
-		if axis == "row" or (axis == "column" and movement == "previous"):
-			# In most cases, there's nothing more to try.
-			raise LookupError
-
-		else:
-			# We're moving forward by column.
-			# In this case, there might be a cell on an earlier row which spans multiple rows.
-			# Therefore, try searching backwards.
-			for info in self._iterTableCells(tableID, direction="previous", startPos=startPos):
-				cell = self._getTableCellCoords(info)
-			if cell.row <= destRow < (cell.row + cell.rowSpan) and cell.col <= destCol < (
-				cell.col + cell.colSpan
-			):
-				return info
-			else:
+		# Try fetching the cell at these coordinates, skipping over missing cells (such as empty rows)
+		# up to _missingTableCellSearchLimit times, matching DocumentWithTableNavigation._getNearestTableCell.
+		limit = self._missingTableCellSearchLimit
+		while limit > 0:
+			limit -= 1
+			if destCol < 1 or destRow < 1:
+				# Optimisation: We're definitely at the edge of the column or row.
 				raise LookupError
+			info = self._findTableCellCovering(tableID, startPos, destRow, destCol, movement, axis)
+			if info is not None:
+				return info
+			if axis == "row":
+				destRow += 1 if movement == "next" else -1
+			else:
+				destCol += 1 if movement == "next" else -1
+		raise LookupError
 
 	def _isSuitableNotLinkBlock(self, textRange):
 		return (textRange._endOffset - textRange._startOffset) >= self.NOT_LINK_BLOCK_MIN_LEN
