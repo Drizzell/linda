@@ -2625,6 +2625,28 @@ def test_win32ControlsMenusTextPasswordAndAppModule(
 	harness.assertMarkerAbsent(secret, {"nvda.log": nvdaLog, "transcript": transcriptText})
 
 
+def test_typedCharacterEchoedOnceAndCaretSpeech(wineRig: _WineTestHarness) -> None:
+	"""Typing into a Wine edit speaks the character once, and an arrow speaks the one it reaches."""
+	wineRig.spawnWine(Path("notepad"))
+	wineRig.startBridge()
+	wineRig.waitUntilFocus(lambda f: f.get("role") == "EDITABLETEXT")
+
+	mark = wineRig.desktop.mark()
+	wineRig.desktop.typeText("Z")
+	wineRig.desktop.expect("Z", since=mark, timeout=5.0)
+	# The typed-character fallback waits 80 ms for an AT-SPI insert no Wine object sends; give it its
+	# window to echo a second time before counting what was spoken.
+	time.sleep(0.5)
+	spoken = wineRig.desktop.spokenSince(mark)
+	assert spoken.count("Z") == 1, f"typed character was spoken {spoken.count('Z')} times: {spoken!r}"
+
+	mark = wineRig.desktop.mark()
+	wineRig.desktop.press("Left")
+	wineRig.desktop.expect("Z", since=mark, timeout=5.0)
+
+	wineRig.finishClean()
+
+
 @pytest.mark.parametrize("arch", ["x64", "x86"])
 def test_customUiaProviderAndEvents(
 	wineRig: _WineTestHarness,
