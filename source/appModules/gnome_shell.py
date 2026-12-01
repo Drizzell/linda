@@ -144,10 +144,7 @@ def _inCalendar(item: NVDAObject) -> bool:
 		ancestor = ancestor.parent
 		if ancestor is None:
 			return False
-		if (
-			ancestor.role == controlTypes.Role.CALENDAR
-			or getattr(ancestor, "atspiRole", None) == "calendar"
-		):
+		if ancestor.role == controlTypes.Role.CALENDAR or getattr(ancestor, "atspiRole", None) == "calendar":
 			return True
 	return False
 

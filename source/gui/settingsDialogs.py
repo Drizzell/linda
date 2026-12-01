@@ -1337,7 +1337,9 @@ class AutoSettingsMixin(metaclass=ABCMeta):
 				insertPos += 1
 				prevControl = self._getControlForSetting(setting)
 			else:  # create a new control
-				self._createNewControl(setting, settingsStorage, insertPos=insertPos, afterControl=prevControl)
+				self._createNewControl(
+					setting, settingsStorage, insertPos=insertPos, afterControl=prevControl
+				)
 				if setting.id in self.sizerDict:
 					insertPos += 1
 					prevControl = self._getControlForSetting(setting)
