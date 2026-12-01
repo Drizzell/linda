@@ -1,6 +1,7 @@
 #include "controller_ipc.h"
 #include "controller_ncalrpc_srv.h"
 #include "linda_utf.h"
+#include "linda_wine_sys.h"
 
 #include <fcntl.h>
 #include <io.h>
@@ -87,6 +88,7 @@ int wmain(int argc, wchar_t **argv) {
 	const wchar_t *explicit_ep = NULL;
 	bool exit_on_stdin_eof = false;
 	bool service_mode = false;
+	bool system_mode = false;
 	for (int i = 1; i < argc; ++i) {
 		if (wcscmp(argv[i], L"--endpoint") == 0 && i + 1 < argc) {
 			explicit_ep = argv[++i];
@@ -94,6 +96,8 @@ int wmain(int argc, wchar_t **argv) {
 			exit_on_stdin_eof = true;
 		} else if (wcscmp(argv[i], L"--service") == 0) {
 			service_mode = true;
+		} else if (wcscmp(argv[i], L"--system") == 0) {
+			system_mode = true;
 		}
 	}
 
@@ -113,11 +117,22 @@ int wmain(int argc, wchar_t **argv) {
 		}
 	}
 
+	HANDLE sys_exit_event = NULL;
+	if (system_mode) {
+		FreeConsole();
+		/* Mark as Wine system process so this host exits automatically when all non-system
+		 * Windows processes in the prefix terminate (issue #107). */
+		sys_exit_event = linda_wine_make_process_system();
+	}
+
 	_setmode(_fileno(stdout), _O_BINARY);
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	g_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
 	if (!g_stop_event) {
+		if (sys_exit_event) {
+			CloseHandle(sys_exit_event);
+		}
 		return 1;
 	}
 	SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
@@ -128,11 +143,17 @@ int wmain(int argc, wchar_t **argv) {
 		printf("ALREADY_RUNNING\n");
 		fflush(stdout);
 		CloseHandle(g_stop_event);
+		if (sys_exit_event) {
+			CloseHandle(sys_exit_event);
+		}
 		return 0;
 	}
 	if (rc != LINDA_CTLR_SRV_OK) {
 		fprintf(stderr, "linda_ncalrpc_host: start failed (%d)\n", (int)rc);
 		CloseHandle(g_stop_event);
+		if (sys_exit_event) {
+			CloseHandle(sys_exit_event);
+		}
 		return 1;
 	}
 
@@ -155,6 +176,9 @@ int wmain(int argc, wchar_t **argv) {
 				break;
 			}
 		}
+	} else if (sys_exit_event != NULL) {
+		HANDLE waits[2] = {g_stop_event, sys_exit_event};
+		WaitForMultipleObjects(2, waits, FALSE, INFINITE);
 	} else {
 		WaitForSingleObject(g_stop_event, INFINITE);
 	}
@@ -162,5 +186,8 @@ int wmain(int argc, wchar_t **argv) {
 	linda_ctlr_srv_stop(true);
 	linda_ctlr_ipc_shutdown(true);
 	CloseHandle(g_stop_event);
+	if (sys_exit_event) {
+		CloseHandle(sys_exit_event);
+	}
 	return 0;
 }

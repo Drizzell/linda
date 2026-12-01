@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import secrets
+import shlex
 import shutil
+import struct
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -268,7 +271,93 @@ def _runnerSubprocessEnv(prefix: Path, runner: WineRunner) -> dict[str, str]:
 	return env
 
 
-def ensurePrefixInitialized(prefix: Path, runner: WineRunner) -> bool:
+def _prefixHasLiveWineserver(prefix: Path) -> bool:
+	"""Return whether *prefix* currently has a live ``wineserver`` holding its server lock."""
+	try:
+		st = os.stat(prefix)
+	except OSError:
+		return False
+	uid = os.getuid()
+	serverDirName = f"server-{st.st_dev:x}-{st.st_ino:x}"
+	tmpRoots: list[Path] = [Path("/tmp")]
+	tmpdir = os.environ.get("TMPDIR", "").strip()
+	if tmpdir and os.path.isabs(tmpdir):
+		p = Path(tmpdir)
+		if p not in tmpRoots:
+			tmpRoots.append(p)
+	flockReq = struct.pack("hhlli", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+	for root in tmpRoots:
+		lockPath = root / f".wine-{uid}" / serverDirName / "lock"
+		if not lockPath.is_file():
+			continue
+		try:
+			with open(lockPath, "rb") as f:
+				res = fcntl.fcntl(f.fileno(), fcntl.F_GETLK, flockReq)
+			lType = struct.unpack("h", res[:2])[0]
+			if lType != fcntl.F_UNLCK:
+				return True
+		except OSError:
+			continue
+	return False
+
+
+def _waitOrStopWineserver(
+	runner: WineRunner,
+	env: dict[str, str],
+	*,
+	hadLiveServer: bool,
+	waitTimeout: float = 15.0,
+) -> None:
+	"""Wait for *runner*'s ``wineserver`` to exit cleanly; stop it if we started it and it lingers."""
+	if not runner.wineserver:
+		return
+	try:
+		subprocess.run(
+			[runner.wineserver, "-w"],
+			env=env,
+			stdin=subprocess.DEVNULL,
+			stdout=subprocess.DEVNULL,
+			stderr=subprocess.DEVNULL,
+			start_new_session=True,
+			timeout=waitTimeout,
+			check=False,
+		)
+	except subprocess.TimeoutExpired:
+		if not hadLiveServer:
+			try:
+				subprocess.run(
+					[runner.wineserver, "-k"],
+					env=env,
+					stdin=subprocess.DEVNULL,
+					stdout=subprocess.DEVNULL,
+					stderr=subprocess.DEVNULL,
+					start_new_session=True,
+					timeout=5.0,
+					check=False,
+				)
+			except (subprocess.TimeoutExpired, OSError):
+				pass
+			try:
+				subprocess.run(
+					[runner.wineserver, "-w"],
+					env=env,
+					stdin=subprocess.DEVNULL,
+					stdout=subprocess.DEVNULL,
+					stderr=subprocess.DEVNULL,
+					start_new_session=True,
+					timeout=5.0,
+					check=False,
+				)
+			except (subprocess.TimeoutExpired, OSError):
+				pass
+
+
+def ensurePrefixInitialized(
+	prefix: Path,
+	runner: WineRunner,
+	*,
+	hadLiveServer: bool = False,
+) -> bool:
 	"""Initialize *prefix* with ``wineboot --init`` if not already initialized.
 
 	Returns ``True`` if initialization was performed, ``False`` if already initialized.
@@ -290,20 +379,7 @@ def ensurePrefixInitialized(prefix: Path, runner: WineRunner) -> bool:
 		timeout=90.0,
 		check=True,
 	)
-	if runner.wineserver:
-		try:
-			subprocess.run(
-				[runner.wineserver, "-w"],
-				env=env,
-				stdin=subprocess.DEVNULL,
-				stdout=subprocess.DEVNULL,
-				stderr=subprocess.DEVNULL,
-				start_new_session=True,
-				timeout=10.0,
-				check=False,
-			)
-		except subprocess.TimeoutExpired:
-			pass
+	_waitOrStopWineserver(runner, env, hadLiveServer=hadLiveServer, waitTimeout=15.0)
 	return True
 
 
@@ -605,7 +681,13 @@ def _servicesNeedRegUpdate(prefix: Path, arch: str) -> bool:
 	return arch != "win32" and "Services\\\\LindaWineBridge" not in text
 
 
-def _runRegedit(prefix: Path, runner: WineRunner, regText: str) -> None:
+def _runRegedit(
+	prefix: Path,
+	runner: WineRunner,
+	regText: str,
+	*,
+	hadLiveServer: bool = False,
+) -> None:
 	import tempfile
 
 	fd, tmpReg = tempfile.mkstemp(prefix="linda-wine-", suffix=".reg", dir="/tmp")
@@ -623,20 +705,7 @@ def _runRegedit(prefix: Path, runner: WineRunner, regText: str) -> None:
 			timeout=60.0,
 			check=True,
 		)
-		if runner.wineserver:
-			try:
-				subprocess.run(
-					[runner.wineserver, "-w"],
-					env=env,
-					stdin=subprocess.DEVNULL,
-					stdout=subprocess.DEVNULL,
-					stderr=subprocess.DEVNULL,
-					start_new_session=True,
-					timeout=8.0,
-					check=False,
-				)
-			except subprocess.TimeoutExpired:
-				pass
+		_waitOrStopWineserver(runner, env, hadLiveServer=hadLiveServer, waitTimeout=15.0)
 	finally:
 		try:
 			os.unlink(tmpReg)
@@ -644,7 +713,13 @@ def _runRegedit(prefix: Path, runner: WineRunner, regText: str) -> None:
 			pass
 
 
-def registerPrefixServices(prefix: Path, runner: WineRunner, arch: str) -> bool:
+def registerPrefixServices(
+	prefix: Path,
+	runner: WineRunner,
+	arch: str,
+	*,
+	hadLiveServer: bool = False,
+) -> bool:
 	"""Register ``SERVICE_AUTO_START`` Wine services in *prefix* via a single ``regedit /S`` call."""
 	ncalrpcExe = (
 		"C:\\Program Files\\Linda\\linda_ncalrpc_host32.exe"
@@ -690,7 +765,7 @@ def registerPrefixServices(prefix: Path, runner: WineRunner, arch: str) -> bool:
 			]
 		)
 
-	_runRegedit(prefix, runner, "\n".join(lines))
+	_runRegedit(prefix, runner, "\n".join(lines), hadLiveServer=hadLiveServer)
 
 	marker = readSetupMarker(prefix) or {}
 	marker["version"] = SERVICES_VERSION
@@ -848,12 +923,13 @@ def setupPrefix(
 		)
 	resolvedPrefix = resolvePrefix(prefix)
 	runner = resolveRunner(resolvedPrefix, wineLoader)
-	initialized = ensurePrefixInitialized(resolvedPrefix, runner)
+	hadLiveServer = _prefixHasLiveWineserver(resolvedPrefix)
+	initialized = ensurePrefixInitialized(resolvedPrefix, runner, hadLiveServer=hadLiveServer)
 	arch = detectPrefixArch(resolvedPrefix, runnerBin=runner.wineserver or runner.wine)
 	changedFiles = installPrefixFiles(resolvedPrefix, assets, arch, installShims=installShims)
 	servicesUpdated = False
 	if registerServices:
-		servicesUpdated = registerPrefixServices(resolvedPrefix, runner, arch)
+		servicesUpdated = registerPrefixServices(resolvedPrefix, runner, arch, hadLiveServer=hadLiveServer)
 	else:
 		marker = readSetupMarker(resolvedPrefix) or {}
 		marker.setdefault("version", SERVICES_VERSION)
@@ -887,6 +963,7 @@ def unsetupPrefix(
 
 	if (resolvedPrefix / "system.reg").is_file():
 		try:
+			hadLiveServer = _prefixHasLiveWineserver(resolvedPrefix)
 			runner = resolveRunner(resolvedPrefix, wineLoader)
 			_runRegedit(
 				resolvedPrefix,
@@ -894,6 +971,7 @@ def unsetupPrefix(
 				"REGEDIT4\n\n"
 				"[-HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\LindaWineBridge]\n\n"
 				"[-HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\LindaNcalrpcHost]\n",
+				hadLiveServer=hadLiveServer,
 			)
 			removedServices = True
 		except (FileNotFoundError, subprocess.SubprocessError, OSError):
@@ -970,6 +1048,29 @@ def _prependWinePath(existing: str, winDir: str) -> str:
 	return ";".join(parts)
 
 
+_PV_RESERVED_ROOTS = ("/usr/", "/lib/", "/lib64/", "/bin/", "/sbin/", "/etc/", "/var/")
+
+
+def _stageBinariesToDir(destDir: Path, assets: paths.WineAssetPaths) -> Path | None:
+	"""Copy Linda's Wine PE binaries idempotently into *destDir*, returning *destDir* on success."""
+	try:
+		destDir.mkdir(parents=True, exist_ok=True)
+		for src in (
+			assets.bridgeExe,
+			assets.helper32Exe,
+			assets.hook64Dll,
+			assets.hook32Dll,
+			assets.browse64Dll,
+			assets.browse32Dll,
+			assets.ncalrpcHost64Exe,
+			assets.ncalrpcHost32Exe,
+		):
+			atomicStageFile(src, destDir / src.name, overwriteExisting=True)
+		return destDir
+	except OSError:
+		return None
+
+
 def wrapWineCommand(
 	argv: list[str],
 	*,
@@ -1025,6 +1126,54 @@ def wrapWineCommand(
 
 	programDataLinda = findCaseInsensitivePath(resolvedPrefix, "drive_c", "ProgramData", "Linda")
 	driveC = findCaseInsensitivePath(resolvedPrefix, "drive_c")
+	if assets is not None:
+		arch = detectPrefixArch(resolvedPrefix)
+		stagedBinDir: Path | None = None
+		if driveC.is_dir():
+			hasSys32 = findCaseInsensitivePath(resolvedPrefix, "drive_c", "windows", "system32").is_dir()
+			try:
+				installPrefixFiles(resolvedPrefix, assets, arch, installShims=hasSys32)
+				stagedBinDir = findCaseInsensitivePath(resolvedPrefix, "drive_c", "Program Files", "Linda")
+			except OSError:
+				stagedBinDir = None
+			if hasSys32:
+				try:
+					registerKnownPrefix(resolvedPrefix)
+				except OSError:
+					pass
+			if stagedBinDir is not None and stagedBinDir.is_dir():
+				os.environ["WINEPATH"] = _prependWinePath(
+					os.environ.get("WINEPATH", ""),
+					"C:\\Program Files\\Linda",
+				)
+		if stagedBinDir is None:
+			cacheBinDir = Path(xdg.cacheHome()) / "linda" / "wine-bin"
+			stagedBinDir = _stageBinariesToDir(cacheBinDir, assets)
+			if stagedBinDir is not None:
+				os.environ["PRESSURE_VESSEL_FILESYSTEMS_RO"] = _appendColonPath(
+					os.environ.get("PRESSURE_VESSEL_FILESYSTEMS_RO", ""),
+					str(stagedBinDir),
+				)
+			else:
+				stagedBinDir = assets.binDir
+				binStr = str(assets.binDir)
+				if not binStr.startswith(_PV_RESERVED_ROOTS):
+					os.environ["PRESSURE_VESSEL_FILESYSTEMS_RO"] = _appendColonPath(
+						os.environ.get("PRESSURE_VESSEL_FILESYSTEMS_RO", ""),
+						binStr,
+					)
+		# Proton starts PROTON_REMOTE_DEBUG_CMD inside pressure-vessel via its own wine binary and
+		# stops it when the game exits; running our bridge with --system --with-ncalrpc activates both
+		# UI accessibility and NVDA Controller Client without requiring --setup-wine (issue #107).
+		if arch == "win32":
+			helperExe = stagedBinDir / "linda_ncalrpc_host32.exe"
+			debugArgs = [str(helperExe), "--system"]
+		else:
+			helperExe = stagedBinDir / "linda_wine_bridge64.exe"
+			debugArgs = [str(helperExe), "--system", "--with-ncalrpc"]
+		if helperExe.is_file():
+			os.environ.setdefault("PROTON_REMOTE_DEBUG_CMD", shlex.join(debugArgs))
+
 	if (activeInfo := _hostBridgeInfoPath()) is not None and (
 		programDataLinda.is_dir() or readSetupMarker(resolvedPrefix) is not None or driveC.is_dir()
 	):

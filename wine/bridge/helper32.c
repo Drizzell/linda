@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "linda_wine_sys.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +58,10 @@ static LRESULT CALLBACK helper_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 		hook_thread((DWORD)wParam);
 		return 1;
 	}
+	if (msg == WM_CLOSE) {
+		PostQuitMessage(0);
+		return 0;
+	}
 	if (msg == WM_TIMER) {
 		if ((g_bridge_sink && !IsWindow(g_bridge_sink)) ||
 			(g_parent_proc && WaitForSingleObject(g_parent_proc, 0) == WAIT_OBJECT_0)) {
@@ -70,6 +75,9 @@ static LRESULT CALLBACK helper_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nCmdShow) {
 	(void)hPrevInstance;
 	(void)nCmdShow;
+	/* Mark helper32 as a Wine system process before any user32/desktop calls so it never
+	 * keeps wineserver alive after all non-system Wine/Proton apps exit (issue #107). */
+	HANDLE sys_exit_event = linda_wine_make_process_system();
 	memset(g_hooks, 0, sizeof(g_hooks));
 
 	if (lpCmdLine && lpCmdLine[0]) {
@@ -114,6 +122,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 		0, LINDA_HELPER32_WINDOW_CLASS, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, hInstance, NULL
 	);
 	if (!hwnd) {
+		if (g_hook32_mod) {
+			FreeLibrary(g_hook32_mod);
+		}
+		if (g_parent_proc) {
+			CloseHandle(g_parent_proc);
+		}
+		if (sys_exit_event) {
+			CloseHandle(sys_exit_event);
+		}
 		return 1;
 	}
 	SetTimer(hwnd, 1, 1000, NULL);
@@ -121,12 +138,42 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 		PostMessageW(g_bridge_sink, WM_LINDA_HELPER32_READY, (WPARAM)hwnd, (LPARAM)GetCurrentProcessId());
 	}
 
-	MSG m;
-	while (GetMessageW(&m, NULL, 0, 0) > 0) {
-		TranslateMessage(&m);
-		DispatchMessageW(&m);
+	HANDLE wait_handles[2];
+	DWORD wait_count = 0;
+	if (sys_exit_event) {
+		wait_handles[wait_count++] = sys_exit_event;
+	}
+	if (g_parent_proc) {
+		wait_handles[wait_count++] = g_parent_proc;
 	}
 
+	bool running = true;
+	while (running) {
+		MSG m;
+		while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+			if (m.message == WM_QUIT) {
+				running = false;
+				break;
+			}
+			TranslateMessage(&m);
+			DispatchMessageW(&m);
+		}
+		if (!running) {
+			break;
+		}
+		DWORD wr = MsgWaitForMultipleObjects(
+			wait_count,
+			wait_count > 0 ? wait_handles : NULL,
+			FALSE,
+			INFINITE,
+			QS_ALLINPUT
+		);
+		if (wr < WAIT_OBJECT_0 + wait_count || wr == WAIT_FAILED) {
+			break;
+		}
+	}
+
+	DestroyWindow(hwnd);
 	for (size_t i = 0; i < MAX_HOOKED_THREADS; ++i) {
 		if (g_hooks[i].hhook) {
 			UnhookWindowsHookEx(g_hooks[i].hhook);
@@ -137,6 +184,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 	}
 	if (g_parent_proc) {
 		CloseHandle(g_parent_proc);
+	}
+	if (sys_exit_event) {
+		CloseHandle(sys_exit_event);
 	}
 	return 0;
 }

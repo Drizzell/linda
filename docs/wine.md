@@ -74,8 +74,8 @@ linda --wine-exec %command%
 
 1. Exposes `$XDG_RUNTIME_DIR/linda` read-only inside the container via `PRESSURE_VESSEL_FILESYSTEMS_RO`.
 2. Sets `WINE_HOST_XDG_RUNTIME_DIR` so the Wine bridge locates the host's `wine-bridge.json` (and sets `WINELOADER` if `--wine-loader` is passed).
-3. Prepends `Z:<pe_bin_dir>` to `WINEPATH`.
-4. Mirrors the active `wine-bridge.json` (`LINDA_WINE_BRIDGE_INFO` first, then `$XDG_RUNTIME_DIR/linda/wine-bridge.json`) with mode `0600` into the target prefix's `drive_c/ProgramData/Linda/wine-bridge.json` so `SERVICE_AUTO_START` services honor `--wine-exec` even under `services.exe` env isolation.
+3. Stages Linda's Wine PE binaries (and `nvdaControllerClient` shims if the prefix is initialized) into `drive_c/Program Files/Linda/` (or `$XDG_CACHE_HOME/linda/wine-bin` on a brand-new prefix) without spawning Wine on the host, prepends them to `WINEPATH`, and sets `PROTON_REMOTE_DEBUG_CMD` (unless already set) so Proton launches `linda_wine_bridge64.exe --system --with-ncalrpc` (or `linda_ncalrpc_host32.exe --system` on `win32`) inside the container with its own Wine binary.
+4. Mirrors the active `wine-bridge.json` (`LINDA_WINE_BRIDGE_INFO` first, then `$XDG_RUNTIME_DIR/linda/wine-bridge.json`) with mode `0600` into the target prefix's `drive_c/ProgramData/Linda/wine-bridge.json` so both `PROTON_REMOTE_DEBUG_CMD` helpers and `SERVICE_AUTO_START` services connect cleanly inside isolated containers.
 
 ### Option B: Prefix Setup (`linda --setup-wine`)
 

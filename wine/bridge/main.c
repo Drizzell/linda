@@ -1,5 +1,6 @@
 #include "bridge.h"
 #include "browse.h"
+#include "linda_wine_sys.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,7 @@ static HANDLE g_vbuf_ready_event = NULL;
 static HANDLE g_rpc_pull_thread = NULL;
 static volatile LONG g_rpc_stop = 0;
 static volatile LONG64 g_vbuf_update_gen = 0;
+static HANDLE g_sys_exit_event = NULL;
 
 #define MAX_PROC_CACHE 256u
 #define MAX_HOOK_TIDS 256u
@@ -2838,7 +2840,46 @@ static void load_hook64_and_spawn_helper32(HWND sink) {
 	}
 }
 
+static void spawn_sibling_ncalrpc_host(void) {
+	wchar_t dir[MAX_PATH];
+	DWORD n = GetModuleFileNameW(NULL, dir, MAX_PATH);
+	if (n == 0 || n >= MAX_PATH) {
+		return;
+	}
+	wchar_t *slash = wcsrchr(dir, L'\\');
+	if (!slash) {
+		return;
+	}
+	*(slash + 1) = L'\0';
+
+	wchar_t host_path[MAX_PATH];
+	_snwprintf(host_path, MAX_PATH, L"%slinda_ncalrpc_host64.exe", dir);
+	host_path[MAX_PATH - 1] = L'\0';
+	if (GetFileAttributesW(host_path) == INVALID_FILE_ATTRIBUTES) {
+		return;
+	}
+
+	wchar_t cmd[MAX_PATH + 32];
+	_snwprintf(cmd, MAX_PATH + 32, L"\"%ls\" --system", host_path);
+	cmd[MAX_PATH + 31] = L'\0';
+	STARTUPINFOW si;
+	PROCESS_INFORMATION pi;
+	memset(&si, 0, sizeof(si));
+	memset(&pi, 0, sizeof(pi));
+	si.cb = sizeof(si);
+	if (CreateProcessW(host_path, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+	}
+}
+
 static int bridge_run(HINSTANCE hInstance) {
+	HANDLE inst_mutex = CreateMutexW(NULL, FALSE, L"Local\\LindaWineBridgeInstance");
+	if (inst_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+		CloseHandle(inst_mutex);
+		return 0;
+	}
+
 	HRESULT hr_co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 	g_sta_thread_id = GetCurrentThreadId();
 	g_self_win_pid = GetCurrentProcessId();
@@ -2870,10 +2911,9 @@ static int bridge_run(HINSTANCE hInstance) {
 		uia_shutdown();
 		obj_cache_shutdown();
 		if (SUCCEEDED(hr_co)) CoUninitialize();
+		if (inst_mutex) CloseHandle(inst_mutex);
 		return 1;
 	}
-
-	load_hook64_and_spawn_helper32(g_sink_hwnd);
 
 	InitializeCriticalSection(&g_vbuf_reply_cs);
 	InterlockedExchange(&g_vbuf_reply_cs_init, 1);
@@ -2911,6 +2951,7 @@ static int bridge_run(HINSTANCE hInstance) {
 		uia_shutdown();
 		obj_cache_shutdown();
 		if (SUCCEEDED(hr_co)) CoUninitialize();
+		if (inst_mutex) CloseHandle(inst_mutex);
 		return 2;
 	}
 	linda_ipc_config_t cfg;
@@ -2941,9 +2982,13 @@ static int bridge_run(HINSTANCE hInstance) {
 		uia_shutdown();
 		obj_cache_shutdown();
 		if (SUCCEEDED(hr_co)) CoUninitialize();
+		if (inst_mutex) CloseHandle(inst_mutex);
 		return 3;
 	}
 	g_session_id = linda_ipc_session_id(g_ipc_client);
+
+	/* Only spawn helper32 after IPC connects so an unreachable host never leaves an extra process. */
+	load_hook64_and_spawn_helper32(g_sink_hwnd);
 
 	g_rpc_stop = 0;
 	g_rpc_pull_thread = CreateThread(NULL, 0, rpc_pull_thread_proc, NULL, 0, NULL);
@@ -2982,10 +3027,32 @@ static int bridge_run(HINSTANCE hInstance) {
 		}
 	}
 
-	MSG msg;
-	while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-		TranslateMessage(&msg);
-		DispatchMessageW(&msg);
+	if (g_sys_exit_event) {
+		bool running = true;
+		while (running) {
+			MSG msg;
+			while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+				if (msg.message == WM_QUIT) {
+					running = false;
+					break;
+				}
+				TranslateMessage(&msg);
+				DispatchMessageW(&msg);
+			}
+			if (!running) {
+				break;
+			}
+			DWORD wr = MsgWaitForMultipleObjects(1, &g_sys_exit_event, FALSE, INFINITE, QS_ALLINPUT);
+			if (wr == WAIT_OBJECT_0 || wr == WAIT_FAILED) {
+				break;
+			}
+		}
+	} else {
+		MSG msg;
+		while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+			TranslateMessage(&msg);
+			DispatchMessageW(&msg);
+		}
 	}
 
 	InterlockedExchange(&g_rpc_stop, 1);
@@ -3014,10 +3081,12 @@ static int bridge_run(HINSTANCE hInstance) {
 		}
 	}
 	if (g_helper32_hwnd && IsWindow(g_helper32_hwnd)) {
-		PostMessageW(g_helper32_hwnd, WM_QUIT, 0, 0);
+		PostMessageW(g_helper32_hwnd, WM_CLOSE, 0, 0);
 	}
 	if (g_helper32_proc) {
-		WaitForSingleObject(g_helper32_proc, 1000);
+		if (WaitForSingleObject(g_helper32_proc, 1000) == WAIT_TIMEOUT) {
+			TerminateProcess(g_helper32_proc, 0);
+		}
 		CloseHandle(g_helper32_proc);
 		g_helper32_proc = NULL;
 	}
@@ -3084,6 +3153,9 @@ static int bridge_run(HINSTANCE hInstance) {
 	if (SUCCEEDED(hr_co)) {
 		CoUninitialize();
 	}
+	if (inst_mutex) {
+		CloseHandle(inst_mutex);
+	}
 	return 0;
 }
 
@@ -3131,7 +3203,10 @@ static void WINAPI bridge_service_main(DWORD argc, LPWSTR *argv) {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nCmdShow) {
 	(void)hPrevInstance;
 	(void)nCmdShow;
-	if (lpCmdLine && wcsstr(lpCmdLine, L"--service") != NULL) {
+	bool service_mode = (lpCmdLine && wcsstr(lpCmdLine, L"--service") != NULL);
+	bool system_mode = (lpCmdLine && wcsstr(lpCmdLine, L"--system") != NULL);
+	bool with_ncalrpc = (lpCmdLine && wcsstr(lpCmdLine, L"--with-ncalrpc") != NULL);
+	if (service_mode) {
 		g_service_hinst = hInstance;
 		static wchar_t svc_name[] = L"LindaWineBridge";
 		SERVICE_TABLE_ENTRYW table[] = {
@@ -3145,5 +3220,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 			return 1;
 		}
 	}
-	return bridge_run(hInstance);
+	if (system_mode) {
+		/* Mark as Wine system process before creating windows so Proton's launch wrapper
+		 * and wineserver -w never wait on Linda once the game exits (issue #107). */
+		g_sys_exit_event = linda_wine_make_process_system();
+	}
+	if (with_ncalrpc) {
+		spawn_sibling_ncalrpc_host();
+	}
+	int rc = bridge_run(hInstance);
+	if (g_sys_exit_event) {
+		CloseHandle(g_sys_exit_event);
+		g_sys_exit_event = NULL;
+	}
+	return rc;
 }

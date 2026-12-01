@@ -2560,3 +2560,275 @@ def test_win32PrefixArchDetectionRaceAndSelfHeal(tmp_path: Path) -> None:
 	assert not (syswow64 / "nvdaControllerClient32.dll").exists()
 	assert thirdParty.read_bytes() == b"not-linda"
 	assert syswow64.is_dir()
+
+
+def test_protonServicesAndSetupWineExitWineserverCleanly(
+	tmp_path: Path,
+	seamlessApps: SeamlessApps,
+) -> None:
+	"""SERVICE_AUTO_START (with helper32) must not keep wineserver alive once user Wine apps exit,
+	and --setup-wine / --unsetup-wine must not leave a host wineserver running (issue #107)."""
+	_ensureSourceOnPath()
+	from linuxPlatform.wine import setup
+
+	d = tmp_path / "svc-exit"
+	d.mkdir()
+	prefix = tmp_path / "proton-svc-pfx"
+	stateHome = tmp_path / "xdg-state"
+	stateHome.mkdir()
+	brailleFile = d / "braille.jsonl"
+	statusPath = d / "status.json"
+	hooks = _prepareHooksDir(d / "hooks")
+
+	# 1. --setup-wine on a cold prefix must leave NO live wineserver behind (without manual -k).
+	rSetup = _runCli(
+		["--setup-wine", "--wine-prefix", str(prefix), "--json"],
+		env={**WINE_ENV_DEFAULTS, "XDG_STATE_HOME": str(stateHome)},
+	)
+	assert rSetup.returncode == 0, rSetup.stderr
+	assert json.loads(rSetup.stdout)["ok"] is True
+	assert not setup._prefixHasLiveWineserver(prefix), "--setup-wine left wineserver running on host"
+
+	wineEnv = {**os.environ, **WINE_ENV_DEFAULTS, "WINEPREFIX": str(prefix)}
+	with _desktopSession(d) as desktop:
+		nvda = desktop.startNVDA(
+			SESSION_CONFIG,
+			env={
+				"XDG_STATE_HOME": str(stateHome),
+				"LINDA_WINE_DISABLE_DISCOVERY": "1",
+				"LINDA_TEST_HOOKS_DIR": str(hooks),
+				"LINDA_BRAILLE_FILE": str(brailleFile),
+				"LINDA_SEAMLESS_STATUS": str(statusPath),
+			},
+		)
+		uiProc: subprocess.Popen | None = None
+		try:
+			mirrored = prefix / "drive_c" / "ProgramData" / "Linda" / "wine-bridge.json"
+			deadline = time.monotonic() + 15.0
+			while not mirrored.is_file() and time.monotonic() < deadline:
+				time.sleep(0.1)
+			assert mirrored.is_file()
+
+			# 2. Simulate Steam's per-launch install-script step: launch a user app so
+			#    SERVICE_AUTO_START starts LindaWineBridge (+ helper32) and LindaNcalrpcHost,
+			#    confirm bridge64 actually connects to Linda, then exit the user app and assert
+			#    `wineserver -w` completes cleanly WITHOUT `wineserver -k`.
+			uiProc = subprocess.Popen(
+				["wine", str(seamlessApps.win32_64)],
+				env=wineEnv,
+				stdin=subprocess.DEVNULL,
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.DEVNULL,
+			)
+			_waitForBridgeSession(statusPath, minCount=1, timeout=30.0)
+			_stopProc(uiProc)
+			uiProc = None
+
+			wsWait = subprocess.run(
+				["wineserver", "-w"],
+				env=wineEnv,
+				stdin=subprocess.DEVNULL,
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.DEVNULL,
+				timeout=20.0,
+				check=False,
+			)
+			assert wsWait.returncode == 0
+			assert not setup._prefixHasLiveWineserver(prefix), (
+				"wineserver stayed alive after user app exited (helper32/service deadlock)"
+			)
+		finally:
+			_stopProc(uiProc)
+			_killWineserver(prefix)
+			desktop.close()
+			nvda.assertClean()
+
+	# 3. --unsetup-wine on a cold prefix must also leave NO live wineserver behind.
+	rUn = _runCli(
+		["--unsetup-wine", "--wine-prefix", str(prefix), "--json"],
+		env={**WINE_ENV_DEFAULTS, "XDG_STATE_HOME": str(stateHome)},
+	)
+	assert rUn.returncode == 0, rUn.stderr
+	assert not setup._prefixHasLiveWineserver(prefix), "--unsetup-wine left wineserver running on host"
+
+
+def test_wineExecProtonRemoteDebugWithoutSetupWine(
+	tmp_path: Path,
+	seamlessApps: SeamlessApps,
+) -> None:
+	"""`linda --wine-exec %command%` alone (without --setup-wine) stages binaries/shims and sets
+	PROTON_REMOTE_DEBUG_CMD so Proton activates both ncalrpc host and bridge inside pressure-vessel,
+	and exits wineserver cleanly when the game terminates (issue #107)."""
+	_ensureSourceOnPath()
+	from linuxPlatform.wine import setup
+
+	d = tmp_path / "pv-exec-only"
+	d.mkdir()
+	# Deliberately include a space in the prefix path to exercise shlex quoting of PROTON_REMOTE_DEBUG_CMD.
+	prefix = tmp_path / "Proton Game Prefix"
+	stateHome = tmp_path / "xdg-state-exec"
+	stateHome.mkdir()
+	containerRuntimeDir = tmp_path / "container-xdg-empty"
+	containerRuntimeDir.mkdir(mode=0o700)
+	hostXdg = os.environ.get("XDG_RUNTIME_DIR", "")
+	waylandDisplay = os.environ.get("WAYLAND_DISPLAY", "")
+	if hostXdg and waylandDisplay and not os.path.isabs(waylandDisplay):
+		hostWaylandSock = Path(hostXdg) / waylandDisplay
+		if hostWaylandSock.exists():
+			(containerRuntimeDir / waylandDisplay).symlink_to(hostWaylandSock)
+
+	# Initialize a bare prefix with wineboot (NO --setup-wine, NO registered services!).
+	baseEnv = {**os.environ, **WINE_ENV_DEFAULTS, "WINEPREFIX": str(prefix)}
+	subprocess.run(
+		["wine", "wineboot", "--init"],
+		env=baseEnv,
+		stdin=subprocess.DEVNULL,
+		stdout=subprocess.DEVNULL,
+		stderr=subprocess.DEVNULL,
+		timeout=90.0,
+		check=True,
+	)
+	subprocess.run(
+		["wineserver", "-w"],
+		env=baseEnv,
+		stdin=subprocess.DEVNULL,
+		stdout=subprocess.DEVNULL,
+		stderr=subprocess.DEVNULL,
+		timeout=20.0,
+		check=False,
+	)
+	assert "LindaNcalrpcHost" not in (prefix / "system.reg").read_text(encoding="utf-8", errors="replace")
+
+	brailleFile = d / "braille.jsonl"
+	statusPath = d / "status.json"
+	hooks = _prepareHooksDir(d / "hooks")
+	outFile = d / "ctlr-out.txt"
+
+	# Simulated Valve Proton launcher inside pressure-vessel:
+	# - swaps XDG_RUNTIME_DIR to empty container dir (isolation)
+	# - parses PROTON_REMOTE_DEBUG_CMD with shlex.split and runs `[wine] + cmd` (matching Valve's proton)
+	# - runs a 32-bit game calling nvdaControllerClient32.dll (like Skullgirls / Tolk)
+	# - waits for wineserver -w to exit cleanly on its own
+	protonSim = d / "proton-sim.py"
+	protonSim.write_text(
+		"import json, os, shlex, subprocess, sys, time\n"
+		"debug_cmd = os.environ.get('PROTON_REMOTE_DEBUG_CMD', '')\n"
+		"assert debug_cmd, 'PROTON_REMOTE_DEBUG_CMD was not set by --wine-exec'\n"
+		"parts = shlex.split(debug_cmd)\n"
+		"assert os.path.isabs(parts[0]) and os.path.isfile(parts[0]), parts\n"
+		"assert '--system' in parts and '--with-ncalrpc' in parts, parts\n"
+		f"os.environ['XDG_RUNTIME_DIR'] = {json.dumps(str(containerRuntimeDir))}\n"
+		"os.environ.pop('LINDA_WINE_BRIDGE_INFO', None)\n"
+		"remote = subprocess.Popen(['wine'] + parts, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+		"try:\n"
+		"    # Keep a user Win32 app alive (as steam.exe + game does) while helpers connect\n"
+		"    ui = subprocess.Popen(['wine', sys.argv[1]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+		"    try:\n"
+		"        status_path = sys.argv[4]\n"
+		"        deadline = time.monotonic() + 25.0\n"
+		"        bridge_connected = False\n"
+		"        while time.monotonic() < deadline:\n"
+		"            try:\n"
+		"                data = json.loads(open(status_path, encoding='utf-8').read())\n"
+		"                if any(s.get('exeName', '').lower() == 'linda_wine_bridge64.exe' for s in data.get('sessions', [])):\n"
+		"                    bridge_connected = True\n"
+		"                    break\n"
+		"            except (OSError, ValueError):\n"
+		"                pass\n"
+		"            if remote.poll() is not None:\n"
+		"                break\n"
+		"            time.sleep(0.2)\n"
+		"        assert bridge_connected, f'bridge64 did not connect; remote rc={remote.poll()} out={remote.communicate(timeout=2) if remote.poll() is not None else None}'\n"
+		"        # Run bundled 32-bit controller client (upstream-style DLL calling ncalrpc, like Skullgirls/Tolk)\n"
+		"        deadline = time.monotonic() + 25.0\n"
+		"        rc = 1\n"
+		"        while time.monotonic() < deadline:\n"
+		"            res = subprocess.run(\n"
+		"                ['wine', sys.argv[2], 'nvdaControllerClient32.dll', 'Proton launch ok', 'Proton launch braille', sys.argv[3]],\n"
+		"                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+		"                timeout=30.0, check=False,\n"
+		"            )\n"
+		"            rc = res.returncode\n"
+		"            if rc == 0:\n"
+		"                break\n"
+		"            time.sleep(0.5)\n"
+		"        assert rc == 0, f'bundled ctlr_32 failed with rc={rc}'\n"
+		"    finally:\n"
+		"        ui.terminate()\n"
+		"        try:\n"
+		"            ui.wait(timeout=5)\n"
+		"        except subprocess.TimeoutExpired:\n"
+		"            ui.kill()\n"
+		"            ui.wait(timeout=5)\n"
+		"finally:\n"
+		"    remote.terminate()\n"
+		"    try:\n"
+		"        remote.wait(timeout=5)\n"
+		"    except subprocess.TimeoutExpired:\n"
+		"        remote.kill()\n"
+		"        remote.wait(timeout=5)\n"
+		"ws = subprocess.run(['wineserver', '-w'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20.0, check=False)\n"
+		"assert ws.returncode == 0, f'wineserver -w returned {ws.returncode}'\n",
+		encoding="utf-8",
+	)
+
+	with _desktopSession(d) as desktop:
+		nvda = desktop.startNVDA(
+			SESSION_CONFIG,
+			env={
+				"XDG_STATE_HOME": str(stateHome),
+				"LINDA_WINE_DISABLE_DISCOVERY": "1",
+				"LINDA_TEST_HOOKS_DIR": str(hooks),
+				"LINDA_BRAILLE_FILE": str(brailleFile),
+				"LINDA_SEAMLESS_STATUS": str(statusPath),
+			},
+		)
+		try:
+			_waitForBridgeSession(statusPath, minCount=0, timeout=15.0)
+			mark = desktop.mark()
+			bundledCtlr32 = seamlessApps.bundled_32_dir / seamlessApps.ctlr_32.name
+			res = subprocess.run(
+				[
+					sys.executable,
+					"-I",
+					"-B",
+					str(harness.LAUNCHER),
+					"--wine-exec",
+					"--wine-prefix",
+					str(prefix),
+					"--",
+					sys.executable,
+					str(protonSim),
+					str(seamlessApps.win32_64),
+					str(bundledCtlr32),
+					str(outFile),
+					str(statusPath),
+				],
+				env={
+					**os.environ,
+					**WINE_ENV_DEFAULTS,
+					"XDG_STATE_HOME": str(stateHome),
+				},
+				stdin=subprocess.DEVNULL,
+				capture_output=True,
+				text=True,
+				timeout=90.0,
+				check=False,
+			)
+			assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+			_waitForSpoken(desktop, "Proton launch ok", since=mark, timeout=15.0)
+			_waitForBraille(brailleFile, "Proton launch braille", timeout=15.0)
+			nvdaLog = nvda.text("nvda.log")
+			assert "linda_wine_bridge64.exe" in nvdaLog, (
+				"bridge64 did not connect via PROTON_REMOTE_DEBUG_CMD"
+			)
+			assert "linda_ncalrpc_host64.exe" in nvdaLog, (
+				"ncalrpc_host64 did not connect via PROTON_REMOTE_DEBUG_CMD"
+			)
+			assert not setup._prefixHasLiveWineserver(prefix), (
+				"wineserver stayed alive after --wine-exec Proton run exited"
+			)
+		finally:
+			_killWineserver(prefix)
+			desktop.close()
+			nvda.assertClean()
