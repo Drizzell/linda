@@ -1113,6 +1113,7 @@ class StringDriverSettingChanger(DriverSettingChanger):
 				self.setting.id,
 				getattr(self.container, "_%ss" % self.setting.id)[evt.GetSelection()].id,  # noqa: UP031
 			)
+			self.container.updateDriverSettings(changedSetting=self.setting.id)
 
 
 class AutoSettingsMixin(metaclass=ABCMeta):
@@ -1319,30 +1320,53 @@ class AutoSettingsMixin(metaclass=ABCMeta):
 		if gui._isDebug():
 			log.debug(f"Current sizerDict: {self.sizerDict!r}")
 			log.debug(f"Current supportedSettings: {self.getSettings().supportedSettings!r}")
+		insertPos = 0
+		prevControl = None
 		for setting in settingsInst.supportedSettings:
+			if setting.id.startswith("_"):
+				# Skip private settings.
+				continue
 			if setting.id == changedSetting:
 				# Changing a setting shouldn't cause that setting's own values to change.
+				if setting.id in self.sizerDict:
+					insertPos += 1
+					prevControl = self._getControlForSetting(setting)
 				continue
 			if setting.id in self.sizerDict:  # update a value
 				self._updateValueForControl(setting, settingsStorage)
-			elif setting.id.startswith("_"):
-				# Skip private settings.
-				continue
+				insertPos += 1
+				prevControl = self._getControlForSetting(setting)
 			else:  # create a new control
-				self._createNewControl(setting, settingsStorage)
+				self._createNewControl(setting, settingsStorage, insertPos=insertPos, afterControl=prevControl)
+				if setting.id in self.sizerDict:
+					insertPos += 1
+					prevControl = self._getControlForSetting(setting)
 		# Update graphical layout of the dialog
 		self.settingsSizer.Layout()
 
-	def _createNewControl(self, setting, settingsStorage):
+	def _getControlForSetting(self, setting):
+		if isinstance(setting, NumericDriverSetting):
+			return getattr(self, f"{setting.id}Slider", None)
+		if isinstance(setting, BooleanDriverSetting):
+			return getattr(self, f"{setting.id}Checkbox", None)
+		return getattr(self, f"{setting.id}List", None)
+
+	def _createNewControl(self, setting, settingsStorage, *, insertPos=None, afterControl=None):
 		settingMaker = self._getSettingMaker(setting)
+		savedLast = self.lastControl
+		if afterControl is not None:
+			self.lastControl = afterControl
 		try:
 			s = settingMaker(setting, settingsStorage)
 		except UnsupportedConfigParameterError:
+			self.lastControl = savedLast
 			log.debugWarning(f"Unsupported setting {setting.id}; ignoring", exc_info=True)
 		else:
+			if afterControl is not None and savedLast is not None:
+				self.lastControl = savedLast
 			self.sizerDict[setting.id] = s
 			self.settingsSizer.Insert(
-				len(self.sizerDict) - 1,
+				len(self.sizerDict) - 1 if insertPos is None else insertPos,
 				s,
 				border=10,
 				flag=wx.BOTTOM,
@@ -1368,8 +1392,17 @@ class AutoSettingsMixin(metaclass=ABCMeta):
 				getattr(settingsStorage, setting.id),
 			)
 		else:
-			options = getattr(self, f"_{setting.id}s")
+			options = list(
+				getattr(
+					self.getSettings(),
+					f"available{setting.id.capitalize()}s",
+				).values(),
+			)
+			oldOptions = getattr(self, f"_{setting.id}s")
 			lCombo = getattr(self, f"{setting.id}List")
+			if [(x.id, x.displayName) for x in options] != [(x.id, x.displayName) for x in oldOptions]:
+				setattr(self, f"_{setting.id}s", options)
+				lCombo.Set([x.displayName for x in options])
 			try:
 				cur = getattr(settingsStorage, setting.id)
 				indexOfItem = [x.id for x in options].index(cur)
@@ -1380,10 +1413,10 @@ class AutoSettingsMixin(metaclass=ABCMeta):
 	def onDiscard(self):
 		# unbind change events for string settings as wx closes combo boxes on cancel
 		settingsInst = self.getSettings()
-		for setting in settingsInst.supportedSettings:
-			if isinstance(setting, (NumericDriverSetting, BooleanDriverSetting)):
-				continue
-			getattr(self, f"{setting.id}List").Unbind(wx.EVT_CHOICE)
+		for settingId in self.sizerDict:
+			combo = getattr(self, f"{settingId}List", None)
+			if combo is not None:
+				combo.Unbind(wx.EVT_CHOICE)
 		# restore settings
 		settingsInst.loadSettings()
 

@@ -293,6 +293,7 @@ def useSpeechDispatcher(module="espeak-ng"):
 	synth = synthDriverHandler.getSynth()
 	assert synth.name == "speechDispatcher", synth.name
 	if module:
+		synth.module = module
 		voice = next(
 			v for v, info in synth.availableVoices.items() if v.startswith(f"{module}/") and info.language == "en_US"
 		)
@@ -356,13 +357,19 @@ def test_listedAndLoadedWhenTheDaemonRuns(tmp_path: Path, daemon: PrivateDaemon)
 		"""
 		names = dict(synthDriverHandler.getSynthList())
 		synth = useSpeechDispatcher(module=None)
-		result = {"names": names, "voice": synth.voice, "said": speakAndWait(["Hello.", IndexCommand(1)])}
+		result = {
+			"names": names,
+			"module": synth.module,
+			"voice": synth.voice,
+			"said": speakAndWait(["Hello.", IndexCommand(1)]),
+		}
 		""",
 	)
 	done.assertClean()
 	assert done.value["names"]["speechDispatcher"] == "Speech Dispatcher"
 	# The daemon's default module, which the stock configuration makes pico, with its voice for NVDA's
 	# language.
+	assert done.value["module"] == "pico"
 	assert done.value["voice"] == "pico/samantha"
 	assert done.value["said"] == [["index", 1], ["done", None]]
 
@@ -378,6 +385,7 @@ def test_aModuleReportingNoMarksIsSplitAtEachMark(tmp_path: Path, daemon: Privat
 			start = now()
 			said = speakAndWait(["One.", IndexCommand(first + 1), "Two.", IndexCommand(first + 2), "Three.", IndexCommand(first + 3)])
 			rounds.append({"said": said, "spoken": [line for line, reply in sentSince(start) if line.startswith("<speak>")]})
+		synth.module = "espeak-ng"
 		english = next(v for v, info in synth.availableVoices.items() if v.startswith("espeak-ng/") and info.language == "en_US")
 		synthDriverHandler.changeVoice(synth, english)
 		# A leading mark is reported as the message begins, before eSpeak NG reports it too.
@@ -582,10 +590,21 @@ def test_voicesAndVariantsAreTheDaemonsAndSettingsAreMapped(tmp_path: Path, daem
 		tmp_path,
 		daemon,
 		"""
-		synth = useSpeechDispatcher()
-		voices = {v: [info.displayName, info.language] for v, info in synth.availableVoices.items()}
-		variants = list(synth.availableVariants)
-		english = next(v for v, info in synth.availableVoices.items() if v.startswith("espeak-ng/") and info.language == "en_US")
+		import globalVars
+
+		synth = useSpeechDispatcher(module=None)
+		modules = list(synth.availableModules)
+		byModule = {}
+		for mod in modules:
+			synth.module = mod
+			byModule[mod] = {
+				"voices": {v: [info.displayName, info.language] for v, info in synth.availableVoices.items()},
+				"variants": list(synth.availableVariants),
+				"supportsVariant": synth.isSupported("variant"),
+				"ringIds": [s.setting.id for s in globalVars.settingsRing.settings],
+			}
+		synth.module = "espeak-ng"
+		english = next(v for v, info in synth.availableVoices.items() if info.language == "en_US")
 		lines = {}
 		for name, voice, variant, rate, pitch, volume in (
 			("pico", "pico/samantha", "Adam", 0, 100, 0),
@@ -604,21 +623,54 @@ def test_voicesAndVariantsAreTheDaemonsAndSettingsAreMapped(tmp_path: Path, daem
 		synthDriverHandler.setSynth(None)
 		synthDriverHandler.setSynth("speechDispatcher")
 		synth = synthDriverHandler.getSynth()
-		reloaded = [synth.voice, synth.variant, synth.rate, synth.pitch, synth.volume]
-		result = {"voices": voices, "variants": variants, "lines": lines, "english": english, "reloaded": reloaded}
+		reloaded = [synth.module, synth.voice, synth.variant, synth.rate, synth.pitch, synth.volume]
+		# Legacy config with no "module" key still restores module, voice, and variant from "<module>/<voice>".
+		synth.variant = "Adam"
+		synth.saveSettings()
+		config.conf.profiles[0]["speech"]["speechDispatcher"].pop("module", None)
+		synthDriverHandler.setSynth(None)
+		synthDriverHandler.setSynth("speechDispatcher")
+		synth = synthDriverHandler.getSynth()
+		reloadedLegacy = [synth.module, synth.voice, synth.variant]
+		# A saved module that is no longer installed falls back gracefully without failing to load.
+		config.conf["speech"]["speechDispatcher"]["module"] = "missing-module"
+		synthDriverHandler.setSynth(None)
+		synthDriverHandler.setSynth("speechDispatcher")
+		synth = synthDriverHandler.getSynth()
+		reloadedMissingModule = [synth.module, synth.voice]
+		result = {
+			"modules": modules,
+			"byModule": byModule,
+			"lines": lines,
+			"english": english,
+			"reloaded": reloaded,
+			"reloadedLegacy": reloadedLegacy,
+			"reloadedMissingModule": reloadedMissingModule,
+		}
 		""",
 	)
 	done.assertClean()
 	value = done.value
-	voices = value["voices"]
-	assert voices["pico/samantha"] == ["samantha, pico", "en_US"]
-	assert voices["flite/kal16"] == ["kal16, flite", "en"]
-	assert any(v.startswith("espeak-ng-mbrola/") for v in voices)
+	assert set(value["modules"]) >= {"pico", "espeak-ng", "espeak-ng-mbrola", "flite"}, value["modules"]
+	byModule = value["byModule"]
+	assert byModule["pico"]["voices"]["pico/samantha"] == ["samantha", "en_US"]
+	assert all(v.startswith("pico/") for v in byModule["pico"]["voices"])
+	assert not byModule["pico"]["supportsVariant"]
+	assert "variant" not in byModule["pico"]["ringIds"]
+	assert "module" in byModule["pico"]["ringIds"]
+	assert byModule["flite"]["voices"]["flite/kal16"] == ["kal16", "en"]
+	assert all(v.startswith("flite/") for v in byModule["flite"]["voices"])
+	assert not byModule["flite"]["supportsVariant"]
+	assert byModule["espeak-ng-mbrola"]["voices"]
+	assert all(v.startswith("espeak-ng-mbrola/") for v in byModule["espeak-ng-mbrola"]["voices"])
 	# eSpeak NG lists every variant of every voice as a voice of its own, which are variants here.
-	espeak = [v for v in voices if v.startswith("espeak-ng/")]
+	espeak = byModule["espeak-ng"]["voices"]
+	assert all(v.startswith("espeak-ng/") for v in espeak)
 	assert 100 < len(espeak) < 400, len(espeak)
 	assert not [v for v in espeak if "+" in v]
-	assert value["variants"][0] == "none" and "Adam" in value["variants"]
+	assert byModule["espeak-ng"]["supportsVariant"]
+	assert "variant" in byModule["espeak-ng"]["ringIds"]
+	assert byModule["espeak-ng"]["variants"][0] == "none" and "Adam" in byModule["espeak-ng"]["variants"]
 	english = value["english"].partition("/")[2]
 	lines = value["lines"]
 	assert lines["pico"] == [
@@ -643,7 +695,9 @@ def test_voicesAndVariantsAreTheDaemonsAndSettingsAreMapped(tmp_path: Path, daem
 		"SET SELF PITCH 50",
 		"SET SELF VOLUME 100",
 	]
-	assert value["reloaded"] == [value["english"], "none", 25, 75, 100]
+	assert value["reloaded"] == ["espeak-ng", value["english"], "none", 25, 75, 100]
+	assert value["reloadedLegacy"] == ["espeak-ng", value["english"], "Adam"]
+	assert value["reloadedMissingModule"] == ["espeak-ng", value["english"]]
 
 
 def test_onlyThisConnectionsParametersAndNvdaDoesTheSymbols(tmp_path: Path, daemon: PrivateDaemon):
@@ -869,3 +923,73 @@ def test_cancelledSpeechReportsNothingLate(tmp_path: Path, daemon: PrivateDaemon
 	)
 	done.assertClean()
 	assert done.value == []
+
+
+def test_voiceSettingsPanelUpdatesVoicesAndVariantsOnModuleChange(tmp_path: Path, daemon: PrivateDaemon):
+	"""Changing Output module in VoiceSettingsPanel rebuilds the Voice list for the chosen module
+	and dynamically shows or hides Variant (issue #95)."""
+	done = runDriver(
+		tmp_path,
+		daemon,
+		"""
+		import warnings
+		import wx
+		import gui
+		from gui.settingsDialogs import StringDriverSettingChanger, VoiceSettingsPanel
+
+		warnings.filterwarnings("ignore", category=wx.wxPyDeprecationWarning)
+		synth = useSpeechDispatcher(module=None)
+		app = wx.App(False)
+		frame = wx.Frame(None)
+		panel = VoiceSettingsPanel(frame)
+
+		initialModule = synth.module
+		initialVoices = panel.voiceList.GetStrings()
+		initialHasVariant = hasattr(panel, "variantList")
+
+		# Switch Output module from pico to espeak-ng via the panel's choice handler.
+		espeakIdx = [m.id for m in panel._modules].index("espeak-ng")
+		panel.moduleList.SetSelection(espeakIdx)
+		evt = wx.CommandEvent(wx.EVT_CHOICE.typeId, panel.moduleList.GetId())
+		evt.SetInt(espeakIdx)
+		StringDriverSettingChanger(synth, synth.supportedSettings[0], panel)(evt)
+
+		espeakVoices = panel.voiceList.GetStrings()
+		espeakHasVariant = hasattr(panel, "variantList") and panel.settingsSizer.IsShown(panel.sizerDict["variant"])
+		espeakVariants = panel.variantList.GetStrings() if espeakHasVariant else []
+
+		# Switch back to pico: Voice list returns to pico's voices and Variant hides.
+		picoIdx = [m.id for m in panel._modules].index("pico")
+		panel.moduleList.SetSelection(picoIdx)
+		evt2 = wx.CommandEvent(wx.EVT_CHOICE.typeId, panel.moduleList.GetId())
+		evt2.SetInt(picoIdx)
+		StringDriverSettingChanger(synth, synth.supportedSettings[0], panel)(evt2)
+
+		picoVoicesAgain = panel.voiceList.GetStrings()
+		picoVariantShown = panel.settingsSizer.IsShown(panel.sizerDict["variant"])
+
+		panel.onDiscard()
+		frame.Destroy()
+		app.Destroy()
+
+		result = {
+			"initialModule": initialModule,
+			"initialVoices": initialVoices,
+			"initialHasVariant": initialHasVariant,
+			"espeakVoiceCount": len(espeakVoices),
+			"espeakHasVariant": espeakHasVariant,
+			"espeakHasAdam": "Adam" in espeakVariants,
+			"picoVoicesAgain": picoVoicesAgain,
+			"picoVariantShown": picoVariantShown,
+		}
+		""",
+	)
+	done.assertClean()
+	v = done.value
+	assert v["initialModule"] == "pico"
+	assert "samantha" in v["initialVoices"] and len(v["initialVoices"]) < 20
+	assert not v["initialHasVariant"]
+	assert 100 < v["espeakVoiceCount"] < 400
+	assert v["espeakHasVariant"] and v["espeakHasAdam"]
+	assert v["picoVoicesAgain"] == v["initialVoices"]
+	assert not v["picoVariantShown"]

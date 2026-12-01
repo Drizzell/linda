@@ -8,10 +8,10 @@ which in a Nix build is a daemon from the Nix store with a stock configuration a
 distribution's voices; here a missing daemon is started as the distribution starts it, from
 speech-dispatcher on the user's PATH.
 
-Each output module's voices are offered together as the voice setting, named with their module, and
-a voice's variants, such as eSpeak NG's, as the variant setting. NVDA's settings panel builds each
-list once and rebuilds none when another setting changes, so a module setting of its own would leave
-the voice list showing the previous module's voices.
+Each output module is chosen through the output module setting, which updates the voice setting to
+list only that module's voices and exposes the variant setting only when the active module has voice
+variants (such as eSpeak NG's). Voice identifiers retain their ``<module>/<voice>`` form so existing
+saved configurations and cross-module ``changeVoice`` calls continue to switch modules seamlessly.
 
 Only this connection's own parameters are ever set, with SET SELF. Punctuation, capital letters and
 spelling are switched off for the connection, because NVDA has already turned symbols into words and
@@ -41,6 +41,8 @@ from collections import OrderedDict, deque
 from collections.abc import Callable
 from xml.sax.saxutils import escape
 
+from autoSettingsUtils.driverSetting import DriverSetting
+from autoSettingsUtils.utils import StringParameterInfo
 from logHandler import log
 from speech.commands import (
 	BaseProsodyCommand,
@@ -393,7 +395,13 @@ class SynthDriver(BaseSynthDriver):
 	name = "speechDispatcher"
 	description = "Speech Dispatcher"
 
-	supportedSettings = (
+	_allSupportedSettings = (
+		DriverSetting(
+			"module",
+			# Translators: A setting in Speech Dispatcher voice settings to choose the output module.
+			_("Output &module"),
+			availableInSettingsRing=True,
+		),
 		BaseSynthDriver.VoiceSetting(),
 		BaseSynthDriver.VariantSetting(),
 		BaseSynthDriver.RateSetting(),
@@ -413,6 +421,14 @@ class SynthDriver(BaseSynthDriver):
 	)
 	supportedNotifications = frozenset({synthIndexReached, synthDoneSpeaking})
 
+	def _get_supportedSettings(self):
+		if len(self._variantsByModule.get(self._module, ())) > 1:
+			return self._allSupportedSettings
+		return tuple(s for s in self._allSupportedSettings if s.id != "variant")
+
+	def getConfigSpec(self):
+		return self._getConfigSpecForSettings(self._allSupportedSettings)
+
 	@classmethod
 	def check(cls) -> bool:
 		family, address = daemonAddress()
@@ -427,6 +443,13 @@ class SynthDriver(BaseSynthDriver):
 		return family == socket.AF_UNIX and shutil.which("speech-dispatcher") is not None
 
 	def __init__(self) -> None:
+		self._module = ""
+		self._availableModules: OrderedDict[str, StringParameterInfo] = OrderedDict()
+		self._voicesByModule: dict[str, OrderedDict[str, VoiceInfo]] = {}
+		self._variantsByModule: dict[str, OrderedDict[str, VoiceInfo]] = {}
+		self._allVoices: OrderedDict[str, VoiceInfo] = OrderedDict()
+		self._lastVoiceByModule: dict[str, str] = {}
+		self._initialized = False
 		super().__init__()
 		# Held only for short changes of state and never while waiting on the daemon. Reentrant, so
 		# that a handler of a notification may call cancel on the same thread.
@@ -457,7 +480,7 @@ class SynthDriver(BaseSynthDriver):
 		except Exception:
 			self._connection.close()
 			raise
-		self._voice = self._defaultVoice()
+		self._initialized = True
 		self._worker = threading.Thread(target=self._run, name="speechDispatcher", daemon=True)
 		self._worker.start()
 
@@ -503,11 +526,13 @@ class SynthDriver(BaseSynthDriver):
 		# What the daemon's configuration chooses for a client that sets neither.
 		self._defaultModule = self._get(connection, "OUTPUT_MODULE")
 		self._defaultLanguage = self._get(connection, "LANGUAGE") or "en"
-		voices: OrderedDict[str, VoiceInfo] = OrderedDict()
+		modules: OrderedDict[str, StringParameterInfo] = OrderedDict()
+		voicesByModule: dict[str, OrderedDict[str, VoiceInfo]] = {}
+		variantsByModule: dict[str, OrderedDict[str, VoiceInfo]] = {}
+		allVoices: OrderedDict[str, VoiceInfo] = OrderedDict()
 		#: For each voice, its name for SET SELF SYNTHESIS_VOICE, or None for the module's own choice.
 		self._voiceNames: dict[str, str | None] = {}
 		self._voiceVariants: dict[str, set[str]] = {}
-		variants: set[str] = set()
 		for module in connection.checked("LIST OUTPUT_MODULES"):
 			connection.checked(f"SET SELF OUTPUT_MODULE {module}")
 			reply = connection.command("LIST SYNTHESIS_VOICES")
@@ -517,48 +542,68 @@ class SynthDriver(BaseSynthDriver):
 				language, _sep, variant = rest.partition("\t")
 				entries.append((name, language or None, variant or "none"))
 			names = {name for name, _language, _variant in entries}
+			moduleVoices: OrderedDict[str, VoiceInfo] = OrderedDict()
+			moduleVariants: set[str] = set()
 			for name, language, variant in entries:
 				base = name.removesuffix(f"+{variant}")
 				if variant != "none" and base != name and base in names:
 					self._voiceVariants.setdefault(f"{module}/{base}", set()).add(variant)
-					variants.add(variant)
+					moduleVariants.add(variant)
 					continue
 				voiceId = f"{module}/{name}"
-				voices[voiceId] = VoiceInfo(
+				info = VoiceInfo(
 					voiceId,
-					f"{name}, {module}",
+					name,
 					language.replace("-", "_") if language else None,
 				)
+				moduleVoices[voiceId] = info
+				allVoices[voiceId] = info
 				self._voiceNames[voiceId] = name
 			if not entries:
 				voiceId = f"{module}/"
-				voices[voiceId] = VoiceInfo(voiceId, module, None)
+				info = VoiceInfo(voiceId, module, None)
+				moduleVoices[voiceId] = info
+				allVoices[voiceId] = info
 				self._voiceNames[voiceId] = None
+			modules[module] = StringParameterInfo(module, module)
+			voicesByModule[module] = moduleVoices
+			variantsByModule[module] = OrderedDict(
+				(variant, VoiceInfo(variant, variant))
+				for variant in ["none", *sorted(moduleVariants, key=str.lower)]
+			)
 		connection.parameters.clear()
-		if not voices:
+		if not modules:
 			raise RuntimeError("Speech Dispatcher has no output module")
-		self._availableVoices = voices
-		self._availableVariants = OrderedDict(
-			(variant, VoiceInfo(variant, variant)) for variant in ["none", *sorted(variants, key=str.lower)]
+		self._availableModules = modules
+		self._voicesByModule = voicesByModule
+		self._variantsByModule = variantsByModule
+		self._allVoices = allVoices
+		self._module = (
+			self._defaultModule
+			if self._defaultModule in self._availableModules
+			else next(iter(self._availableModules))
 		)
+		self._voice = self._defaultVoice(self._module)
+		self._lastVoiceByModule = {self._module: self._voice}
 
 	@staticmethod
 	def _get(connection: _Connection, name: str) -> str | None:
 		reply = connection.command(f"GET {name}")
 		return reply[0][4:] if reply[-1].startswith("2") and len(reply) > 1 else None
 
-	def _defaultVoice(self) -> str:
-		"""The default module's voice for NVDA's language, or for the daemon's, or its first."""
+	def _defaultVoice(self, module: str | None = None) -> str:
+		"""module's voice for NVDA's language, or for the daemon's, or its first."""
 		import languageHandler
 
-		module = [v for v in self._availableVoices if v.partition("/")[0] == self._defaultModule]
-		candidates = module or list(self._availableVoices)
+		targetModule = module if module in self._voicesByModule else self._module
+		moduleVoices = self._voicesByModule[targetModule]
+		candidates = list(moduleVoices)
 		for wanted in (languageHandler.getLanguage(), self._defaultLanguage):
 			if not wanted:
 				continue
 			for exact in (True, False):
 				for voiceId in candidates:
-					language = self._availableVoices[voiceId].language
+					language = moduleVoices[voiceId].language
 					if not language:
 						continue
 					if (
@@ -569,25 +614,103 @@ class SynthDriver(BaseSynthDriver):
 						return voiceId
 		return candidates[0]
 
+	def _get_availableModules(self) -> OrderedDict[str, StringParameterInfo]:
+		return self._availableModules
+
+	def _get_availableVoices(self) -> OrderedDict[str, VoiceInfo]:
+		return self._voicesByModule[self._module]
+
 	def _getAvailableVoices(self) -> OrderedDict[str, VoiceInfo]:
-		return self._availableVoices
+		return self._voicesByModule[self._module]
+
+	def _get_availableVariants(self) -> OrderedDict[str, VoiceInfo]:
+		return self._variantsByModule[self._module]
 
 	def _getAvailableVariants(self) -> OrderedDict[str, VoiceInfo]:
-		return self._availableVariants
+		return self._variantsByModule[self._module]
+
+	def _get_module(self) -> str:
+		return self._module
+
+	def _set_module(self, value: str) -> None:
+		if value not in self._availableModules:
+			raise LookupError(value)
+		if value == self._module:
+			return
+		self._module = value
+		moduleVoices = self._voicesByModule[value]
+		targetVoice = self._lastVoiceByModule.get(value)
+		if targetVoice not in moduleVoices:
+			targetVoice = self._defaultVoice(value)
+		self._voice = targetVoice
+		self._lastVoiceByModule[value] = targetVoice
+		if self._variant not in self._variantsByModule[value]:
+			self._variant = "none"
+		self._syncModuleSwitch()
+
+	def _syncModuleSwitch(self) -> None:
+		if not self._initialized:
+			return
+		import globalVars
+		import speechDictHandler
+		import synthDriverHandler
+
+		if synthDriverHandler.getSynth() is self:
+			if globalVars.settingsRing:
+				globalVars.settingsRing.updateSupportedSettings(self)
+			speechDictHandler.loadVoiceDict(self)
 
 	def _get_voice(self) -> str:
 		return self._voice
 
 	def _set_voice(self, value: str) -> None:
-		if value not in self._availableVoices:
-			raise LookupError(value)
-		self._voice = value
+		if value in self._voicesByModule[self._module]:
+			self._voice = value
+			self._lastVoiceByModule[self._module] = value
+			return
+		if value in self._allVoices:
+			module = value.partition("/")[0]
+			self._module = module
+			self._voice = value
+			self._lastVoiceByModule[module] = value
+			if self._variant not in self._variantsByModule[module]:
+				self._variant = "none"
+			return
+		raise LookupError(value)
+
+	def loadSettings(self, onlyChanged: bool = False) -> None:
+		import config
+
+		c = config.conf[self._configSection][self.name]
+		module = c.get("module", None)
+		if module not in self._availableModules:
+			if module:
+				log.warning(f"Invalid Speech Dispatcher output module: {module}")
+			voice = c.get("voice", None)
+			if isinstance(voice, str) and voice in self._allVoices:
+				module = voice.partition("/")[0]
+			else:
+				module = None
+			if c.get("module", None):
+				c["module"] = module or self._module
+		moduleChanged = False
+		if module and module in self._availableModules and (not onlyChanged or self._module != module):
+			moduleChanged = self._module != module
+			self._module = module
+			if self._voice not in self._voicesByModule[module]:
+				self._voice = self._defaultVoice(module)
+				self._lastVoiceByModule[module] = self._voice
+			if self._variant not in self._variantsByModule[module]:
+				self._variant = "none"
+		super().loadSettings(onlyChanged=onlyChanged)
+		if moduleChanged:
+			self._syncModuleSwitch()
 
 	def _get_variant(self) -> str:
 		return self._variant
 
 	def _set_variant(self, value: str) -> None:
-		self._variant = value if value in self._availableVariants else "none"
+		self._variant = value if value in self._variantsByModule[self._module] else "none"
 
 	def _get_rate(self) -> int:
 		return self._rate
@@ -610,7 +733,7 @@ class SynthDriver(BaseSynthDriver):
 	def _voiceParameters(self, voiceId: str) -> dict[str, str]:
 		module = voiceId.partition("/")[0]
 		parameters = {"OUTPUT_MODULE": module}
-		language = self._availableVoices[voiceId].language
+		language = self._allVoices[voiceId].language
 		if language:
 			parameters["LANGUAGE"] = language.replace("_", "-")
 		name = self._voiceNames[voiceId]
@@ -626,16 +749,12 @@ class SynthDriver(BaseSynthDriver):
 		exactly, or else its primary language."""
 		if not language or primaryLanguage(language) == primaryLanguage(self.language):
 			return self._voiceParameters(self._voice)
-		module = self._voice.partition("/")[0]
+		moduleVoices = self._voicesByModule[self._module]
 		wanted = language.replace("-", "_").lower()
-		candidates = [
-			v
-			for v in self._availableVoices
-			if v.partition("/")[0] == module and self._availableVoices[v].language
-		]
+		candidates = [v for v, info in moduleVoices.items() if info.language]
 		for match in (
-			lambda v: self._availableVoices[v].language.lower() == wanted,
-			lambda v: primaryLanguage(self._availableVoices[v].language) == primaryLanguage(language),
+			lambda v: moduleVoices[v].language.lower() == wanted,
+			lambda v: primaryLanguage(moduleVoices[v].language) == primaryLanguage(language),
 		):
 			for voiceId in candidates:
 				if match(voiceId):
