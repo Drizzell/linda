@@ -453,6 +453,15 @@ def _isSwitcherChoice(event) -> bool:
 	)
 
 
+def _isSwitcherLabel(event) -> bool:
+	"""Whether event is a label renaming from a switcher in _SELECTING_SWITCHERS, such as GNOME Shell's
+	window switcher updating its title label beneath the selected icon."""
+	return (
+		event[0] == "object:property-change:accessible-name"
+		and _applicationName(event[1].busName) in _SELECTING_SWITCHERS
+	)
+
+
 #: Applications that show their notifications inside a window of their own, among some twenty other
 #: showing events of theirs that would leave a notification's past the per-application limit.
 _NOTIFYING_SHELLS = frozenset({"gnome-shell"})
@@ -2144,7 +2153,7 @@ def pumpAll() -> None:
 			or _isBlur(event)
 			or event[0] in WINDOW_ACTIVATION_EVENTS
 			or event[0] == ANNOUNCEMENT_EVENT
-			or (_waylandRules and _isSwitcherChoice(event))
+			or (_waylandRules and (_isSwitcherChoice(event) or _isSwitcherLabel(event)))
 		):
 			continue
 		node = event[1]
@@ -2188,14 +2197,26 @@ def pumpAll() -> None:
 		if (_isFocusEvent(event) or index in menuSelections) and index not in blurredAfter:
 			lastFocusIndex = index
 
+	if windowsChanged:
+		# Track every window event and flush the winning focus before queueing non-focus events in the
+		# same batch, so gainFocus (and its event_foreground -> speech.cancelSpeech()) runs before any
+		# stateChange/nameChange that arrived with the activation (e.g. GNOME Shell's Alt+Tab switcher,
+		# issue #104).
+		for index, event in enumerate(kept):
+			if event[0] in WINDOW_ACTIVATION_EVENTS:
+				_trackWindow(event)
+			if (_isFocusEvent(event) or index in menuSelections) and index not in blurredAfter:
+				focusEvents.append(event)
+		flushFocus()
+
 	for index, event in enumerate(kept):
 		eventType = event[0]
-		if eventType in WINDOW_ACTIVATION_EVENTS:
+		if not windowsChanged and eventType in WINDOW_ACTIVATION_EVENTS:
 			_trackWindow(event)
 		if _isBlur(event):
 			continue
 		if _isFocusEvent(event) or index in menuSelections:
-			if index not in blurredAfter:
+			if not windowsChanged and index not in blurredAfter:
 				focusEvents.append(event)
 			continue
 		if not windowsChanged and (index > lastFocusIndex or eventType.startswith("object:text-changed:")):
@@ -2218,13 +2239,7 @@ def pumpAll() -> None:
 		try:
 			nvdaEvents = _nvdaEvents(event)
 		except AppHung:
-			if _waylandRules and (
-				_isSwitcherChoice(event)
-				or (
-					eventType == "object:property-change:accessible-name"
-					and _applicationName(event[1].busName) in _SELECTING_SWITCHERS
-				)
-			):
+			if _waylandRules and (_isSwitcherChoice(event) or _isSwitcherLabel(event)):
 				_holdWhileHung(event, now)
 			continue
 		except NodeGone:

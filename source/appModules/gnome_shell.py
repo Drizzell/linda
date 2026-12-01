@@ -20,11 +20,13 @@ A prompt tells how the check of a password went by renaming a label beside its f
 didn't work. Please try again.", as MATE's unlock prompt does, and that label is spoken as it is renamed.
 """
 
+import collections
 import time
 
 import api
 import appModuleHandler
 import controlTypes
+import eventHandler
 import speech
 import ui
 from linuxPlatform import inputHook
@@ -47,9 +49,9 @@ _CONTAINER_WIDGET_ROLES = frozenset(
 #: Raw AT-SPI roles whose names carry a focused message panel's readable text.
 _MESSAGE_TEXT_ROLES = frozenset({"label", "static"})
 #: Maximum descendants visited when inspecting an unnamed panel on focus.
-_PANEL_SCAN_LIMIT = 40
+_PANEL_SCAN_LIMIT = 120
 #: Maximum depth walked when inspecting an unnamed panel on focus.
-_PANEL_SCAN_DEPTH = 5
+_PANEL_SCAN_DEPTH = 7
 #: Virtual-key codes for Alt (generic, left, right), held while Alt+Tab's switcher is open.
 _ALT_VKS = frozenset({0x12, 0xA4, 0xA5})
 #: The roles of the shell's objects that say whether they are sensitive.
@@ -78,7 +80,7 @@ CONTROL_ROLES = frozenset(
 #: is put in a label beneath them as it is selected.
 CHOICE_LABEL_SECONDS = 0.5
 #: Levels above a switcher's item at which the popup holding it, which has the keyboard, is looked for.
-POPUP_LEVELS = 6
+POPUP_LEVELS = 8
 #: Levels above a renamed label, and below that ancestor, at which a password field counts as beside it:
 #: the field and the label are each in a panel of their own, side by side.
 BESIDE_LEVELS = 2
@@ -135,32 +137,81 @@ def _isDescendantWithin(child: NVDAObject, ancestor: NVDAObject, levels: int = P
 	return False
 
 
+def _inCalendar(item: NVDAObject) -> bool:
+	"""Whether item lies inside a calendar widget (such as the lock screen or date menu calendar)."""
+	ancestor = item
+	for _level in range(POPUP_LEVELS):
+		ancestor = ancestor.parent
+		if ancestor is None:
+			return False
+		if (
+			ancestor.role == controlTypes.Role.CALENDAR
+			or getattr(ancestor, "atspiRole", None) == "calendar"
+		):
+			return True
+	return False
+
+
 def _selectedItemWithin(panel: NVDAObject) -> NVDAObject | None:
-	"""The first showing selected switcher item inside panel, skipping calendar subtrees."""
+	"""The first showing selected switcher item inside panel, skipping non-switcher container widgets."""
 	node = getattr(panel, "node", None)
 	if node is None:
 		return None
 	c = atspiHandler.client()
-	stack = [(node, 0)]
+	queue = collections.deque([(node, 0)])
 	visited = 0
+	selectedNode = None
 	try:
-		while stack and visited < _PANEL_SCAN_LIMIT:
-			current, depth = stack.pop()
+		while queue and visited < _PANEL_SCAN_LIMIT:
+			current, depth = queue.popleft()
 			visited += 1
 			if current != node:
 				rawRole = c.role(current)
-				if rawRole == "calendar":
-					continue
+				if rawRole in _CONTAINER_WIDGET_ROLES:
+					return None
 				if rawRole in _ITEM_RAW_ROLES:
-					states = c.states(current)
-					if "selected" in states and "showing" in states:
-						return atspiHandler.getObject(current)
+					if selectedNode is None:
+						states = c.states(current)
+						if "selected" in states and "showing" in states:
+							selectedNode = current
+					# Switcher items never contain other switcher items; keep scan budget for siblings.
+					continue
 			if depth < _PANEL_SCAN_DEPTH:
-				for child in reversed(childNodes(current, limit=_PANEL_SCAN_LIMIT)):
-					stack.append((child, depth + 1))
+				for child in childNodes(current, limit=_PANEL_SCAN_LIMIT):
+					queue.append((child, depth + 1))
 	except NodeGone:
 		pass
-	return None
+	if selectedNode is None:
+		return None
+	return atspiHandler.getObject(selectedNode)
+
+
+def _switcherLabelWithin(panel: NVDAObject) -> str:
+	"""Title label inside a window-switcher popup outside its item buttons."""
+	node = getattr(panel, "node", None)
+	if node is None:
+		return ""
+	c = atspiHandler.client()
+	queue = collections.deque([(node, 0)])
+	visited = 0
+	try:
+		while queue and visited < _PANEL_SCAN_LIMIT:
+			current, depth = queue.popleft()
+			visited += 1
+			if current != node:
+				rawRole = c.role(current)
+				if rawRole in _CONTAINER_WIDGET_ROLES or rawRole in _ITEM_RAW_ROLES:
+					continue
+				if rawRole in _MESSAGE_TEXT_ROLES and "showing" in c.states(current):
+					name = c.name(current).strip()
+					if name:
+						return name
+			if depth < _PANEL_SCAN_DEPTH:
+				for child in childNodes(current, limit=_PANEL_SCAN_LIMIT):
+					queue.append((child, depth + 1))
+	except NodeGone:
+		pass
+	return ""
 
 
 def _panelMessageText(panel: NVDAObject) -> str:
@@ -226,7 +277,21 @@ def _besidePasswordField(label: NVDAObject) -> bool:
 	return False
 
 
+def _focusIsInApp(appModule: appModuleHandler.AppModule) -> bool:
+	focus = api.getFocusObject()
+	if focus is None:
+		return False
+	try:
+		return focus.appModule is appModule
+	except Exception:  # noqa: BLE001
+		return False
+
+
 class AppModule(appModuleHandler.AppModule):
+	#: Switcher selection and title label updates can arrive before Main stage activates or takes focus,
+	#: for example after all windows have been hidden (issue #104).
+	backgroundEvents = frozenset({"stateChange", "nameChange"})
+
 	def chooseNVDAObjectOverlayClasses(self, obj, clsList):
 		role = obj.role
 		if _isStage(obj):
@@ -249,19 +314,32 @@ class AppModule(appModuleHandler.AppModule):
 	#: A label renamed right after an unnamed item was selected before popup focus arrived.
 	_pendingLabel: tuple[float, str, NVDAObject] | None = None
 
-	def _announceChoice(self, choice: NVDAObject, popup: NVDAObject | None = None) -> bool:
+	def _announceChoice(
+		self,
+		choice: NVDAObject,
+		popup: NVDAObject | None = None,
+		*,
+		keepPendingLabel: bool = False,
+	) -> bool:
 		name = choice.name
 		if name:
-			self._pendingLabel = None
+			if not keepPendingLabel:
+				self._pendingLabel = None
 			_sayChoice(name)
 			return True
 		if self._pendingLabel is not None:
 			at, text, labelObj = self._pendingLabel
-			self._pendingLabel = None
+			if not keepPendingLabel:
+				self._pendingLabel = None
 			if time.monotonic() - at < CHOICE_LABEL_SECONDS and (
 				popup is None or _isDescendantWithin(labelObj, popup)
 			):
 				_sayChoice(text)
+				return True
+		if popup is not None:
+			label = _switcherLabelWithin(popup)
+			if label:
+				_sayChoice(label)
 				return True
 		self._unnamedChoiceAt = time.monotonic()
 		return False
@@ -281,10 +359,14 @@ class AppModule(appModuleHandler.AppModule):
 
 	def event_gainFocus(self, obj, nextHandler):
 		if isinstance(obj, Stage):
+			if _isSwitcherModifierHeld():
+				choice = self._takePendingChoice(obj)
+				if choice is not None:
+					self._announceChoice(choice, popup=obj)
 			return
 		if isinstance(obj, UnnamedPanel):
 			choice = self._takePendingChoice(obj)
-			if choice is None and _isSwitcherModifierHeld():
+			if choice is None and not eventHandler.isPendingEvents("stateChange"):
 				choice = _selectedItemWithin(obj)
 			if choice is not None:
 				self._announceChoice(choice, popup=obj)
@@ -302,11 +384,21 @@ class AppModule(appModuleHandler.AppModule):
 			obj.role in ITEM_ROLES
 			and controlTypes.State.SELECTED in obj.states
 			and obj is not api.getFocusObject()
+			and not _inCalendar(obj)
 		):
 			if _inFocusedPopup(obj):
-				self._pendingChoice = None
-				if self._announceChoice(obj):
-					return
+				if _focusIsInApp(self):
+					self._pendingChoice = None
+					if self._announceChoice(obj):
+						return
+				else:
+					# The switcher popup already carries FOCUSED in AT-SPI, but NVDA's focus/foreground
+					# has not switched to GNOME Shell yet. Speak now in case gainFocus never follows,
+					# while keeping _pendingChoice so gainFocus re-announces after event_foreground
+					# cancels speech (issue #104).
+					self._pendingChoice = (time.monotonic(), obj)
+					if self._announceChoice(obj, keepPendingLabel=True):
+						return
 			else:
 				self._pendingChoice = (time.monotonic(), obj)
 		nextHandler()
@@ -314,12 +406,12 @@ class AppModule(appModuleHandler.AppModule):
 	def event_nameChange(self, obj, nextHandler):
 		if obj.role in LABEL_ROLES and obj.name and obj.name.strip():
 			now = time.monotonic()
+			if self._pendingChoice is not None and now - self._pendingChoice[0] < CHOICE_LABEL_SECONDS:
+				self._pendingLabel = (now, obj.name, obj)
 			if now - self._unnamedChoiceAt < CHOICE_LABEL_SECONDS:
 				self._unnamedChoiceAt = 0.0
 				_sayChoice(obj.name)
 				return
-			if self._pendingChoice is not None and now - self._pendingChoice[0] < CHOICE_LABEL_SECONDS:
-				self._pendingLabel = (now, obj.name, obj)
 			if _besidePasswordField(obj):
 				ui.message(obj.name)
 				return
