@@ -1,3 +1,10 @@
+# A part of Linda (NVDA for Linux)
+# Covered by the GNU General Public License, version 2 or later (see copying.txt).
+# Inspired by and modeled after the Resource Monitor add-on for NVDA
+# (https://github.com/kefaslungu/resourceMonitor) by Alex Hall, Joseph Lee, Kefas Lungu,
+# Beqa Gozalishvili, Tuukka Ojala, Ethin Probst, Kevin Derome, Wencong, Jonathan Rodriguez,
+# and other NVDA contributors (GPL).
+
 """Linux system resource readers using /proc, /sys, /etc/os-release, and statvfs.
 
 Reads native Linux kernel interfaces directly (no psutil or Windows APIs):

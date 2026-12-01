@@ -1,3 +1,10 @@
+# A part of Linda (NVDA for Linux)
+# Covered by the GNU General Public License, version 2 or later (see copying.txt).
+# Inspired by and modeled after the Resource Monitor add-on for NVDA
+# (https://github.com/kefaslungu/resourceMonitor) by Alex Hall, Joseph Lee, Kefas Lungu,
+# Beqa Gozalishvili, Tuukka Ojala, Ethin Probst, Kevin Derome, Wencong, Jonathan Rodriguez,
+# and other NVDA contributors (GPL).
+
 """Size, temperature, percentage, and uptime formatting for Linux Resource Monitor.
 
 This module intentionally avoids importing wx so it can run in non-GUI callers and unit tests.

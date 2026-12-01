@@ -1,9 +1,30 @@
+# A part of Linda (NVDA for Linux)
+# Covered by the GNU General Public License, version 2 or later.
+# See copying.txt for full license terms.
+#
+# Attribution:
+# Linda's built-in Resource Monitor is a native Linux reimplementation inspired by and
+# modeled after the Resource Monitor add-on for NVDA (https://github.com/kefaslungu/resourceMonitor),
+# created and maintained by Alex Hall, Joseph Lee, Kefas Lungu, Beqa Gozalishvili, Tuukka Ojala,
+# Ethin Probst, Kevin Derome, Wencong, Jonathan Rodriguez, and other NVDA contributors
+# (released under the GNU General Public License).
+# Its command layer (NVDA+Shift+E), shortcuts, settings layout, and reporting conventions
+# originate from that add-on; the Linux telemetry backends (kernel /proc and /sys interfaces,
+# DRM sysfs, and NetworkManager/iwd D-Bus) are implemented natively for Linda.
+
 """Linux Resource Monitor built directly into Linda.
 
 Provides the Resource Monitor command layer (NVDA+Shift+E) and individual resource
 reporting commands (overall summary, CPU with load averages and temperature, RAM and
 swap, mounted filesystems, Wi-Fi status and live notifications, Linux OS and desktop
 session info, monotonic uptime, and multi-vendor GPU/VRAM telemetry).
+
+Origin and attribution:
+	Inspired by and modeled after the Resource Monitor add-on for NVDA
+	(https://github.com/kefaslungu/resourceMonitor), by Alex Hall, Joseph Lee, Kefas Lungu,
+	Beqa Gozalishvili, Tuukka Ojala, Ethin Probst, Kevin Derome, Wencong, Jonathan Rodriguez,
+	and other NVDA contributors (GPL). The telemetry collection in this package is implemented
+	natively for Linux and distributed under Linda's license (GPL v2 or later; see copying.txt).
 
 This module intentionally avoids importing wx so non-GUI callers and unit tests never
 pull in GTK. The settings panel controls live in ``linuxPlatform.resourceMonitor.gui``.
