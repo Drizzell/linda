@@ -294,3 +294,32 @@ def test_reviewMarkAndCopyInTerminal(desktop: DesktopSession):
 	assert clip.stdout == "alpha b", repr(clip.stdout)
 
 	assertExitedCleanly(desktop, nvda)
+
+
+def test_deleteAnnouncesNextCharacterPromptly(desktop: DesktopSession):
+	"""Delete at the shell prompt detects the changed text at the caret without stalling for
+	caretMoveTimeoutMs and announces the next character under the caret, then blank (issue #103)."""
+	nvda = startTerminal(desktop, SESSION_CONFIG)
+	mark = desktop.mark()
+	desktop.typeText("aabc")
+	desktop.expect("a", "a", "b", "c", since=mark)
+	time.sleep(SETTLE)
+
+	step(desktop, "Home", "a")
+	for expected in ("a", "b", "c", "blank"):
+		before = desktop.mark()
+		pressed = time.monotonic()
+		desktop.press("Delete", gap=0)
+		desktop.expect(expected, since=before)
+		records = harness.transcriptRecords().readRecords(nvda.directory / "transcript.jsonl")
+		spoke = next(
+			r["t"]
+			for r in records
+			if r["kind"] == "speak"
+			and r["t"] >= pressed
+			and harness.transcriptRecords().spokenText(r) == expected
+		)
+		assert spoke - pressed < 0.09, f"Delete stalled ({spoke - pressed:.3f}s) for {expected!r}"
+		time.sleep(SETTLE)
+
+	assertExitedCleanly(desktop, nvda)
