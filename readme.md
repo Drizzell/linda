@@ -23,6 +23,7 @@ What works today in an X11 session:
 * GTK and Qt programs, the MATE desktop, terminals.
 * Firefox, Chromium and Electron programs such as Discord, in browse mode: single letter navigation, the elements list, find, tables, forms and focus mode, live regions, and in Firefox a change of voice when the page changes language.
 * NVDA's keyboard commands in the desktop and laptop layouts, with Insert, Caps Lock or both as the modifier key, which Linda calls the Linda key. Input help, object navigation and the review cursor are there.
+* Virtual Review (`Linda+Ctrl+W`) opens the focused window's accessible text in a read-only dialog. Use the arrow keys to read, Shift with the navigation keys to select, and Ctrl+C to copy. Press Escape or the same shortcut to close.
 * The add-on store. An add-on that keeps to NVDA's own interfaces works. One that calls Windows directly does not and cannot.
 * Scripts that speak through Orca keep working: while Linda runs it answers `PresentMessage` on `org.gnome.Orca.Service`.
 * `linda say`, which speaks one sentence from the command line and exits.
