@@ -14,6 +14,236 @@ static SERVICE_STATUS_HANDLE g_svc_status_handle = NULL;
 static SERVICE_STATUS g_svc_status;
 static const wchar_t *g_svc_explicit_ep = NULL;
 
+/* Hidden top-level window matching NVDA's main wx window so Windows screen-reader
+ * libraries such as Tolk (FindWindowW(L"wxWindowClassNR", L"NVDA")) and apps checking
+ * SPI_GETSCREENREADER detect Linda while it is running (issue #107). */
+static const wchar_t k_sentinel_class[] = L"wxWindowClassNR";
+static const wchar_t k_sentinel_title[] = L"NVDA";
+
+#define WM_SENTINEL_SYNC (WM_APP + 1)
+#define WM_SENTINEL_STOP (WM_APP + 2)
+#define SENTINEL_POLL_MS 500u
+
+typedef struct {
+	HWND hwnd;
+	bool class_registered;
+	bool spi_applied;
+	bool spi_have_prev;
+	BOOL spi_prev;
+} sentinel_state_t;
+
+static HANDLE g_sentinel_thread = NULL;
+static volatile LONG g_sentinel_thread_id = 0;
+static HANDLE g_sentinel_ready_event = NULL;
+static volatile LONG g_sentinel_stopping = 0;
+
+static void sentinel_poke(void) {
+	DWORD tid = (DWORD)InterlockedCompareExchange(&g_sentinel_thread_id, 0, 0);
+	if (tid != 0 && InterlockedCompareExchange(&g_sentinel_stopping, 0, 0) == 0) {
+		PostThreadMessageW(tid, WM_SENTINEL_SYNC, 0, 0);
+	}
+}
+
+static LRESULT CALLBACK sentinel_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+	if (msg == WM_CLOSE) {
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ensure_interactive_desktop(void) {
+	wchar_t ws_name[128] = L"";
+	DWORD needed = 0;
+	HWINSTA cur_ws = GetProcessWindowStation();
+	if (!cur_ws ||
+	    !GetUserObjectInformationW(cur_ws, UOI_NAME, ws_name, sizeof(ws_name), &needed) ||
+	    _wcsicmp(ws_name, L"WinSta0") != 0) {
+		HWINSTA ws = OpenWindowStationW(L"WinSta0", FALSE, WINSTA_ALL_ACCESS);
+		if (!ws) {
+			ws = OpenWindowStationW(L"WinSta0", FALSE, MAXIMUM_ALLOWED);
+		}
+		if (ws) {
+			if (!SetProcessWindowStation(ws)) {
+				CloseWindowStation(ws);
+			}
+		}
+	}
+
+	wchar_t desk_name[128] = L"";
+	needed = 0;
+	HDESK cur_desk = GetThreadDesktop(GetCurrentThreadId());
+	if (!cur_desk ||
+	    !GetUserObjectInformationW(cur_desk, UOI_NAME, desk_name, sizeof(desk_name), &needed) ||
+	    _wcsicmp(desk_name, L"Default") != 0) {
+		HDESK desk = OpenDesktopW(
+			L"Default",
+			0,
+			FALSE,
+			DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS | DESKTOP_READOBJECTS
+		);
+		if (!desk) {
+			desk = OpenDesktopW(L"Default", 0, FALSE, MAXIMUM_ALLOWED);
+		}
+		if (desk) {
+			if (!SetThreadDesktop(desk)) {
+				CloseDesktop(desk);
+			}
+		}
+	}
+}
+
+static void sentinel_apply(sentinel_state_t *st, bool host_alive) {
+	if (st->hwnd && !IsWindow(st->hwnd)) {
+		st->hwnd = NULL;
+	}
+	if (host_alive) {
+		if (!st->hwnd && st->class_registered &&
+		    FindWindowW(k_sentinel_class, k_sentinel_title) == NULL) {
+			/* Invisible top-level WS_POPUP (not HWND_MESSAGE) so FindWindowW finds it across processes. */
+			st->hwnd = CreateWindowExW(
+				WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+				k_sentinel_class,
+				k_sentinel_title,
+				WS_POPUP,
+				0,
+				0,
+				0,
+				0,
+				NULL,
+				NULL,
+				GetModuleHandleW(NULL),
+				NULL
+			);
+		}
+		if (!st->spi_applied) {
+			BOOL prev = FALSE;
+			if (SystemParametersInfoW(SPI_GETSCREENREADER, 0, &prev, 0)) {
+				st->spi_prev = prev;
+				st->spi_have_prev = true;
+			} else {
+				st->spi_prev = FALSE;
+				st->spi_have_prev = false;
+			}
+			if (!st->spi_have_prev || !st->spi_prev) {
+				SystemParametersInfoW(SPI_SETSCREENREADER, TRUE, NULL, SPIF_SENDCHANGE);
+			}
+			st->spi_applied = true;
+		}
+	} else {
+		if (st->hwnd) {
+			DestroyWindow(st->hwnd);
+			st->hwnd = NULL;
+		}
+		if (st->spi_applied) {
+			if (!st->spi_have_prev || !st->spi_prev) {
+				SystemParametersInfoW(SPI_SETSCREENREADER, FALSE, NULL, SPIF_SENDCHANGE);
+			}
+			st->spi_applied = false;
+		}
+	}
+}
+
+static void sentinel_sync(sentinel_state_t *st) {
+	if (InterlockedCompareExchange(&g_sentinel_stopping, 0, 0) != 0) {
+		return;
+	}
+	bool alive = linda_ctlr_ipc_is_connected();
+	if (!alive) {
+		alive = (linda_ctlr_ipc_test_if_running() == ERROR_SUCCESS);
+	}
+	if (InterlockedCompareExchange(&g_sentinel_stopping, 0, 0) != 0) {
+		return;
+	}
+	sentinel_apply(st, alive);
+}
+
+static DWORD WINAPI sentinel_thread_proc(LPVOID param) {
+	(void)param;
+	MSG msg;
+	/* Force creation of this thread's message queue before signaling ready or posting messages. */
+	PeekMessageW(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE);
+
+	ensure_interactive_desktop();
+
+	sentinel_state_t st;
+	memset(&st, 0, sizeof(st));
+
+	WNDCLASSEXW wc;
+	memset(&wc, 0, sizeof(wc));
+	wc.cbSize = sizeof(wc);
+	wc.lpfnWndProc = sentinel_wnd_proc;
+	wc.hInstance = GetModuleHandleW(NULL);
+	wc.lpszClassName = k_sentinel_class;
+	if (RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+		st.class_registered = true;
+	}
+
+	UINT_PTR timer_id = SetTimer(NULL, 0, SENTINEL_POLL_MS, NULL);
+	sentinel_sync(&st);
+	if (g_sentinel_ready_event) {
+		SetEvent(g_sentinel_ready_event);
+	}
+
+	while (InterlockedCompareExchange(&g_sentinel_stopping, 0, 0) == 0 &&
+	       GetMessageW(&msg, NULL, 0, 0) > 0) {
+		if (msg.hwnd == NULL && msg.message == WM_SENTINEL_STOP) {
+			break;
+		}
+		if (msg.hwnd == NULL && (msg.message == WM_TIMER || msg.message == WM_SENTINEL_SYNC)) {
+			sentinel_sync(&st);
+			continue;
+		}
+		TranslateMessage(&msg);
+		DispatchMessageW(&msg);
+	}
+
+	if (timer_id != 0) {
+		KillTimer(NULL, timer_id);
+	}
+	sentinel_apply(&st, false);
+	if (st.class_registered) {
+		UnregisterClassW(k_sentinel_class, GetModuleHandleW(NULL));
+	}
+	return 0;
+}
+
+static void sentinel_start(bool wait_initial) {
+	InterlockedExchange(&g_sentinel_stopping, 0);
+	g_sentinel_ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+	DWORD tid = 0;
+	g_sentinel_thread = CreateThread(NULL, 0, sentinel_thread_proc, NULL, 0, &tid);
+	if (!g_sentinel_thread) {
+		if (g_sentinel_ready_event) {
+			CloseHandle(g_sentinel_ready_event);
+			g_sentinel_ready_event = NULL;
+		}
+		return;
+	}
+	InterlockedExchange(&g_sentinel_thread_id, (LONG)tid);
+	linda_ctlr_ipc_set_state_callback(sentinel_poke);
+	if (wait_initial && g_sentinel_ready_event) {
+		WaitForSingleObject(g_sentinel_ready_event, 1500);
+	}
+}
+
+static void sentinel_stop(void) {
+	linda_ctlr_ipc_set_state_callback(NULL);
+	InterlockedExchange(&g_sentinel_stopping, 1);
+	DWORD tid = (DWORD)InterlockedExchange(&g_sentinel_thread_id, 0);
+	if (tid != 0) {
+		PostThreadMessageW(tid, WM_SENTINEL_STOP, 0, 0);
+	}
+	if (g_sentinel_thread) {
+		WaitForSingleObject(g_sentinel_thread, 2000);
+		CloseHandle(g_sentinel_thread);
+		g_sentinel_thread = NULL;
+	}
+	if (g_sentinel_ready_event) {
+		CloseHandle(g_sentinel_ready_event);
+		g_sentinel_ready_event = NULL;
+	}
+}
+
 static void report_service_state(DWORD state, DWORD exit_code, DWORD wait_hint) {
 	if (!g_svc_status_handle) {
 		return;
@@ -65,8 +295,9 @@ static void WINAPI ncalrpc_service_main(DWORD argc, LPWSTR *argv) {
 		return;
 	}
 	report_service_state(SERVICE_RUNNING, 0, 0);
-	(void)linda_ctlr_ipc_test_if_running();
+	sentinel_start(false);
 	WaitForSingleObject(g_stop_event, INFINITE);
+	sentinel_stop();
 	linda_ctlr_srv_stop(true);
 	linda_ctlr_ipc_shutdown(true);
 	CloseHandle(g_stop_event);
@@ -157,6 +388,9 @@ int wmain(int argc, wchar_t **argv) {
 		return 1;
 	}
 
+	/* Start sentinel thread and pre-register with Linda's Wine bridge server before READY. */
+	sentinel_start(true);
+
 	char *ep_utf8 = NULL;
 	if (!linda_utf16_to_utf8(ep, &ep_utf8, NULL) || !ep_utf8) {
 		free(ep_utf8);
@@ -165,9 +399,6 @@ int wmain(int argc, wchar_t **argv) {
 	printf("READY endpoint=%s pid=%lu\n", ep_utf8, (unsigned long)GetCurrentProcessId());
 	fflush(stdout);
 	free(ep_utf8);
-
-	/* Pre-register with Linda's Wine bridge server once the ncalrpc endpoint is listening. */
-	(void)linda_ctlr_ipc_test_if_running();
 
 	if (exit_on_stdin_eof) {
 		char buf[64];
@@ -183,6 +414,7 @@ int wmain(int argc, wchar_t **argv) {
 		WaitForSingleObject(g_stop_event, INFINITE);
 	}
 
+	sentinel_stop();
 	linda_ctlr_srv_stop(true);
 	linda_ctlr_ipc_shutdown(true);
 	CloseHandle(g_stop_event);

@@ -43,6 +43,40 @@ static ssml_waiter_t *g_waiters = NULL;
 static volatile LONGLONG g_next_call_id = 0;
 static char g_exe_name[128] = "nvdaControllerClient";
 static LONG g_exe_name_init = 0;
+static PVOID volatile g_state_cb = NULL;
+
+void linda_ctlr_ipc_set_state_callback(linda_ctlr_state_fn cb) {
+	PVOID ptr = NULL;
+	memcpy(&ptr, &cb, sizeof(ptr));
+	InterlockedExchangePointer(&g_state_cb, ptr);
+}
+
+static void notify_state_change(void) {
+	PVOID ptr = InterlockedCompareExchangePointer(&g_state_cb, NULL, NULL);
+	if (!ptr) {
+		return;
+	}
+	linda_ctlr_state_fn cb = NULL;
+	memcpy(&cb, &ptr, sizeof(cb));
+	if (cb) {
+		cb();
+	}
+}
+
+static void on_ipc_disconnect(void *user_data) {
+	(void)user_data;
+	notify_state_change();
+}
+
+bool linda_ctlr_ipc_is_connected(void) {
+	if (InterlockedCompareExchange(&g_cs_state, 2, 2) != 2) {
+		return false;
+	}
+	EnterCriticalSection(&g_conn_cs);
+	bool alive = (g_conn != NULL && linda_ipc_is_connected(g_conn->ipc));
+	LeaveCriticalSection(&g_conn_cs);
+	return alive;
+}
 
 void linda_ctlr_ipc_init(void) {
 	LONG prev = InterlockedCompareExchange(&g_cs_state, 1, 0);
@@ -309,6 +343,7 @@ static ctlr_conn_t *acquire_conn(void) {
 	cfg.exe_name = current_exe_name();
 	cfg.connect_timeout_ms = 2000u;
 	cfg.on_event = on_ipc_event;
+	cfg.on_disconnect = on_ipc_disconnect;
 
 	linda_ipc_client_t *ipc = NULL;
 	if (linda_ipc_connect(&ep, &cfg, &ipc) != LINDA_IPC_OK || !ipc) {
@@ -331,6 +366,7 @@ static ctlr_conn_t *acquire_conn(void) {
 	LeaveCriticalSection(&g_conn_cs);
 
 	LeaveCriticalSection(&g_connect_cs);
+	notify_state_change();
 	return created;
 }
 
