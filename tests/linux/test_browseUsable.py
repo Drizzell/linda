@@ -248,7 +248,24 @@ def test_linkToAnotherPageAndBack(session: Session):
 	)
 	# Firefox gives the link back its focus, and the buffer's place is remembered by the page's
 	# address; each puts the reader on the link.
-	step(session, "alt+Left", "Usable page…", "the second page link…", timeout=STEP_BOUND * 2)
+	mark = session.desktop.mark()
+	session.desktop.press("alt+Left")
+	page = waitForRecord(
+		session,
+		lambda spoken: spoken.startswith("Usable page"),
+		since=mark,
+		timeout=STEP_BOUND * 2,
+		what="the Usable page title",
+	)
+	afterPage = mark + speakRecords(session.nvda, mark).index(page) + 1
+	waitForRecord(
+		session,
+		lambda spoken: spoken.startswith(("the second page link", "the second page visited link")),
+		since=afterPage,
+		timeout=STEP_BOUND * 2,
+		what="the second page link",
+	)
+	time.sleep(SETTLE)
 	stopReading(session)
 	step(session, "Down", "heading level 2 News")
 
