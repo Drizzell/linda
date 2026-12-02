@@ -1059,6 +1059,7 @@ def test_theKeptKeyNeverGoesOutWhenItLetsGoFirst(socketPath: str, served: Served
 
 @pytest.mark.rigSession("x11")
 @pytest.mark.parametrize("compositor", ["mutter", "sway"])
+@pytest.mark.usefixtures("nestedRig")
 def test_standInUnderCompositors(tmp_path: Path, compositor: str) -> None:
 	env = {
 		name: value

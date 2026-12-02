@@ -178,6 +178,7 @@ ELECTRON_MAIN = textwrap.dedent(
 
 @pytest.mark.rigSession("x11")
 @pytest.mark.parametrize("compositor", ["mutter", "sway"])
+@pytest.mark.usefixtures("nestedRig")
 def test_waylandSessions(tmp_path: Path, compositor: str) -> None:
 	# The X session's choices, which a Wayland rig refuses; many tests' usage lines set LINDA_RIG_WM.
 	env = {

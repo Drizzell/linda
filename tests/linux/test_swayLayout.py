@@ -1000,6 +1000,7 @@ result = [list(swayLayout.virtualKeyboard()), list(swayLayout.virtualKeyboard(id
 
 
 @pytest.mark.rigSession("x11")
+@pytest.mark.usefixtures("nestedRig")
 def test_underSway(tmp_path: Path) -> None:
 	env = {
 		name: value

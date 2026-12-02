@@ -4,6 +4,8 @@ than this run's or for a variable that is unset, and gives every test the launch
 fixture."""
 
 import os
+import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -12,6 +14,16 @@ import network
 import pytest
 from pipewireFixture import runningPipewire  # noqa: F401
 from pulseFixture import runningPulse  # noqa: F401
+
+_NESTED_RIG_SKIP = "nested Bubblewrap is unavailable: "
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+	parser.addoption(
+		"--require-nested-rigs",
+		action="store_true",
+		help="fail tests that need nested Bubblewrap if the sandbox cannot start",
+	)
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
@@ -75,8 +87,47 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo) -> Itera
 		# A rig without the internet is the usual one, so a test that needs it skips honestly.
 		if network.SKIP_REASON in str(reason):
 			return
+		if str(reason).removeprefix("Skipped: ").startswith(_NESTED_RIG_SKIP):
+			return
 		report.outcome = "failed"
 		report.longrepr = f"{name} skipped, which in the rig only EXPECTED_SKIPS may: {reason}"
+
+
+@pytest.fixture(scope="session")
+def nestedRig(pytestconfig: pytest.Config) -> None:
+	"""Check whether Bubblewrap can start a second sandbox from this rig."""
+	env = dict(os.environ)
+	env["PATH"] = env.get("LINDA_RIG_PATH", env["PATH"])
+	bwrap = env.get("LINDA_RIG_BWRAP") or "bwrap"
+	probe = subprocess.run(
+		[
+			bwrap,
+			"--unshare-all",
+			"--ro-bind",
+			"/",
+			"/",
+			"--dev",
+			"/dev",
+			"--proc",
+			"/proc",
+			"--",
+			sys.executable,
+			"-I",
+			"-S",
+			"-c",
+			"pass",
+		],
+		env=env,
+		capture_output=True,
+		text=True,
+		timeout=10,
+		check=False,
+	)
+	if probe.returncode != 0:
+		reason = _NESTED_RIG_SKIP + (probe.stderr.strip() or f"exit status {probe.returncode}")
+		if pytestconfig.getoption("require_nested_rigs"):
+			pytest.fail(reason, pytrace=False)
+		pytest.skip(reason)
 
 
 @pytest.fixture

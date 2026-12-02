@@ -205,6 +205,7 @@ def test_windowStrictMutterDoesNotFocusSaysHowToReachIt(
 	rig's empty settings, so this runs itself again in a Mutter of its own that starts with strict focus,
 	with Xwayland or without as the gate's has it."""
 	if not _mutterIsStrict():
+		request.getfixturevalue("nestedRig")
 		settings = tmp_path / "strict.keyfile"
 		settings.write_text(STRICT_FOCUS, encoding="utf-8")
 		env = {
