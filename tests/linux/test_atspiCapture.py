@@ -115,6 +115,36 @@ def runLogic(tmp_path: Path, code: str) -> object:
 	return done.value
 
 
+def test_ignoresMutterXWaylandFrameHelper(tmp_path: Path) -> None:
+	"""mutter-x11-frames wraps XWayland windows in GTK 4 titlebars and must not clobber Wine external foreground."""
+	runLogic(
+		tmp_path,
+		"""
+		MUTTER_FRAME = (":1.99", "/org/gtk/application/mutter_x11_frames/a11y/frame_1")
+		feed = feedWithProcesses()
+		feed._processKnown(":1.99", 999)
+		feed.setExternalForeground(500)
+		feed.setCapture("browse", 500)
+		assert feed.captureState.focused and feed.captureState.windowProcess == 500
+
+		feed._onWindowEvent(MUTTER_FRAME, True, t + 1)
+		feed._onStateChanged(MUTTER_FRAME, "active", 1, t + 1)
+		assert feed.foreground == ("<external:500>", "/window", 500)
+		assert feed.captureState.focused and feed.captureState.windowProcess == 500
+
+		feed._onWindowEvent(FIRST, True, t + 2)
+		assert feed.foreground == (*FIRST, 100)
+		assert not feed.captureState.focused
+
+		feed._onWindowEvent(FIRST, False, t + 3)
+		feed.setExternalForeground(500)
+		feed._onWindowEvent(MUTTER_FRAME, True, t + 4)
+		assert feed.foreground == ("<external:500>", "/window", 500)
+		assert feed.captureState.focused and feed.captureState.windowProcess == 500
+		""",
+	)
+
+
 def test_focusAwayAndBack(tmp_path: Path) -> None:
 	runLogic(
 		tmp_path,

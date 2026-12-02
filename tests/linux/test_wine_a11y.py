@@ -3024,14 +3024,65 @@ try:
 	orig_comp = displayServer.compositor
 	orig_x11 = arbitrator._x11ActiveWindowInfo
 	try:
+		# Arbitrator generic Wayland (mutter) deactivated native window vs active Wine
 		displayServer.kind = lambda: "wayland"
-		displayServer.compositor = lambda: "mutter"
+		displayServer.compositor = lambda: "gnome"
 		native_win = types.SimpleNamespace(busName=":1.99", path="/org/a11y/atspi/accessible/1")
 		atspiHandler._processIDs[native_win.busName] = 55555
 		atspiHandler._setForeground(native_win, active=True)
 		assert arbitrator.isWineForeground() is False
 		atspiHandler._setForeground(native_win, active=False)
 		assert arbitrator.isWineForeground() is True
+
+		# GNOME Wayland (XWayland): mutter-x11-frames titlebar frame must NOT block Wine foreground (issue #108)
+		mutter_frame = types.SimpleNamespace(
+			busName=":1.88",
+			path="/org/gtk/application/mutter_x11_frames/a11y/deadbeef",
+		)
+		atspiHandler._processIDs[mutter_frame.busName] = 44444
+		atspiHandler._applicationNames[mutter_frame.busName] = "mutter-x11-frames"
+		assert arbitrator.shouldSuppressAtspiNode(mutter_frame) is True
+		atspiHandler._setForeground(mutter_frame, active=True)
+		assert arbitrator.isWineForeground() is True
+		atspiHandler._setForeground(mutter_frame, active=False)
+
+		# Also match wrapped/renamed mutter-x11-frames binary via exe name even with generic AT-SPI path
+		orig_exe = arbitrator._procExeBasename
+		try:
+			arbitrator._procExeBasename = lambda p: ".mutter-x11-frames-wrapped" if p == 44445 else orig_exe(p)
+			wrapped_frame = types.SimpleNamespace(busName=":1.89", path="/org/a11y/atspi/accessible/2")
+			atspiHandler._processIDs[wrapped_frame.busName] = 44445
+			assert arbitrator.isXWaylandFrameHelperPid(44445) is True
+			assert arbitrator.shouldSuppressAtspiNode(wrapped_frame) is True
+			atspiHandler._setForeground(wrapped_frame, active=True)
+			assert arbitrator.isWineForeground() is True
+			arbitrator.onAtspiNativeWindowActivated(44445)
+			assert arbitrator.isWineForeground() is True
+			atspiHandler._setForeground(None)
+		finally:
+			arbitrator._procExeBasename = orig_exe
+
+		# Native window settling race on Wayland: Wine focus rejected while native window is still
+		# settling deactivation must trigger refocus once native deactivation completes (issue #108).
+		refocus_calls = {"n": 0}
+		orig_refocus = arbitrator.refocusWineIfActive
+		orig_sched = arbitrator._scheduleRefocusWine
+		try:
+			arbitrator.refocusWineIfActive = lambda: refocus_calls.__setitem__("n", refocus_calls["n"] + 1)
+			arbitrator._scheduleRefocusWine = lambda: None
+			atspiHandler._setForeground(native_win, active=True)
+			arbitrator.onAtspiNativeWindowActivated(55555)
+			assert arbitrator.isWineForeground() is False
+			arbitrator.onWineFocus(sid, {"id": "w:888:-4:0", "hwnd": 888, "linuxPid": 998877})
+			assert arbitrator.shouldAcceptWineFocus(sid, {}) is False
+			atspiHandler._setForeground(native_win, active=False)
+			arbitrator.onAtspiNativeWindowDeactivated(55555)
+			assert arbitrator.isWineForeground() is True
+			assert refocus_calls["n"] == 1
+		finally:
+			arbitrator.refocusWineIfActive = orig_refocus
+			arbitrator._scheduleRefocusWine = orig_sched
+			atspiHandler._setForeground(None)
 
 		# Arbitrator X11 ownGui override-redirect popup while _NET_ACTIVE_WINDOW on Wine
 		displayServer.kind = lambda: "x11"

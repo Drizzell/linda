@@ -31,11 +31,14 @@ _SWITCHER_OR_SHELL_EXES = frozenset(
 		"mate-screensaver-dialog",
 	}
 )
+_XWAYLAND_FRAME_APP_NAMES = frozenset({"mutter-x11-frames"})
+_XWAYLAND_FRAME_PATH_PREFIX = "/org/gtk/application/mutter_x11_frames/"
 
 _lock = threading.RLock()
 _initialized = False
 _wineForegroundActive = False
 _preOwnGuiWineActive = False
+_pendingWineRefocus = False
 _wineForegroundSessionId: int | None = None
 _wineForegroundHwnd: int = 0
 _wineForegroundAt = 0.0
@@ -71,6 +74,43 @@ def _procArgv0(pid: int) -> str:
 		return os.fsdecode(first)
 	except OSError:
 		return ""
+
+
+def isXWaylandFrameHelperPid(pid: int | None) -> bool:
+	"""Whether *pid* is a compositor XWayland window-decoration helper such as mutter-x11-frames."""
+	if not pid or pid <= 0 or pid == os.getpid():
+		return False
+	exe = _procExeBasename(pid).lower()
+	if exe in _XWAYLAND_FRAME_APP_NAMES or "mutter-x11-frames" in exe:
+		return True
+	argv0 = os.path.basename(_procArgv0(pid)).lower()
+	return argv0 in _XWAYLAND_FRAME_APP_NAMES or "mutter-x11-frames" in argv0
+
+
+def isXWaylandFrameNode(node: Any, pid: int | None = None) -> bool:
+	"""Whether AT-SPI *node* belongs to a compositor XWayland decoration frame helper (issue #108)."""
+	if node is not None:
+		path = getattr(node, "path", "")
+		if isinstance(path, str) and path.startswith(_XWAYLAND_FRAME_PATH_PREFIX):
+			return True
+		try:
+			from linuxPlatform.atspi import handler as atspiHandler
+
+			busName = getattr(node, "busName", "")
+			if busName:
+				appName = atspiHandler._applicationNames.get(busName, "")
+				if appName.lower() in _XWAYLAND_FRAME_APP_NAMES:
+					return True
+		except Exception:  # noqa: BLE001, S110
+			pass
+	if pid is None and node is not None:
+		try:
+			from linuxPlatform.atspi import handler as atspiHandler
+
+			pid = atspiHandler.processIDOf(node)
+		except Exception:  # noqa: BLE001
+			pid = None
+	return isXWaylandFrameHelperPid(pid)
 
 
 def isWineLinuxPid(pid: int | None) -> bool:
@@ -276,17 +316,24 @@ def _isSwayWineNode(node: dict[str, Any]) -> bool:
 	return False
 
 
-def _atspiActiveOwnerPid() -> tuple[bool, int]:
+def _atspiActiveOwner() -> tuple[bool, int, Any]:
 	try:
 		from linuxPlatform.atspi import handler as atspiHandler
 
+		if not atspiHandler.isForegroundActive():
+			return False, 0, None
 		win = atspiHandler.activeWindow()
 		if win is None or not atspiHandler.isForegroundActive():
-			return False, 0
+			return False, 0, None
 		pid = atspiHandler.processIDOf(win)
-		return True, pid
+		return True, pid, win
 	except Exception:  # noqa: BLE001
-		return False, 0
+		return False, 0, None
+
+
+def _atspiActiveOwnerPid() -> tuple[bool, int]:
+	hasWin, pid, _win = _atspiActiveOwner()
+	return hasWin, pid
 
 
 def _isOwnGuiAtspiObject(obj: Any) -> tuple[bool, bool]:
@@ -379,9 +426,15 @@ def isWineForeground() -> bool:
 				if focused.get("pid"):
 					return False
 	else:
-		# Generic Wayland compositor (e.g. Mutter/KWin): active native AT-SPI window wins over Wine
-		hasWin, pid = _atspiActiveOwnerPid()
-		if hasWin and (pid == os.getpid() or (pid > 0 and not isWineLinuxPid(pid))):
+		# Generic Wayland compositor (e.g. Mutter/KWin): active native AT-SPI window wins over Wine,
+		# except compositor XWayland decoration frame helpers (mutter-x11-frames) which only wrap
+		# XWayland client windows (including Wine) and never own application focus (issue #108).
+		hasWin, pid, winNode = _atspiActiveOwner()
+		if (
+			hasWin
+			and not isXWaylandFrameNode(winNode, pid=pid)
+			and (pid == os.getpid() or (pid > 0 and not isWineLinuxPid(pid)))
+		):
 			return False
 
 	with _lock:
@@ -396,7 +449,9 @@ def shouldSuppressAtspiNode(node: Any) -> bool:
 
 		pid = atspiHandler.processIDOf(node)
 	except Exception:  # noqa: BLE001
-		return False
+		pid = 0
+	if isXWaylandFrameNode(node, pid=pid):
+		return True
 	if not pid or pid == os.getpid():
 		return False
 	exe = _procExeBasename(pid).lower()
@@ -465,8 +520,16 @@ def recentlyClosedOwnGui(windowSec: float = 0.5) -> bool:
 
 
 def shouldAcceptWineFocus(sessionId: int, snapshot: dict[str, Any] | None) -> bool:
+	global _pendingWineRefocus
 	del sessionId, snapshot
-	return isWineForeground()
+	if isWineForeground():
+		with _lock:
+			_pendingWineRefocus = False
+		return True
+	with _lock:
+		if _wineForegroundActive and not _isOwnGuiOverrideActive():
+			_pendingWineRefocus = True
+	return False
 
 
 def shouldAcceptWineEvent(sessionId: int, kind: str, snapshot: dict[str, Any] | None) -> bool:
@@ -489,7 +552,8 @@ def _notifyInputHookCapture() -> None:
 
 
 def onWineForegroundWindow(sessionId: int, params: dict[str, Any]) -> None:
-	global _wineForegroundActive, _preOwnGuiWineActive, _wineForegroundSessionId, _wineForegroundHwnd
+	global _wineForegroundActive, _preOwnGuiWineActive, _pendingWineRefocus
+	global _wineForegroundSessionId, _wineForegroundHwnd
 	global _wineForegroundAt, _nativeFocusPid, _stateVersion
 	active = bool(params.get("active", False))
 	snap = params.get("snapshot")
@@ -510,8 +574,12 @@ def onWineForegroundWindow(sessionId: int, params: dict[str, Any]) -> None:
 		elif _wineForegroundSessionId == sessionId and (not hwnd or hwnd == _wineForegroundHwnd):
 			_wineForegroundActive = False
 			_preOwnGuiWineActive = False
+			_pendingWineRefocus = False
 			_wineForegroundHwnd = 0
 		_stateVersion += 1
+	if active and not isWineForeground() and not _isOwnGuiOverrideActive():
+		with _lock:
+			_pendingWineRefocus = True
 	_notifyInputHookCapture()
 	if active and displayServer.isWayland() and displayServer.compositor() == "sway":
 		tree = _swayQueryTree()
@@ -559,12 +627,14 @@ def onWineWindowDestroyed(sessionId: int, hwnd: int) -> None:
 
 
 def onSessionClosed(sessionId: int) -> None:
-	global _wineForegroundActive, _preOwnGuiWineActive, _wineForegroundSessionId, _wineForegroundHwnd
+	global _wineForegroundActive, _preOwnGuiWineActive, _pendingWineRefocus
+	global _wineForegroundSessionId, _wineForegroundHwnd
 	global _stateVersion
 	with _lock:
 		if _wineForegroundSessionId == sessionId:
 			_wineForegroundActive = False
 			_preOwnGuiWineActive = False
+			_pendingWineRefocus = False
 			_wineForegroundSessionId = None
 			_wineForegroundHwnd = 0
 		_stateVersion += 1
@@ -572,14 +642,16 @@ def onSessionClosed(sessionId: int) -> None:
 
 
 def onAtspiNativeWindowActivated(pid: int | None) -> None:
-	global _wineForegroundActive, _preOwnGuiWineActive, _nativeFocusedAt, _nativeFocusPid, _stateVersion
-	if pid and isWineLinuxPid(pid):
+	global _wineForegroundActive, _preOwnGuiWineActive, _pendingWineRefocus
+	global _nativeFocusedAt, _nativeFocusPid, _stateVersion
+	if pid and (isWineLinuxPid(pid) or isXWaylandFrameHelperPid(pid)):
 		return
 	with _lock:
 		if pid and pid == os.getpid():
 			_preOwnGuiWineActive = _preOwnGuiWineActive or _wineForegroundActive
 		else:
 			_preOwnGuiWineActive = False
+		_pendingWineRefocus = False
 		_nativeFocusedAt = time.monotonic()
 		_nativeFocusPid = pid or 0
 		_wineForegroundActive = False
@@ -587,7 +659,8 @@ def onAtspiNativeWindowActivated(pid: int | None) -> None:
 
 
 def onAtspiNativeWindowDeactivated(pid: int | None) -> None:
-	global _wineForegroundActive, _preOwnGuiWineActive, _nativeFocusPid, _stateVersion
+	global _wineForegroundActive, _preOwnGuiWineActive, _pendingWineRefocus
+	global _nativeFocusPid, _stateVersion
 	shouldRefocus = False
 	with _lock:
 		if pid == os.getpid() or (not pid and _nativeFocusPid == os.getpid()):
@@ -595,24 +668,32 @@ def onAtspiNativeWindowDeactivated(pid: int | None) -> None:
 			if _preOwnGuiWineActive and manager.hasActiveSessions():
 				_wineForegroundActive = True
 				_preOwnGuiWineActive = False
+				_pendingWineRefocus = False
 				shouldRefocus = True
-		elif not pid or pid == _nativeFocusPid:
-			_nativeFocusPid = 0
+		else:
+			if not pid or pid == _nativeFocusPid:
+				_nativeFocusPid = 0
+			if _pendingWineRefocus and _wineForegroundActive and manager.hasActiveSessions():
+				_pendingWineRefocus = False
+				shouldRefocus = True
 		_stateVersion += 1
 	_notifyInputHookCapture()
 	if shouldRefocus:
+		refocusWineIfActive()
 		_scheduleRefocusWine()
 
 
 def onAtspiNativeFocus(pid: int | None) -> None:
-	global _wineForegroundActive, _preOwnGuiWineActive, _nativeFocusedAt, _nativeFocusPid, _stateVersion
-	if pid and isWineLinuxPid(pid):
+	global _wineForegroundActive, _preOwnGuiWineActive, _pendingWineRefocus
+	global _nativeFocusedAt, _nativeFocusPid, _stateVersion
+	if pid and (isWineLinuxPid(pid) or isXWaylandFrameHelperPid(pid)):
 		return
 	with _lock:
 		if pid and pid == os.getpid():
 			_preOwnGuiWineActive = _preOwnGuiWineActive or _wineForegroundActive
 		else:
 			_preOwnGuiWineActive = False
+		_pendingWineRefocus = False
 		_nativeFocusedAt = time.monotonic()
 		_nativeFocusPid = pid or 0
 		_wineForegroundActive = False
@@ -666,7 +747,7 @@ def initialize() -> None:
 
 
 def terminate() -> None:
-	global _initialized, _wineForegroundActive, _preOwnGuiWineActive
+	global _initialized, _wineForegroundActive, _preOwnGuiWineActive, _pendingWineRefocus
 	global _wineForegroundSessionId, _wineForegroundHwnd
 	global _nativeFocusedAt, _nativeFocusPid, _stateVersion, _swayTreeCache
 	_closeXDisplay()
@@ -674,6 +755,7 @@ def terminate() -> None:
 		_initialized = False
 		_wineForegroundActive = False
 		_preOwnGuiWineActive = False
+		_pendingWineRefocus = False
 		_wineForegroundSessionId = None
 		_wineForegroundHwnd = 0
 		_nativeFocusedAt = 0.0

@@ -430,13 +430,15 @@ def _scanForActiveWindow() -> Node | None:
 	An application marked hung is not skipped here: the client refuses it at once for a while and then
 	lets one call through, which is how one that was busy as NVDA started is found again. One that has
 	just answered slowly is asked last: marco's switcher is found active after it."""
+	from linuxPlatform.wine import arbitrator as wineArbitrator
+
 	c = client()
 	apps = applications()
 	apps.sort(key=lambda app: _clientModule.answeredSlowlyWithin(app.busName, BUSY_SECONDS))
 	for app in apps:
 		try:
 			for window in c.children(app):
-				if "active" in c.states(window):
+				if "active" in c.states(window) and not wineArbitrator.shouldSuppressAtspiNode(window):
 					return window
 		except NodeGone:
 			continue
@@ -1058,6 +1060,8 @@ def _trackWindow(event) -> None:
 
 	eventType, source = event[0], event[1]
 	if wineArbitrator.shouldSuppressAtspiNode(source):
+		if eventType == "window:deactivate" and source == _foreground:
+			_setForeground(None)
 		return
 	log.debug(f"AT-SPI: {eventType} on {source}")
 	if eventType == "window:activate":
@@ -1066,8 +1070,8 @@ def _trackWindow(event) -> None:
 		_setForeground(source)
 		_rescans.clear()
 	elif source == _foreground:
-		wineArbitrator.onAtspiNativeWindowDeactivated(processIDOf(source))
 		_setForeground(source, active=False)
+		wineArbitrator.onAtspiNativeWindowDeactivated(processIDOf(source))
 
 
 def _focusCandidate(event) -> Node | None:
@@ -1973,6 +1977,12 @@ def _probeShown(events: list, now: float) -> list:
 		except NodeGone:
 			# GTK 4 names a window it maps before it can be read, and a busy program may answer later.
 			active = False
+		if active:
+			from linuxPlatform.wine import arbitrator as wineArbitrator
+
+			if wineArbitrator.shouldSuppressAtspiNode(node):
+				del _shownProbes[key]
+				continue
 		if active and ((_foreground == node and _foregroundActive) or _hasFocusIn(node)):
 			del _shownProbes[key]
 		elif active and not (_foregroundActive and _activatedAt > shownAt):

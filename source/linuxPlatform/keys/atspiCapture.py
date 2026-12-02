@@ -101,6 +101,13 @@ STATE_VISIBLE = 30
 Key = tuple[str, str]
 #: done(number, known), from the feed's thread, as a look ends.
 LookDone = Callable[[int, bool], None]
+#: D-Bus path prefix of Mutter's XWayland decoration frame helper (mutter-x11-frames),
+#: which wraps XWayland windows in a GTK 4 titlebar and never owns app keyboard focus (issue #108).
+_XWAYLAND_FRAME_PATH_PREFIX = "/org/gtk/application/mutter_x11_frames/"
+
+
+def _isXWaylandFrameKey(key: Key) -> bool:
+	return key[1].startswith(_XWAYLAND_FRAME_PATH_PREFIX)
 
 
 def _hasState(states: list[int], state: int) -> bool:
@@ -493,6 +500,8 @@ class AtspiCaptureFeed:
 		self._confirm(candidate)
 
 	def _windowGone(self, key: Key, now: float) -> None:
+		if _isXWaylandFrameKey(key):
+			return
 		with self._lock:
 			self._topLevels.pop(key, None)
 			self._heardFrom.discard(key)
@@ -540,6 +549,8 @@ class AtspiCaptureFeed:
 		self._request("name", (busName, ROOT_PATH), named)
 
 	def _onWindowEvent(self, key: Key, activated: bool, now: float) -> None:
+		if _isXWaylandFrameKey(key):
+			return
 		self._noteTopLevel(key, True)
 		if len(self._heardFrom) >= MAX_KNOWN:
 			self._heardFrom.clear()
@@ -550,6 +561,8 @@ class AtspiCaptureFeed:
 			self._deactivated(key, now)
 
 	def _onStateChanged(self, key: Key, state: str, value: int, now: float) -> None:
+		if _isXWaylandFrameKey(key):
+			return
 		topLevel = self._topLevels.get(key)
 		if state == "active":
 			if topLevel is False:
@@ -679,6 +692,8 @@ class AtspiCaptureFeed:
 		def windows(app: Key, children: list[Key] | None) -> None:
 			self._reading -= 1
 			for window in children or ():
+				if _isXWaylandFrameKey(window):
+					continue
 				self._noteTopLevel(window, True)
 				self._readState(window, found)
 
@@ -701,6 +716,8 @@ class AtspiCaptureFeed:
 
 		def windows(children: list[Key] | None) -> None:
 			for window in children or ():
+				if _isXWaylandFrameKey(window):
+					continue
 				self._noteTopLevel(window, True)
 				self._watchNewWindow(window, now)
 
