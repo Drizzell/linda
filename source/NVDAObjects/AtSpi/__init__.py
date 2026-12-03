@@ -1215,8 +1215,8 @@ class AtSpi(NVDAObject):
 		try:
 			if not _client().doAction(self.node, index):
 				raise NotImplementedError
-		except NodeGone:
-			raise NotImplementedError from None
+		except NodeGone as exc:
+			raise NotImplementedError from exc
 
 	def _get_selectionContainer(self):
 		parent = self.atspiParentNode

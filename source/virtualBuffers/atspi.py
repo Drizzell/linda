@@ -15,17 +15,19 @@ import api
 import aria
 import browseMode
 import config
+import mouseHandler
 import NVDAHelper
 import queueHandler
 import textInfos
 import tones
 import treeInterceptorHandler
 import ui
+import winUser
 import XMLFormatting
 from controlTypes import IsCurrent, OutputReason, Role, State
-from linuxPlatform import vbufEngine, vbufLib
+from linuxPlatform import pointer, vbufEngine, vbufLib
 from linuxPlatform.atspi import accessibleFor, handler
-from linuxPlatform.atspi.client import Node, NodeGone
+from linuxPlatform.atspi.client import AppHung, Node, NodeGone
 from linuxPlatform.atspi.textSource import TextSource, toolkitOf, unitFor
 from logHandler import log
 from NVDAObjects.AtSpi.textInfo import DEFAULT_ATTRIBUTES_KEPT, _defaultLanguages, formatField
@@ -563,6 +565,9 @@ class AtSpiBuffer(VirtualBuffer):
 		self._busy = False
 		#: Focused object that entered this buffer before its field arrived in VBufHandle.
 		self._unplacedFocus = None
+		#: (monotonic timestamp, dead Node) armed when activation hits a gone object so the following
+		#: resync batch can retry activating the replacement object at the caret once.
+		self._pendingActivateRetry: tuple[float, Node] | None = None
 		#: True when the user explicitly forced browse mode (e.g. NVDA+Space inside role="application")
 		#: so the initial gainFocus after async load does not immediately bounce back to focus mode.
 		self._forcedBrowseMode = (
@@ -720,8 +725,25 @@ class AtSpiBuffer(VirtualBuffer):
 		if self.VBufHandle:
 			self._handleUpdate()
 			self._adoptFocus()
+			if "resync" in events and self._pendingActivateRetry is not None:
+				self._retryPendingActivate()
 		if "loadComplete" in events:
 			self.event_documentLoadComplete(self.rootNVDAObject, lambda: None)
+
+	def _retryPendingActivate(self) -> None:
+		pending, self._pendingActivateRetry = self._pendingActivateRetry, None
+		if pending is None or time.monotonic() - pending[0] > 3.0:
+			return
+		oldNode = pending[1]
+		newObj = self.currentNVDAObject
+		if (
+			newObj is None
+			or newObj == self.rootNVDAObject
+			or newObj == api.getDesktopObject()
+			or getattr(newObj, "node", None) == oldNode
+		):
+			return
+		self._activateNVDAObject(newObj, _retried=True)
 
 	def _adoptFocus(self) -> None:
 		"""Take the focus as this document's when its focus event came before the update that brought
@@ -777,11 +799,60 @@ class AtSpiBuffer(VirtualBuffer):
 			return reader
 		return None
 
-	def _activateNVDAObject(self, obj):
-		super()._activateNVDAObject(obj)
-		reconcile = getattr(vbufEngine, "reconcile", None)
-		if callable(reconcile):
-			reconcile(self.busName, self.docPath)
+	def _activateNVDAObject(self, obj, *, _retried: bool = False):
+		self._pendingActivateRetry = None
+		canClick = pointer.isAvailable()
+		desktop = api.getDesktopObject()
+		cur = obj
+		tried = bool(cur and cur != self.rootNVDAObject and cur != desktop)
+		activated = False
+		while cur and cur != self.rootNVDAObject and cur != desktop:
+			curNode = getattr(cur, "node", None)
+			if isinstance(curNode, Node) and curNode.busName != self.busName:
+				break
+			try:
+				cur.doAction()
+				activated = True
+				break
+			except NotImplementedError as exc:
+				cause = exc.__cause__
+				if isinstance(cause, AppHung):
+					log.debugWarning("doAction failed because application is hung")
+					return
+				if isinstance(cause, NodeGone):
+					log.debugWarning("doAction failed because object is gone")
+					if cur is obj and not _retried and isinstance(curNode, Node):
+						resync = getattr(vbufEngine, "resync", None)
+						if callable(resync):
+							self._pendingActivateRetry = (time.monotonic(), curNode)
+							resync(self.busName, self.docPath)
+					return
+				log.debugWarning("doAction failed")
+			if cur.hasIrrelevantLocation:
+				log.debugWarning("No relevant location for object")
+				cur = cur.parent
+				continue
+			location = cur.location
+			if not location.width or not location.height:
+				cur = cur.parent
+				continue
+			if not canClick:
+				browseMode._sayCannotClick()
+				return
+			log.debugWarning("Clicking with mouse")
+			oldX, oldY = winUser.getCursorPos()
+			winUser.setCursorPos(*location.center)
+			mouseHandler.doPrimaryClick()
+			winUser.setCursorPos(oldX, oldY)
+			activated = True
+			break
+		else:
+			if tried and not canClick:
+				browseMode._sayCannotClick()
+		if activated:
+			reconcile = getattr(vbufEngine, "reconcile", None)
+			if callable(reconcile):
+				reconcile(self.busName, self.docPath)
 
 	def _unwatch(self) -> None:
 		unwatch = getattr(vbufEngine, "unwatch", None)
@@ -793,6 +864,7 @@ class AtSpiBuffer(VirtualBuffer):
 				log.exception("The engine could not stop watching the document")
 
 	def unloadBuffer(self):
+		self._pendingActivateRetry = None
 		if vbufUpdates is not None:
 			vbufUpdates.unregister(self)
 		self._unwatch()
@@ -803,6 +875,7 @@ class AtSpiBuffer(VirtualBuffer):
 
 	def terminate(self):
 		self._terminated = True
+		self._pendingActivateRetry = None
 		if self._loadHold is not None:
 			self._loadHold.Stop()
 			self._loadHold = None
@@ -979,6 +1052,7 @@ class AtSpiBuffer(VirtualBuffer):
 	def _set_selection(self, info, reason=OutputReason.CARET):
 		if reason != OutputReason.FOCUS:
 			self._unplacedFocus = None
+			self._pendingActivateRetry = None
 		return super()._set_selection(info, reason=reason)
 
 	def event_gainFocus(self, obj, nextHandler):

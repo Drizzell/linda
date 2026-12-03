@@ -2743,3 +2743,210 @@ def test_unappliedUpdateRequestsRateLimitedResync(tmp_path: Path, library: Path)
 		"freed": [1, 1, 1, 1],
 		"events": [[], [], ["resync"], ["resync"]],
 	}
+
+
+def test_droppedPreRegisterBatchTriggersResyncAndHeldBatchesApplyInOrder(tmp_path: Path, library: Path):
+	"""An incremental stream dropped before register() triggers resync once the buffer registers,
+	and held batches promoted to _ready always apply strictly before newer incoming batches."""
+	doc = control(1, control(2, text("Initial.")))
+	heldFull = replace(1, control(1, control(2, text("First."))))
+	newerInc = replace(2, control(2, text("Second.")))
+	res = harness.runChild(
+		tmp_path,
+		f"""
+		import ctypes
+		import queueHandler
+		from linuxPlatform import vbufEngine, vbufLib, vbufUpdates
+
+		class FakeStream:
+			replacement = None
+			def __init__(self, value):
+				data = value.encode("utf-16-le", "surrogatepass")
+				self.length = len(data) // 2
+				self._array = (ctypes.c_uint16 * max(self.length, 1)).from_buffer_copy(data or b"\\0\\0")
+				self.pointer = ctypes.addressof(self._array)
+				self.freed = 0
+			def free(self):
+				self.freed += 1
+
+		class FakeBuffer:
+			def __init__(self, docPath):
+				self.busName = ":1.66"
+				self.docPath = docPath
+				self.VBufHandle = ctypes.c_void_p(vbufLib.create())
+				vbufLib.build(self.VBufHandle.value, FakeStream({doc!r}))
+				self.events = []
+			def onEngineEvents(self, events, info):
+				self.events.append(list(events))
+
+		resyncCalls = []
+		vbufEngine.resync = lambda bus, docPath: resyncCalls.append((bus, docPath))
+		# Prevent background _run thread from racing with direct _apply() calls in this unit test.
+		vbufUpdates._engineNext = lambda: None
+
+		# Case 1: incremental batch arrives before register() -> dropped -> register() triggers resync.
+		buf1 = FakeBuffer("/org/a11y/atspi/accessible/661")
+		preStream = FakeStream({newerInc!r})
+		vbufUpdates._apply(vbufEngine.Batch(preStream, buf1.busName, buf1.docPath, (), {{}}))
+		vbufUpdates.register(buf1)
+		case1Resync = list(resyncCalls)
+		vbufUpdates.unregister(buf1)
+		vbufLib.destroy(buf1.VBufHandle.value)
+
+		# Case 2: held "complete" batch promoted by register() must apply BEFORE a newer batch that
+		# enters _apply() directly (simulating register() racing with nextBatch()).
+		resyncCalls.clear()
+		buf2 = FakeBuffer("/org/a11y/atspi/accessible/662")
+		heldStream = FakeStream({heldFull!r})
+		newerStream = FakeStream({newerInc!r})
+		vbufUpdates._apply(vbufEngine.Batch(heldStream, buf2.busName, buf2.docPath, ("complete",), {{}}))
+		vbufUpdates.register(buf2)
+		vbufUpdates._apply(vbufEngine.Batch(newerStream, buf2.busName, buf2.docPath, (), {{}}))
+		while not queueHandler.eventQueue.empty():
+			fn, args, kwargs = queueHandler.eventQueue.get_nowait()
+			fn(*args, **kwargs)
+		lib = vbufLib.lib()
+		finalText = vbufLib.VBuf_getTextInRange(
+			buf2.VBufHandle.value, 0, lib.VBuf_getTextLength(buf2.VBufHandle.value), False
+		)
+		vbufUpdates.unregister(buf2)
+		vbufLib.destroy(buf2.VBufHandle.value)
+
+		result = {{
+			"preFreed": preStream.freed,
+			"case1Resync": case1Resync,
+			"case2Resync": resyncCalls,
+			"case2Events": buf2.events,
+			"case2Text": finalText,
+		}}
+		""",
+		env={"LINDA_VBUF_LIB": str(library)},
+	)
+	res.assertClean()
+	assert res.value == {
+		"preFreed": 1,
+		"case1Resync": [[":1.66", "/org/a11y/atspi/accessible/661"]],
+		"case2Resync": [],
+		"case2Events": [["complete"], []],
+		"case2Text": "Second.",
+	}
+
+
+def test_activateDeadAtSpiObjectResyncsAndRetriesWithoutClickingDesktop(tmp_path: Path):
+	"""Activating a dead AT-SPI object in browse mode distinguishes NodeGone from AppHung, never
+	climbs onto the Desktop object or reports 'cannot click here', requests a resync, and retries
+	once when the resync delivers the live replacement object."""
+	res = harness.runChild(
+		tmp_path,
+		"""
+		import types
+		import api
+		import browseMode
+		from linuxPlatform import pointer, vbufEngine
+		from linuxPlatform.atspi.client import AppHung, Node, NodeGone
+		from virtualBuffers.atspi import AtSpiBuffer
+
+		cannotClickCalls = []
+		browseMode._sayCannotClick = lambda: cannotClickCalls.append(True)
+		pointer.isAvailable = lambda: False
+
+		resyncCalls = []
+		reconcileCalls = []
+		vbufEngine.resync = lambda bus, doc: resyncCalls.append((bus, doc))
+		vbufEngine.reconcile = lambda bus, doc: reconcileCalls.append((bus, doc))
+
+		desktop = types.SimpleNamespace(
+			name="Desktop",
+			hasIrrelevantLocation=False,
+			location=types.SimpleNamespace(width=1920, height=1080, center=(960, 540)),
+			parent=None,
+			doAction=lambda: (_ for _ in ()).throw(NotImplementedError()),
+		)
+		api.getDesktopObject = lambda: desktop
+
+		rootObj = types.SimpleNamespace(node=Node(":1.77", "/doc", None), parent=desktop)
+
+		def makeBuf():
+			buf = AtSpiBuffer.__new__(AtSpiBuffer)
+			buf.busName = ":1.77"
+			buf.docPath = "/doc"
+			buf.rootNVDAObject = rootObj
+			buf._terminated = False
+			buf._gone = False
+			buf._tables = {}
+			buf._loadHold = None
+			buf._unplacedFocus = None
+			buf._pendingActivateRetry = None
+			buf.VBufHandle = 1
+			buf._handleUpdate = lambda: None
+			buf._adoptFocus = lambda: None
+			return buf
+
+		def raiseCause(cause):
+			def _do():
+				raise NotImplementedError from cause
+			return _do
+
+		# 1. Dead node (NodeGone) whose parent falls back to desktop -> resyncs, retries once on resync.
+		buf = makeBuf()
+		deadObj = types.SimpleNamespace(
+			node=Node(":1.77", "/dead", None),
+			parent=desktop,
+			hasIrrelevantLocation=True,
+			doAction=raiseCause(NodeGone("UnknownObject")),
+		)
+		activatedLive = []
+		liveObj = types.SimpleNamespace(
+			node=Node(":1.77", "/live", None),
+			parent=rootObj,
+			hasIrrelevantLocation=False,
+			doAction=lambda: activatedLive.append("live"),
+		)
+		buf._current = liveObj
+		type(buf).currentNVDAObject = property(lambda self: self._current)
+		buf._activateNVDAObject(deadObj)
+		afterFirstTry = (list(cannotClickCalls), list(resyncCalls), list(activatedLive))
+		buf.onEngineEvents(("resync",), {})
+		afterResync = (list(cannotClickCalls), list(activatedLive), list(reconcileCalls))
+
+		# 2. Hung app (AppHung) -> stops quietly, no resync, no cannot-click.
+		resyncCalls.clear()
+		cannotClickCalls.clear()
+		hungObj = types.SimpleNamespace(
+			node=Node(":1.77", "/hung", None),
+			parent=desktop,
+			hasIrrelevantLocation=True,
+			doAction=raiseCause(AppHung(":1.77")),
+		)
+		buf._activateNVDAObject(hungObj)
+		afterHung = (list(cannotClickCalls), list(resyncCalls))
+
+		# 3. Detached live node whose parent is desktop -> never inspects desktop.location (cannotClick=1
+		#    only from reaching end of walk on Wayland, never clicking desktop on X11).
+		pointer.isAvailable = lambda: True
+		clickedDesktop = []
+		import mouseHandler
+		mouseHandler.doPrimaryClick = lambda: clickedDesktop.append(True)
+		detachedObj = types.SimpleNamespace(
+			node=Node(":1.77", "/detached", None),
+			parent=desktop,
+			hasIrrelevantLocation=True,
+			doAction=lambda: (_ for _ in ()).throw(NotImplementedError()),
+		)
+		buf._activateNVDAObject(detachedObj)
+
+		result = {
+			"afterFirstTry": afterFirstTry,
+			"afterResync": afterResync,
+			"afterHung": afterHung,
+			"clickedDesktop": clickedDesktop,
+		}
+		""",
+	)
+	res.assertClean()
+	assert res.value == {
+		"afterFirstTry": [[], [[":1.77", "/doc"]], []],
+		"afterResync": [[], ["live"], [[":1.77", "/doc"]]],
+		"afterHung": [[], []],
+		"clickedDesktop": [],
+	}
