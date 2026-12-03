@@ -18,6 +18,13 @@ reads as the prompt opens, and the overview would be said to be unavailable.
 
 A prompt tells how the check of a password went by renaming a label beside its field, "Sorry, that
 didn't work. Please try again.", as MATE's unlock prompt does, and that label is spoken as it is renamed.
+
+As the user types in the overview's search entry, the shell selects the first result of the search
+while the entry keeps the keyboard, and gives the entry no relation to its results. That result is
+reported as NVDA reports a selection the focus controls, as it does for the Windows search's
+suggestions, and as Orca does here. When there is no result, the shell shows a status label in their
+place, "Searching" and then "No results", renamed as each keystroke starts a search again; it is
+spoken once it has stayed the same for a moment, so that a search that settles says how it ended.
 """
 
 import collections
@@ -25,7 +32,10 @@ import time
 
 import api
 import appModuleHandler
+import braille
+import braille.regions.properties
 import controlTypes
+import core
 import eventHandler
 import speech
 import ui
@@ -84,6 +94,18 @@ POPUP_LEVELS = 8
 #: Levels above a renamed label, and below that ancestor, at which a password field counts as beside it:
 #: the field and the label are each in a panel of their own, side by side.
 BESIDE_LEVELS = 2
+#: Levels above the overview's search text at which the overview's controls hold both it and the
+#: search's results: the text, its entry, the entry's bin, the controls.
+SEARCH_CONTROLS_LEVELS = 3
+#: Levels above a search result at which those controls are looked for: an icon in the grid of
+#: applications lies nine below them.
+SEARCH_RESULT_LEVELS = 12
+#: Levels above a text field within which the stage, or a dialog holding the field, is found: a text
+#: field in a dialog, such as the run dialog's, is no search, though labels beside it are renamed.
+DIALOG_LEVELS = 16
+#: Milliseconds the search's status label must keep its text before it is spoken: each keystroke
+#: renames it "Searching" and then, once the search has nothing, "No results".
+SEARCH_STATUS_SETTLE_MS = 300
 
 
 def _isStage(obj: NVDAObject) -> bool:
@@ -274,6 +296,67 @@ def _besidePasswordField(label: NVDAObject) -> bool:
 	return False
 
 
+def _searchControlsOf(focus: NVDAObject) -> NVDAObject | None:
+	"""The controls that hold the text field focus and the results of what is typed into it, as the
+	overview's controls hold its search entry and its results, or None if focus is no text field."""
+	if focus.role != controlTypes.Role.EDITABLETEXT or _inDialog(focus):
+		return None
+	controls = focus
+	for _level in range(SEARCH_CONTROLS_LEVELS):
+		controls = controls.parent
+		if controls is None:
+			return None
+	return controls
+
+
+def _inDialog(obj: NVDAObject) -> bool:
+	"""Whether obj lies in a dialog, or so deep that the stage above it was not found."""
+	ancestor = obj
+	for _level in range(DIALOG_LEVELS):
+		ancestor = ancestor.parent
+		if ancestor is None or _isStage(ancestor):
+			return False
+		if ancestor.role == controlTypes.Role.DIALOG:
+			return True
+	return True
+
+
+def _isSearchResultOf(item: NVDAObject, focus: NVDAObject) -> bool:
+	"""Whether item is a result of the search being typed into focus."""
+	controls = _searchControlsOf(focus)
+	return controls is not None and _isDescendantWithin(item, controls, SEARCH_RESULT_LEVELS)
+
+
+def _isSearchStatusOf(label: NVDAObject, focus: NVDAObject) -> bool:
+	"""Whether label is the status the search being typed into focus shows in place of its results: a
+	label in the same controls that lies in no result, as each result's own labels do."""
+	controls = _searchControlsOf(focus)
+	if controls is None:
+		return False
+	ancestor = label
+	for _level in range(SEARCH_RESULT_LEVELS):
+		ancestor = ancestor.parent
+		if ancestor is None or ancestor.role in ITEM_ROLES:
+			return False
+		if ancestor == controls:
+			return True
+	return False
+
+
+def _reportSearchResult(result: NVDAObject) -> None:
+	"""Report result as NVDAObject.event_selection reports a selection the focus controls."""
+	speech.cancelSpeech()
+	if api.setNavigatorObject(result, isFocus=True):
+		result.reportFocus()
+		braille.handler.message(
+			braille.regions.properties.getPropertiesBraille(
+				name=result.name,
+				role=result.role,
+				positionInfo=result.positionInfo,
+			),
+		)
+
+
 def _focusIsInApp(appModule: appModuleHandler.AppModule) -> bool:
 	focus = api.getFocusObject()
 	if focus is None:
@@ -310,6 +393,27 @@ class AppModule(appModuleHandler.AppModule):
 	_pendingChoice: tuple[float, NVDAObject] | None = None
 	#: A label renamed right after an unnamed item was selected before popup focus arrived.
 	_pendingLabel: tuple[float, str, NVDAObject] | None = None
+	#: The timer that speaks the search's status label once its text has settled.
+	_searchStatusTimer = None
+
+	def _cancelSearchStatus(self) -> None:
+		if self._searchStatusTimer is not None:
+			self._searchStatusTimer.Stop()
+			self._searchStatusTimer = None
+
+	def _settleSearchStatus(self, label: NVDAObject) -> None:
+		self._cancelSearchStatus()
+		self._searchStatusTimer = core.callLater(SEARCH_STATUS_SETTLE_MS, self._speakSearchStatus, label)
+
+	def _speakSearchStatus(self, label: NVDAObject) -> None:
+		self._searchStatusTimer = None
+		if not _focusIsInApp(self) or not _isSearchStatusOf(label, api.getFocusObject()):
+			return
+		label.invalidateCache()
+		text = label.name
+		if text and text.strip():
+			speech.cancelSpeech()
+			ui.message(text)
 
 	def _announceChoice(
 		self,
@@ -383,6 +487,10 @@ class AppModule(appModuleHandler.AppModule):
 			and obj is not api.getFocusObject()
 			and not _inCalendar(obj)
 		):
+			if _focusIsInApp(self) and _isSearchResultOf(obj, api.getFocusObject()):
+				self._cancelSearchStatus()
+				_reportSearchResult(obj)
+				return
 			if _inFocusedPopup(obj):
 				if _focusIsInApp(self):
 					self._pendingChoice = None
@@ -401,6 +509,9 @@ class AppModule(appModuleHandler.AppModule):
 		nextHandler()
 
 	def event_nameChange(self, obj, nextHandler):
+		if obj.role in LABEL_ROLES and _focusIsInApp(self) and _isSearchStatusOf(obj, api.getFocusObject()):
+			self._settleSearchStatus(obj)
+			return
 		if obj.role in LABEL_ROLES and obj.name and obj.name.strip():
 			now = time.monotonic()
 			if self._pendingChoice is not None and now - self._pendingChoice[0] < CHOICE_LABEL_SECONDS:
