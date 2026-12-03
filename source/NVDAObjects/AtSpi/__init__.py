@@ -1530,10 +1530,14 @@ class TableRowItem(AtSpi):
 		for column, text in enumerate(cellTexts):
 			if not text:
 				continue
+			header = c.columnHeader(table, column)
+			# An icon column may give its own header as its text whatever it shows, as Evolution's
+			# attachment and flag columns do on every message: that says nothing.
+			if text == header:
+				continue
 			# The first column with text names the row, as a Windows list view's first column does; a
 			# column of check boxes before it has none.
-			header = c.columnHeader(table, column) if withHeaders and texts else ""
-			texts.append(f"{header}: {text}" if header else text)
+			texts.append(f"{header}: {text}" if header and withHeaders and texts else text)
 		return "; ".join(texts)
 
 	def _get_positionInfo(self) -> dict[str, int]:
@@ -1551,8 +1555,9 @@ class TableRowItem(AtSpi):
 		states = super().states
 		rowTable = self._rowTable
 		if rowTable is not None and handler.isETable(rowTable[0]):
-			# Evolution's list never marks a row selected, the one its cursor is on included, so a
-			# selectable row would always be said to be not selected.
+			# Evolution's list never marks a row selected, the one its cursor is on included, though it
+			# calls every row selectable, so each would be said to be not selected.
+			states.discard(State.SELECTABLE)
 			return states
 		# GTK 3 says nothing of a row being selectable; it is, and NVDA leaves the selection of a
 		# selectable item unsaid.

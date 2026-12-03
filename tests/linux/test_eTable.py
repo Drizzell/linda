@@ -36,7 +36,7 @@ class FakeClient:
 	def states(self, node):
 		if node == LIST:
 			return frozenset({"manages-descendants", "showing"})
-		return frozenset({"focusable", "showing", "transient"})
+		return frozenset({"focusable", "selectable", "showing", "transient"})
 
 	def attributes(self, node):
 		return self.listAttributes if node == LIST else {}
@@ -98,6 +98,38 @@ atspiClient.call = fakeCall
 result["cellPosition"] = list(atspiClient.Client.cellPosition(fake, CELL))
 """
 
+
+ROW_TEXT = """
+import NVDAHelper  # noqa: F401
+import config
+import nvwave  # noqa: F401
+import speech  # noqa: F401
+from linuxPlatform.atspi.client import Node
+from NVDAObjects import AtSpi as atspiObjects
+
+TABLE = Node(":1.70", "/table", None)
+HEADERS = ["Status", "Attachment", "Flagged", "From", "Subject"]
+TEXTS = ["Seen", "Attachment", "Flagged", "Lively <hi@lively.fm>", "Get Lucky"]
+
+class FakeClient:
+	def cellAt(self, table, row, column):
+		return Node(":1.70", f"/cell{column}", None)
+	def columnHeader(self, table, column):
+		return HEADERS[column]
+	def name(self, node):
+		return TEXTS[int(node.path.removeprefix("/cell"))]
+	def childCount(self, node):
+		return 0
+
+atspiObjects._client = lambda: FakeClient()
+row = atspiObjects.TableRowItem.__new__(atspiObjects.TableRowItem)
+row.node = Node(":1.70", "/cell3", None)
+result = {}
+config.conf["documentFormatting"]["reportTableHeaders"] = config.configFlags.ReportTableHeaders.COLUMNS
+result["withHeaders"] = row._rowText(TABLE, 0, 3, len(HEADERS))
+config.conf["documentFormatting"]["reportTableHeaders"] = config.configFlags.ReportTableHeaders.OFF
+result["withoutHeaders"] = row._rowText(TABLE, 0, 3, len(HEADERS))
+"""
 
 PREFERENCES = """
 import NVDAHelper  # noqa: F401
@@ -348,3 +380,12 @@ def test_evolutionsListIsReadAsATreeView(tmp_path: Path):
 	assert v["treeViewIsETable"] is False, v
 	# A cell without TableCell finds its row and column through its table.
 	assert v["cellPosition"] == [2, 4], v
+
+
+def test_aColumnThatOnlyNamesItselfIsNotRead(tmp_path: Path):
+	done = harness.runChild(tmp_path, ROW_TEXT, timeout=30)
+	done.assertClean()
+	v = done.value
+	# Evolution's attachment and flag columns say their own names on every message.
+	assert v["withHeaders"] == "Seen; From: Lively <hi@lively.fm>; Subject: Get Lucky", v
+	assert v["withoutHeaders"] == "Seen; Lively <hi@lively.fm>; Get Lucky", v
