@@ -226,8 +226,11 @@ def _watch(source: KeySource) -> None:
 			_findBound()
 			_findLayerBound()
 			layerKeys = frozenset() if watchdog.isAttemptingRecovery else _layerBound[1]
+			keptKeys = (
+				_keptByFocus(focus) if (_captureBound and not watchdog.isAttemptingRecovery) else frozenset()
+			)
 			setBound = getattr(source, "setBoundKeys", None)
-			wantedBound = (_bound[1] if _captureBound else frozenset()) | layerKeys
+			wantedBound = (_bound[1] if _captureBound else frozenset()) | keptKeys | layerKeys
 			if wantedBound != bound and setBound is not None:
 				# Kept apart from a document's keys, whose grabs stay with its window while the focus is
 				# away: these follow the focus to every window.
@@ -368,6 +371,33 @@ def _gestureSignature(interceptor) -> tuple:
 		repr(manager.userGestureMap._map),
 		id(manager.localeGestureMap),
 	)
+
+
+#: The keys each class of focus object keeps from its application, with the signature of the gesture
+#: maps they were found under.
+_keptByClass: dict[type, tuple[object, frozenset[GestureKey]]] = {}
+
+
+def _keptByFocus(focus) -> frozenset[GestureKey]:
+	"""The keys of the focus object's own scripts, for an object that keeps them from its application
+	(keepsGesturesFromApplication), as a control whose own handling of a key goes wrong: like a global
+	plugin's, each waits for NVDA's answer and reaches the application only if NVDA passes it."""
+	if not getattr(focus, "keepsGesturesFromApplication", False):
+		return frozenset()
+	cls = type(focus)
+	known = _keptByClass.get(cls)
+	if known is not None and known[0] == _bound[0]:
+		return known[1]
+	from logHandler import log
+
+	try:
+		keys = _gesturesFor(focus)[0]
+	# An add-on's gesture map may raise anything; the keys are then left to the application.
+	except Exception:  # noqa: BLE001
+		log.debugWarning("Finding the keys the focus keeps from its application", exc_info=True)
+		keys = frozenset()
+	_keptByClass[cls] = (_bound[0], keys)
+	return keys
 
 
 def _findBound() -> None:

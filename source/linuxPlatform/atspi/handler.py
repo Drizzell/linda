@@ -608,8 +608,75 @@ _QT_MENU_ROLES = frozenset({"menu item", "check menu item", "radio menu item", "
 _CHROMIUM_DOCUMENT_ROLES = frozenset({"document web", "document frame"})
 
 
+#: The object last found holding the focus in each Evolution window, by the window's node key.
+_lastFocusIn: dict[tuple[str, str], Node] = {}
+#: Levels looked up from the focus for Evolution's message list, and down from each: the canvas that
+#: has the keyboard as the main window comes back is five up and three down from it.
+_ETABLE_NEAR_UP = 6
+_ETABLE_NEAR_DOWN = 4
+_ETABLE_NEAR_WIDTH = 6
+#: The e-table found near each node, by node key; None where there is none.
+_eTablesNear: dict[tuple[str, str], Node | None] = {}
+
+
+#: Whether each application, by bus name, is Evolution: asked of every focus event.
+_evolutionBuses: dict[str, bool] = {}
+
+
+def _isEvolution(node: Node) -> bool:
+	known = _evolutionBuses.get(node.busName)
+	if known is None:
+		from linuxPlatform import processes
+
+		known = processes.getAppName(processIDOf(node)) == "evolution"
+		if len(_evolutionBuses) > MAX_QUEUED:
+			_evolutionBuses.clear()
+		_evolutionBuses[node.busName] = known
+	return known
+
+
 def _focusIn(window: Node) -> Node | None:
 	"""The focus inside window, if it can be read.
+
+	In Evolution the search walks the message list's rows, a quarter of a second in a large mailbox, so
+	the object that last held the focus in the window is asked first, and a window that is not active,
+	where nothing has the focus yet, is not searched: its activation asks again.
+
+	:raise AppHung: Its application does not answer, so the focus is not known yet.
+	"""
+	if not _isEvolution(window):
+		return _searchFocusIn(window)
+	c = client()
+	known = _lastFocusIn.get(window.key)
+	try:
+		if known is not None and "focused" in c.states(known):
+			return activeDescendant(known) or known
+		if "active" not in c.states(window):
+			return None
+	except AppHung:
+		raise
+	except NodeGone:
+		return None
+	found = _searchFocusIn(window)
+	holder = found
+	try:
+		for _ in range(4):
+			if holder is None or "focused" in c.states(holder):
+				break
+			holder = c.parent(holder)
+		else:
+			holder = None
+	except NodeGone:
+		holder = None
+	if holder is not None:
+		if len(_lastFocusIn) > MAX_QUEUED:
+			_lastFocusIn.clear()
+		_lastFocusIn[window.key] = holder
+	return found
+
+
+def _searchFocusIn(window: Node) -> Node | None:
+	"""The focus inside window, found by searching it.
 
 	:raise AppHung: Its application does not answer, so the focus is not known yet.
 	"""
@@ -1074,8 +1141,96 @@ def _trackWindow(event) -> None:
 		wineArbitrator.onAtspiNativeWindowDeactivated(processIDOf(source))
 
 
+#: Whether a node is a list of Evolution's own e-table widget, by node key.
+_eTables: dict[tuple[str, str], bool] = {}
+
+
+def isETable(node: Node) -> bool:
+	"""Whether node is a list of Evolution's own e-table widget, its message list among them, rather
+	than a GTK 3 tree view: a table that manages its rows but names no toolkit. It never carries the
+	focused state, which the canvas around it keeps, its cells have no TableCell interface, and none of
+	its rows is ever selected."""
+	known = _eTables.get(node.key)
+	if known is not None:
+		return known
+	from linuxPlatform import processes
+
+	c = client()
+	result = (
+		c.role(node) in ("table", "tree table")
+		and processes.getAppName(processIDOf(node)) == "evolution"
+		and "manages-descendants" in c.states(node)
+		and "toolkit" not in c.attributes(node)
+		and "Table" in c.interfaces(node)
+	)
+	if len(_eTables) > MAX_QUEUED:
+		_eTables.clear()
+	_eTables[node.key] = result
+	return result
+
+
+def _eTableNear(node: Node) -> Node | None:
+	"""Evolution's e-table list close to node, the canvas or panel around it."""
+	if node.key in _eTablesNear:
+		return _eTablesNear[node.key]
+	from NVDAObjects.AtSpi import childNodes
+
+	c = client()
+	found = None
+	ancestor: Node | None = node
+	for _ in range(_ETABLE_NEAR_UP):
+		if ancestor is None:
+			break
+		frontier = [ancestor]
+		for _depth in range(_ETABLE_NEAR_DOWN):
+			found = next((candidate for candidate in frontier if isETable(candidate)), None)
+			if found is not None:
+				break
+			frontier = [
+				child for candidate in frontier for child in childNodes(candidate, limit=_ETABLE_NEAR_WIDTH)
+			]
+		if found is not None:
+			break
+		ancestor = c.parent(ancestor)
+	if len(_eTablesNear) > MAX_QUEUED:
+		_eTablesNear.clear()
+	_eTablesNear[node.key] = found
+	return found
+
+
+def _eTableCursorRow(node: Node) -> Node:
+	"""For the focus on a canvas or panel around Evolution's message list, which has the keyboard as its
+	window comes back, the selected message's row, read as the list's own focus is; otherwise node."""
+	c = client()
+	try:
+		table = _eTableNear(node)
+		if table is None:
+			return node
+		rows = c.selectedRows(table)
+		cell = c.cellAt(table, rows[0], 0) if rows else None
+	except NodeGone:
+		return node
+	return cell or node
+
+
 def _focusCandidate(event) -> Node | None:
 	"""The node a focus event would give the focus to, if it still holds."""
+	node = _rawFocusCandidate(event)
+	if node is None:
+		return None
+	try:
+		# Asked first, as every focus event comes here: only a canvas or a panel can be the one around
+		# Evolution's message list.
+		around = client().role(node) in ("layered pane", "panel")
+	except NodeGone:
+		return node
+	if around and _isEvolution(node):
+		return _eTableCursorRow(node)
+	return node
+
+
+def _rawFocusCandidate(event) -> Node | None:
+	"""The node a focus event would give the focus to, if it still holds, as its toolkit says."""
 	eventType, source, _detail1, _detail2, anyData = event
 	c = client()
 	if eventType == "window:activate":
@@ -1083,7 +1238,14 @@ def _focusCandidate(event) -> Node | None:
 	if eventType == LEGACY_FOCUS_EVENT and c.toolkit(source).lower() == GECKO_TOOLKIT:
 		return _geckoMenuStart(source)
 	if eventType == "object:active-descendant-changed":
-		if not isinstance(anyData, Node) or "focused" not in c.states(source):
+		if not isinstance(anyData, Node):
+			return None
+		if isETable(source):
+			# Evolution's list says its cursor moved without ever having the focus, and makes its cells
+			# anew for each question, so neither state rules out an event left by keys typed earlier;
+			# its application holds the active window, checked before this.
+			return anyData
+		if "focused" not in c.states(source):
 			return None
 		if c.toolkit(source) == "gtk" and "focused" not in c.states(anyData):
 			# A GTK 3 tree view's cell keeps the focused state while it is current; one without it was

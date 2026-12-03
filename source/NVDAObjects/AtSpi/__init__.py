@@ -226,7 +226,8 @@ def _gtkRowTableColumns(node: Node, tableRole: str, states: frozenset[str]) -> i
 	try:
 		# Native GTK 3 GtkTreeView inherits from GtkWidgetAccessible and sets toolkit=gtk as an
 		# object attribute; custom ATK tables such as LibreOffice's AtkObjectWrapper do not.
-		if c.attributes(node).get("toolkit") != GTK3:
+		if c.attributes(node).get("toolkit") != GTK3 and not handler.isETable(node):
+			# Evolution's lists, its own e-table widget, are read as a GTK 3 tree view is.
 			return None
 		if _ancestorDocumentRole(node) is not None:
 			return None
@@ -238,6 +239,60 @@ def _gtkRowTableColumns(node: Node, tableRole: str, states: frozenset[str]) -> i
 	if columns > GTK_ROW_TABLE_COLUMN_LIMIT:
 		return None
 	return columns
+
+
+#: Controls looked through for the first one of an Evolution Preferences page; a page has a few dozen.
+PREFERENCES_PAGE_SEARCH_LIMIT = 400
+#: Containers that take the keyboard in GTK 3 but are no control to land on.
+_FOCUSABLE_CONTAINER_ROLES = frozenset({"scroll pane", "viewport", "panel", "filler", "scroll bar"})
+
+
+def _evolutionPreferencesPage(node: Node) -> Node | None:
+	"""For a section of the list on the left of Evolution's Preferences window, the page beside it.
+
+	The list item is in a list box in a viewport in a scroll pane, whose only sibling holds the pages.
+	"""
+	c = _client()
+	try:
+		listBox = c.parent(node)
+		if listBox is None or c.role(listBox) != "list box":
+			return None
+		viewport = c.parent(listBox)
+		scrollPane = c.parent(viewport) if viewport is not None else None
+		if scrollPane is None or c.role(scrollPane) != "scroll pane":
+			return None
+		container = c.parent(scrollPane)
+		if container is None or c.childCount(container) != 2:
+			return None
+		from linuxPlatform import processes
+
+		if processes.getAppName(handler.processIDOf(node)) != "evolution":
+			return None
+		page = next((child for child in childNodes(container) if child != scrollPane), None)
+		return page if page is not None and c.role(page) == "panel" else None
+	except NodeGone:
+		return None
+
+
+def _firstControlIn(node: Node) -> Node | None:
+	"""The first control in node, depth first, that takes the keyboard."""
+	c = _client()
+	seen = 0
+	stack = [node]
+	while stack and seen < PREFERENCES_PAGE_SEARCH_LIMIT:
+		current = stack.pop()
+		seen += 1
+		states = c.states(current)
+		if "showing" not in states:
+			continue
+		if (
+			current != node
+			and {"focusable", "sensitive"} <= states
+			and c.role(current) not in _FOCUSABLE_CONTAINER_ROLES
+		):
+			return current
+		stack.extend(reversed(childNodes(current, states)))
+	return None
 
 
 def _descendantText(node: Node) -> str:
@@ -353,6 +408,8 @@ class AtSpi(NVDAObject):
 			clsList.append(TableRowItem)
 		elif role == Role.LISTITEM and self.atspiRole == "icon":
 			clsList.append(IconItem)
+		elif role == Role.LISTITEM and self.atspiRole == "list item" and _evolutionPreferencesPage(self.node):
+			clsList.append(EvolutionPreferencesSection)
 		elif role == Role.TABLECELL:
 			if self._isSpreadsheetCell:
 				clsList.append(SpreadsheetCell)
@@ -1485,6 +1542,11 @@ class TableRowItem(AtSpi):
 
 	def _get_states(self) -> set[State]:
 		states = super().states
+		rowTable = self._rowTable
+		if rowTable is not None and handler.isETable(rowTable[0]):
+			# Evolution's list never marks a row selected, the one its cursor is on included, so a
+			# selectable row would always be said to be not selected.
+			return states
 		# GTK 3 says nothing of a row being selectable; it is, and NVDA leaves the selection of a
 		# selectable item unsaid.
 		states.add(State.SELECTABLE)
@@ -1728,3 +1790,27 @@ class Desktop(AtSpi):
 
 		width, height = wx.GetDisplaySize()
 		return RectLTWH(0, 0, width, height)
+
+
+class EvolutionPreferencesSection(AtSpi):
+	"""A section in the list on the left of Evolution's Preferences window.
+
+	GTK 3's list box moves Tab from row to row, and selecting a row switches the page, so tabbing walked
+	every section and always landed on the last one's page. Tab and Shift+Tab here go to the current
+	section's page instead, kept from Evolution as a global plugin's keys are.
+	"""
+
+	keepsGesturesFromApplication = True
+
+	def script_toPage(self, gesture) -> None:
+		c = _client()
+		try:
+			page = _evolutionPreferencesPage(self.node)
+			target = _firstControlIn(page) if page is not None else None
+			if target is not None and c.grabFocus(target):
+				return
+		except NodeGone:
+			pass
+		gesture.send()
+
+	__gestures: ClassVar[dict[str, str]] = {"kb:tab": "toPage", "kb:shift+tab": "toPage"}
