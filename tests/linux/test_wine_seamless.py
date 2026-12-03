@@ -3009,3 +3009,107 @@ def test_nvdaSentinelWindowTracksHostLifecycle(
 			hostProc.kill()
 			hostProc.wait(timeout=5.0)
 		_killWineserver(prefix)
+
+
+def test_serviceModeExposesSentinelWindowOnInteractiveDesktop(
+	tmp_path: Path,
+	seamlessApps: SeamlessApps,
+) -> None:
+	"""linda_ncalrpc_host --service spawns its sentinel on WinSta0\\Default even when the service
+	runs on a non-interactive service window station (Type=0x10, as under Proton 11.0 services.exe),
+	and still lets wineserver -w exit cleanly once user apps exit (issue #107)."""
+	prefix = tmp_path / "svc-sentinel-pfx"
+	d = tmp_path / "svc-sentinel-run"
+	d.mkdir()
+	statusPath = d / "status.json"
+	hooks = _prepareHooksDir(d / "hooks")
+
+	rSetup = _runCli(["--setup-wine", str(prefix), "--json"], env=WINE_ENV_DEFAULTS)
+	assert rSetup.returncode == 0, rSetup.stderr
+
+	wineEnv = {**os.environ, **WINE_ENV_DEFAULTS, "WINEPREFIX": str(prefix)}
+	# Force Type=0x10 (non-interactive service) to ensure services.exe places the service process
+	# on __wineservice_winstation instead of WinSta0, matching Proton 11.0's service environment.
+	rReg = subprocess.run(
+		[
+			"wine",
+			"reg",
+			"add",
+			r"HKLM\System\CurrentControlSet\Services\LindaNcalrpcHost",
+			"/v",
+			"Type",
+			"/t",
+			"REG_DWORD",
+			"/d",
+			"16",
+			"/f",
+		],
+		env=wineEnv,
+		stdin=subprocess.DEVNULL,
+		stdout=subprocess.DEVNULL,
+		stderr=subprocess.DEVNULL,
+		timeout=30.0,
+		check=False,
+	)
+	assert rReg.returncode == 0, f"reg add failed with rc={rReg.returncode}"
+	_killWineserver(prefix)
+
+	probeOut = d / "svc-sentinel-probe.txt"
+	with _desktopSession(d) as desktop:
+		nvda = desktop.startNVDA(
+			SESSION_CONFIG,
+			env={
+				"LINDA_WINE_DISABLE_DISCOVERY": "1",
+				"LINDA_TEST_HOOKS_DIR": str(hooks),
+				"LINDA_SEAMLESS_STATUS": str(statusPath),
+			},
+		)
+		uiProc: subprocess.Popen | None = None
+		try:
+			_waitForBridgeSession(statusPath, minCount=0, timeout=15.0)
+			# Start an interactive Wine app so services.exe starts LindaNcalrpcHost --service
+			# and keeps the prefix alive while we probe WinSta0\Default.
+			uiProc = subprocess.Popen(
+				["wine", str(seamlessApps.win32_64)],
+				env=wineEnv,
+				stdin=subprocess.DEVNULL,
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.DEVNULL,
+			)
+			deadline = time.monotonic() + 30.0
+			seen = ""
+			while time.monotonic() < deadline:
+				probeOut.unlink(missing_ok=True)
+				subprocess.run(
+					["wine", str(seamlessApps.sentinel_32), str(probeOut)],
+					env=wineEnv,
+					stdin=subprocess.DEVNULL,
+					stdout=subprocess.DEVNULL,
+					stderr=subprocess.DEVNULL,
+					timeout=20.0,
+					check=False,
+				)
+				if probeOut.is_file():
+					seen = probeOut.read_text(encoding="utf-8", errors="replace").strip()
+					if seen == "hwnd=1 sr=1":
+						break
+				time.sleep(0.3)
+			assert seen == "hwnd=1 sr=1", f"32-bit probe on WinSta0\\Default saw {seen!r}"
+
+			_stopProc(uiProc)
+			uiProc = None
+			ws = subprocess.run(
+				["wineserver", "-w"],
+				env=wineEnv,
+				stdin=subprocess.DEVNULL,
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.DEVNULL,
+				timeout=20.0,
+				check=False,
+			)
+			assert ws.returncode == 0, f"wineserver -w hung or failed: rc={ws.returncode}"
+		finally:
+			_stopProc(uiProc)
+			_killWineserver(prefix)
+			desktop.close()
+			nvda.assertClean()
