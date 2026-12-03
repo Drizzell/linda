@@ -395,6 +395,10 @@ class Client:
 			raise NodeGone(node.path)
 		return Atspi.role_get_name(role) or ""
 
+	def localizedRoleName(self, node: Node) -> str:
+		"""The toolkit's localized role name, carrying custom role descriptions on extended roles."""
+		return call(node, Atspi.Accessible.get_localized_role_name) or ""
+
 	def name(self, node: Node) -> str:
 		return call(node, Atspi.Accessible.get_name) or ""
 

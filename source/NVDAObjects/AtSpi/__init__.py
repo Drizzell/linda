@@ -726,6 +726,13 @@ class AtSpi(NVDAObject):
 		return (parent, tableRole, columns)
 
 	def _get_roleText(self) -> str | None:
+		if self.atspiRole == "extended":
+			try:
+				localized = _client().localizedRoleName(self.node).strip()
+			except NodeGone:
+				localized = ""
+			if localized and localized.lower() != "extended":
+				return localized
 		if self.role == Role.UNKNOWN and self.atspiRole not in ("unknown", "invalid"):
 			return self.atspiRole
 		return super().roleText

@@ -775,3 +775,66 @@ result = {
 	assert value["queued"] == [["gainFocus", "/org/gnome/Zenity/a11y/entry"]]
 	assert value["x11ScanPath"] == "/org/gnome/Zenity/a11y/dialog"
 	assert value["boundedAttempts"] == value["maxRetries"]
+
+
+def test_extendedRoleUsesLocalizedRoleName(tmp_path: Path):
+	"""AccessKit nodes with AT-SPI role 'extended' report their localized role name as roleText (issue #115)."""
+	value = _run(
+		tmp_path,
+		r"""
+import NVDAObjects.AtSpi as atspiMod
+from linuxPlatform.atspi import handler
+from linuxPlatform.atspi.client import Node, NodeGone
+
+nodeCustom = Node(":1.70", "/accesskit/knob", None)
+nodeEmpty = Node(":1.70", "/accesskit/empty", None)
+nodeGone = Node(":1.70", "/accesskit/gone", None)
+
+class FakeClient:
+	def role(self, node):
+		return "extended"
+
+	def localizedRoleName(self, node):
+		if node == nodeCustom:
+			return "rotary knob"
+		if node == nodeGone:
+			raise NodeGone(node.path)
+		return "extended"
+
+	def states(self, node):
+		return frozenset()
+
+	def attributes(self, node):
+		return {}
+
+	def interfaces(self, node):
+		return frozenset()
+
+	def parent(self, node):
+		return None
+
+	def toolkit(self, node):
+		return ""
+
+	def processID(self, node):
+		return 9999
+
+fakeClient = FakeClient()
+atspiMod._client = lambda: fakeClient
+handler.client = lambda: fakeClient
+handler._processIDs[":1.70"] = 9999
+
+objCustom = atspiMod.AtSpi(node=nodeCustom)
+objEmpty = atspiMod.AtSpi(node=nodeEmpty)
+objGone = atspiMod.AtSpi(node=nodeGone)
+
+result = {
+	"custom": objCustom.roleText,
+	"empty": objEmpty.roleText,
+	"gone": objGone.roleText,
+}
+""",
+	)
+	assert value["custom"] == "rotary knob"
+	assert value["empty"] == "extended"
+	assert value["gone"] == "extended"
