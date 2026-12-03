@@ -765,6 +765,34 @@ class VirtualBuffer(browseMode.BrowseModeDocumentTreeInterceptor):
 			offset = startOffset
 
 	def _getTableCellAt(self, tableID, startPos, row, column):
+		if startPos is not None:
+			# Fast path when startPos is already inside the requested cell (e.g. Edge of Table recovery).
+			try:
+				return next(
+					self._iterTableCells(tableID, startPos=startPos, direction="up", row=row, column=column),
+				)
+			except StopIteration:
+				pass
+			try:
+				cur = self._getTableCellCoords(startPos)
+			except LookupError:
+				cur = None
+			if cur is not None and cur.tableID == tableID:
+				preferredDir = "next" if (row, column) > (cur.row, cur.col) else "previous"
+				for direction in (preferredDir, "previous" if preferredDir == "next" else "next"):
+					try:
+						return next(
+							self._iterTableCells(
+								tableID,
+								startPos=startPos,
+								direction=direction,
+								row=row,
+								column=column,
+							),
+						)
+					except StopIteration:
+						continue
+				raise LookupError
 		try:
 			return next(self._iterTableCells(tableID, row=row, column=column))
 		except StopIteration:
@@ -800,28 +828,49 @@ class VirtualBuffer(browseMode.BrowseModeDocumentTreeInterceptor):
 		except LookupError:
 			pass
 
-		# Cells are grouped by row, so in most cases, we simply need to search in the right direction.
-		for info in self._iterTableCells(tableID, direction=movement, startPos=startPos):
-			cell = self._getTableCellCoords(info)
-			if cell.row <= destRow < (cell.row + cell.rowSpan) and cell.col <= destCol < (
-				cell.col + cell.colSpan
-			):
-				return info
-			elif cell.row > destRow and movement == "next":
-				# Optimisation: We've gone forward past destRow, so we know we won't find the cell.
-				# We can't reverse this logic when moving backwards because there might be a prior cell on an earlier row which spans multiple rows.
-				break
+		# No cell starts at (destRow, destCol), so any covering cell must either start on destRow
+		# with table-columnsspanned, or start on an earlier row with table-rowsspanned.
+		# Filtering to spanning cells avoids scanning every preceding cell in large tables (issue #113).
+		tableIdStr = str(tableID)
+		if axis == "row" or movement == "previous":
+			colSpanAttrs = {
+				"table-id": [tableIdStr],
+				"table-rownumber": [str(destRow)],
+				"table-columnsspanned": [VBufStorage_findMatch_notEmpty],
+			}
+			for direction in (movement, "previous" if movement == "next" else "next"):
+				for item in self._iterNodesByAttribs(colSpanAttrs, direction=direction, pos=startPos):
+					info = item.textInfo
+					cell = self._getTableCellCoords(info)
+					if cell.row <= destRow < (cell.row + cell.rowSpan) and cell.col <= destCol < (
+						cell.col + cell.colSpan
+					):
+						return info
 
-		if axis == "column" and movement == "next":
-			# We're moving forward by column.
-			# In this case, there might be a cell on an earlier row which spans multiple rows.
-			# Therefore, try searching backwards.
-			for info in self._iterTableCells(tableID, direction="previous", startPos=startPos):
+		rowSpanAttrs = {
+			"table-id": [tableIdStr],
+			"table-rowsspanned": [VBufStorage_findMatch_notEmpty],
+		}
+		if movement == "next" and axis == "row":
+			# Jumping forward across multiple rows (e.g. past a rowSpan or empty row) may encounter a
+			# spanning cell starting on an intermediate row after startPos.
+			for item in self._iterNodesByAttribs(rowSpanAttrs, direction="next", pos=startPos):
+				info = item.textInfo
 				cell = self._getTableCellCoords(info)
 				if cell.row <= destRow < (cell.row + cell.rowSpan) and cell.col <= destCol < (
 					cell.col + cell.colSpan
 				):
 					return info
+				if cell.row >= destRow:
+					break
+
+		for item in self._iterNodesByAttribs(rowSpanAttrs, direction="previous", pos=startPos):
+			info = item.textInfo
+			cell = self._getTableCellCoords(info)
+			if cell.row <= destRow < (cell.row + cell.rowSpan) and cell.col <= destCol < (
+				cell.col + cell.colSpan
+			):
+				return info
 
 		return None
 
@@ -839,6 +888,10 @@ class VirtualBuffer(browseMode.BrowseModeDocumentTreeInterceptor):
 			cell.rowSpan,
 			cell.colSpan,
 		)
+		try:
+			nRows, nCols = self._getTableDimensions(startPos)
+		except LookupError:
+			nRows = nCols = 0
 		# Determine destination row and column.
 		destRow = origRow
 		destCol = origCol
@@ -854,6 +907,9 @@ class VirtualBuffer(browseMode.BrowseModeDocumentTreeInterceptor):
 			limit -= 1
 			if destCol < 1 or destRow < 1:
 				# Optimisation: We're definitely at the edge of the column or row.
+				raise LookupError
+			if (nRows > 0 and destRow > nRows) or (nCols > 0 and destCol > nCols):
+				# Optimisation: Past the reported table bounds, so no cell exists here (issue #113).
 				raise LookupError
 			info = self._findTableCellCovering(tableID, startPos, destRow, destCol, movement, axis)
 			if info is not None:
