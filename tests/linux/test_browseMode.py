@@ -422,6 +422,46 @@ def test_dialogOverThePageIsReadInBrowseMode(desktop: DesktopSession):
 	quit(desktop, nvda)
 
 
+def test_unfocusedWebDialogDoesNotStealFocusOnLoadOrReload(desktop: DesktopSession, tmp_path: Path):
+	"""Firefox fires window:activate on an in-page ARIA <div role='dialog'> even when focus never
+	enters it (GitHub #119); focus must stay in the outer document on initial load and after reload."""
+	page = tmp_path / "unfocusedDialog.html"
+	page.write_text(
+		"""<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Unfocused dialog page</title></head>
+<body>
+<p>This webpage contains a dialog</p>
+<div role="dialog">
+	<h2>Inside dialog heading</h2>
+	<ul><li>First</li><li>Second</li></ul>
+</div>
+</body>
+</html>
+""",
+		encoding="utf-8",
+	)
+	nvda = startFirst(desktop)
+	webSession.startFirefox(desktop, str(page))
+	expect(desktop, "Unfocused dialog page", "This webpage contains a dialog", since=0, timeout=BUFFER_BOUND)
+	time.sleep(SETTLE)
+	assert not any("Inside dialog heading" in text for text in desktop.spokenSince(0)), desktop.spokenSince(0)
+	for _ in range(2):
+		mark = desktop.mark()
+		desktop.press("ctrl+r")
+		expect(
+			desktop,
+			"Unfocused dialog page",
+			"This webpage contains a dialog",
+			since=mark,
+			timeout=BUFFER_BOUND,
+		)
+		time.sleep(SETTLE)
+		spoken = desktop.spokenSince(mark)
+		assert not any("Inside dialog heading" in text for text in spoken), spoken
+	quit(desktop, nvda)
+
+
 def test_pageThatChanges(desktop: DesktopSession, tmp_path: Path):
 	nvda = browse(
 		desktop,

@@ -1902,10 +1902,33 @@ def _noteTopLevel(key: tuple[str, str], topLevel: bool) -> None:
 	_topLevels[key] = topLevel
 
 
+def _isNonTopLevelWindow(node: Node) -> bool:
+	"""Whether node has a known parent that is not a top-level window container — e.g. Firefox firing
+	window:activate / window:deactivate on an in-page ARIA <div role="dialog"> inside a web document."""
+	if node == _foreground:
+		return False
+	topLevel = _topLevels.get(node.key)
+	if topLevel is not None:
+		return not topLevel
+	c = client()
+	try:
+		parent = c.parent(node)
+		if parent is None:
+			return False
+		topLevel = _isTopLevelUnderParent(c, node, parent)
+	except NodeGone:
+		return False
+	_noteTopLevel(node.key, topLevel)
+	return not topLevel
+
+
 def _asWindowEvent(event) -> tuple | None:
 	"""event, or for a change of a top-level's active state the window event it stands for, or None for
-	a change of any other object's: Caja's tree view marks its current cell active."""
+	a change of any other object's: Caja's tree view marks its current cell active, and Firefox emits
+	window:activate on in-page ARIA role="dialog" elements inside web documents."""
 	eventType, source, detail1, detail2, anyData = event
+	if eventType in WINDOW_ACTIVATION_EVENTS:
+		return None if _isNonTopLevelWindow(source) else event
 	if eventType != "object:state-changed:active":
 		return event
 	if not _isTopLevel(source):
