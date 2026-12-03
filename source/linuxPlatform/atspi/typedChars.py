@@ -213,6 +213,17 @@ def _fallbackEcho(key) -> None:
 	)
 
 
+def noteEchoedKey(key) -> None:
+	"""Record that another path echoed the character typed by the key going down at key.time.
+
+	The Wine hook echoes a typed character as the key goes down, before the fallback's wait for an
+	AT-SPI insert: without this the fallback echoes the same character a second time.
+	"""
+	global _echoedKey
+	_echoedKey = key
+	_echoedKeyTimes.append(key.time)
+
+
 inputCore.decide_handleRawKey.register(_noteTypingKey)
 
 

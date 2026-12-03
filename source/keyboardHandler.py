@@ -270,6 +270,11 @@ def internal_keyDownEvent(vkCode: int, scanCode: int, extended: bool, injected: 
 			if ev is not None and ev.typing and ev.text:
 				for ch in ev.text:
 					eventHandler.queueEvent("typedCharacter", focus, ch=ch)
+				# The typed-character fallback waits for an AT-SPI insert no Wine object sends; without
+				# claiming the key it echoes the same character a second time.
+				from linuxPlatform.atspi.typedChars import noteEchoedKey
+
+				noteEchoedKey(ev)
 	return True
 
 
