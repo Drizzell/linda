@@ -4,6 +4,7 @@
 #include <tlhelp32.h>
 #include <uiautomation.h>
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -542,6 +543,95 @@ static void patch_iat_entry(IMAGE_THUNK_DATA *thunk, void *replacement) {
 	}
 }
 
+static bool rva_in_image(uint64_t rva, size_t len, size_t img_size) {
+	return rva <= (uint64_t)img_size && len <= img_size - (size_t)rva;
+}
+
+static bool cstr_in_image(const uint8_t *base, uint64_t rva, size_t img_size, const char **out_str) {
+	if (rva >= (uint64_t)img_size) {
+		return false;
+	}
+	const char *s = (const char *)(base + (size_t)rva);
+	if (!memchr(s, '\0', img_size - (size_t)rva)) {
+		return false;
+	}
+	*out_str = s;
+	return true;
+}
+
+static void patch_iat_without_oft(
+	const uint8_t *base,
+	size_t img_size,
+	IMAGE_THUNK_DATA *ft,
+	bool is_uia,
+	bool is_k32,
+	HMODULE kbase_mod
+) {
+	pfn_GetProcAddress gpa = g_orig_GetProcAddress ? g_orig_GetProcAddress : GetProcAddress;
+	ULONG_PTR kb_gpa = 0, kb_lla = 0, kb_llw = 0, kb_llea = 0, kb_llew = 0;
+	if (is_k32 && kbase_mod) {
+		kb_gpa = (ULONG_PTR)(void *)gpa(kbase_mod, "GetProcAddress");
+		kb_lla = (ULONG_PTR)(void *)gpa(kbase_mod, "LoadLibraryA");
+		kb_llw = (ULONG_PTR)(void *)gpa(kbase_mod, "LoadLibraryW");
+		kb_llea = (ULONG_PTR)(void *)gpa(kbase_mod, "LoadLibraryExA");
+		kb_llew = (ULONG_PTR)(void *)gpa(kbase_mod, "LoadLibraryExW");
+	}
+	for (; rva_in_image((uint64_t)((const uint8_t *)ft - base), sizeof(IMAGE_THUNK_DATA), img_size) &&
+		   ft->u1.Function;
+		 ++ft) {
+		ULONG_PTR cur = ft->u1.Function;
+		if (is_uia) {
+			if (g_orig_UiaReturnRawElementProvider &&
+				cur == (ULONG_PTR)(void *)g_orig_UiaReturnRawElementProvider &&
+				cur != (ULONG_PTR)(void *)My_UiaReturnRawElementProvider) {
+				patch_iat_entry(ft, (void *)My_UiaReturnRawElementProvider);
+			} else if (g_orig_UiaRaiseAutomationEvent &&
+					   cur == (ULONG_PTR)(void *)g_orig_UiaRaiseAutomationEvent &&
+					   cur != (ULONG_PTR)(void *)My_UiaRaiseAutomationEvent) {
+				patch_iat_entry(ft, (void *)My_UiaRaiseAutomationEvent);
+			} else if (g_orig_UiaRaiseAutomationPropertyChangedEvent &&
+					   cur == (ULONG_PTR)(void *)g_orig_UiaRaiseAutomationPropertyChangedEvent &&
+					   cur != (ULONG_PTR)(void *)My_UiaRaiseAutomationPropertyChangedEvent) {
+				patch_iat_entry(ft, (void *)My_UiaRaiseAutomationPropertyChangedEvent);
+			} else if (g_orig_UiaRaiseStructureChangedEvent &&
+					   cur == (ULONG_PTR)(void *)g_orig_UiaRaiseStructureChangedEvent &&
+					   cur != (ULONG_PTR)(void *)My_UiaRaiseStructureChangedEvent) {
+				patch_iat_entry(ft, (void *)My_UiaRaiseStructureChangedEvent);
+			} else if (g_orig_UiaRaiseNotificationEvent &&
+					   cur == (ULONG_PTR)(void *)g_orig_UiaRaiseNotificationEvent &&
+					   cur != (ULONG_PTR)(void *)My_UiaRaiseNotificationEvent) {
+				patch_iat_entry(ft, (void *)My_UiaRaiseNotificationEvent);
+			} else if (g_orig_UiaClientsAreListening &&
+					   cur == (ULONG_PTR)(void *)g_orig_UiaClientsAreListening &&
+					   cur != (ULONG_PTR)(void *)My_UiaClientsAreListening) {
+				patch_iat_entry(ft, (void *)My_UiaClientsAreListening);
+			}
+		} else if (is_k32) {
+			if (((g_orig_GetProcAddress && cur == (ULONG_PTR)(void *)g_orig_GetProcAddress) ||
+				 (kb_gpa && cur == kb_gpa)) &&
+				cur != (ULONG_PTR)(void *)My_GetProcAddress) {
+				patch_iat_entry(ft, (void *)My_GetProcAddress);
+			} else if (((g_orig_LoadLibraryA && cur == (ULONG_PTR)(void *)g_orig_LoadLibraryA) ||
+						(kb_lla && cur == kb_lla)) &&
+					   cur != (ULONG_PTR)(void *)My_LoadLibraryA) {
+				patch_iat_entry(ft, (void *)My_LoadLibraryA);
+			} else if (((g_orig_LoadLibraryW && cur == (ULONG_PTR)(void *)g_orig_LoadLibraryW) ||
+						(kb_llw && cur == kb_llw)) &&
+					   cur != (ULONG_PTR)(void *)My_LoadLibraryW) {
+				patch_iat_entry(ft, (void *)My_LoadLibraryW);
+			} else if (((g_orig_LoadLibraryExA && cur == (ULONG_PTR)(void *)g_orig_LoadLibraryExA) ||
+						(kb_llea && cur == kb_llea)) &&
+					   cur != (ULONG_PTR)(void *)My_LoadLibraryExA) {
+				patch_iat_entry(ft, (void *)My_LoadLibraryExA);
+			} else if (((g_orig_LoadLibraryExW && cur == (ULONG_PTR)(void *)g_orig_LoadLibraryExW) ||
+						(kb_llew && cur == kb_llew)) &&
+					   cur != (ULONG_PTR)(void *)My_LoadLibraryExW) {
+				patch_iat_entry(ft, (void *)My_LoadLibraryExW);
+			}
+		}
+	}
+}
+
 static void patch_module_iat(
 	HMODULE mod,
 	HMODULE uia_mod,
@@ -561,16 +651,27 @@ static void patch_module_iat(
 	}
 	IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
 	if (nt->Signature != IMAGE_NT_SIGNATURE ||
+		nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC ||
 		nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT) {
 		return;
 	}
+	size_t img_size = (size_t)nt->OptionalHeader.SizeOfImage;
+	if (img_size < (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS)) {
+		return;
+	}
 	IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-	if (!dir.VirtualAddress || !dir.Size) {
+	if (!dir.VirtualAddress || !dir.Size ||
+		!rva_in_image(dir.VirtualAddress, sizeof(IMAGE_IMPORT_DESCRIPTOR), img_size)) {
 		return;
 	}
 	IMAGE_IMPORT_DESCRIPTOR *imp = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir.VirtualAddress);
-	for (; imp->Name; ++imp) {
-		const char *dll_name = (const char *)(base + imp->Name);
+	for (; rva_in_image((uint64_t)((const uint8_t *)imp - base), sizeof(IMAGE_IMPORT_DESCRIPTOR), img_size) &&
+		   imp->Name;
+		 ++imp) {
+		const char *dll_name = NULL;
+		if (!cstr_in_image(base, imp->Name, img_size, &dll_name)) {
+			continue;
+		}
 		bool is_uia = (uia_mod != NULL) && (_stricmp(dll_name, "uiautomationcore.dll") == 0);
 		bool is_k32 = (_stricmp(dll_name, "kernel32.dll") == 0 ||
 					   _stricmp(dll_name, "kernelbase.dll") == 0 ||
@@ -578,16 +679,33 @@ static void patch_module_iat(
 		if (!is_uia && !is_k32) {
 			continue;
 		}
-		IMAGE_THUNK_DATA *oft = imp->OriginalFirstThunk
-			? (IMAGE_THUNK_DATA *)(base + imp->OriginalFirstThunk)
-			: (IMAGE_THUNK_DATA *)(base + imp->FirstThunk);
+		if (!imp->FirstThunk || !rva_in_image(imp->FirstThunk, sizeof(IMAGE_THUNK_DATA), img_size)) {
+			continue;
+		}
 		IMAGE_THUNK_DATA *ft = (IMAGE_THUNK_DATA *)(base + imp->FirstThunk);
-		for (; oft->u1.AddressOfData && ft->u1.Function; ++oft, ++ft) {
+		if (!imp->OriginalFirstThunk) {
+			/* Without an OriginalFirstThunk table, FirstThunk holds resolved addresses rather than
+			 * IMAGE_IMPORT_BY_NAME RVAs; never dereference them as image-relative offsets. */
+			patch_iat_without_oft(base, img_size, ft, is_uia, is_k32, kbase_mod);
+			continue;
+		}
+		if (!rva_in_image(imp->OriginalFirstThunk, sizeof(IMAGE_THUNK_DATA), img_size)) {
+			continue;
+		}
+		IMAGE_THUNK_DATA *oft = (IMAGE_THUNK_DATA *)(base + imp->OriginalFirstThunk);
+		for (; rva_in_image((uint64_t)((const uint8_t *)oft - base), sizeof(IMAGE_THUNK_DATA), img_size) &&
+			   rva_in_image((uint64_t)((const uint8_t *)ft - base), sizeof(IMAGE_THUNK_DATA), img_size) &&
+			   oft->u1.AddressOfData && ft->u1.Function;
+			 ++oft, ++ft) {
 			if (IMAGE_SNAP_BY_ORDINAL(oft->u1.Ordinal)) {
 				continue;
 			}
-			IMAGE_IMPORT_BY_NAME *ibn = (IMAGE_IMPORT_BY_NAME *)(base + oft->u1.AddressOfData);
-			const char *fn = (const char *)ibn->Name;
+			uint64_t name_rva = (uint64_t)oft->u1.AddressOfData + offsetof(IMAGE_IMPORT_BY_NAME, Name);
+			const char *fn = NULL;
+			if (!rva_in_image(oft->u1.AddressOfData, sizeof(IMAGE_IMPORT_BY_NAME), img_size) ||
+				!cstr_in_image(base, name_rva, img_size, &fn)) {
+				continue;
+			}
 			if (is_uia) {
 				if (strcmp(fn, "UiaReturnRawElementProvider") == 0 &&
 					ft->u1.Function != (ULONG_PTR)My_UiaReturnRawElementProvider) {

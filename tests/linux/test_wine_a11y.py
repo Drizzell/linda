@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import struct
 import subprocess
 import time
 from collections.abc import Iterator
@@ -2644,6 +2645,190 @@ def test_typedCharacterEchoedOnceAndCaretSpeech(wineRig: _WineTestHarness) -> No
 	wineRig.desktop.press("Left")
 	wineRig.desktop.expect("Z", since=mark, timeout=5.0)
 
+	wineRig.finishClean()
+
+
+def _stripOriginalFirstThunk(pePath: Path) -> int:
+	"""Zero out OriginalFirstThunk on every import descriptor of a PE image (like bass.dll, issue #112)."""
+	data = bytearray(pePath.read_bytes())
+	lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+	assert data[lfanew : lfanew + 4] == b"PE\x00\x00"
+	numSections = struct.unpack_from("<H", data, lfanew + 6)[0]
+	optSize = struct.unpack_from("<H", data, lfanew + 20)[0]
+	optOff = lfanew + 24
+	magic = struct.unpack_from("<H", data, optOff)[0]
+	assert magic in (0x10B, 0x20B)
+	thunkSize = 4 if magic == 0x10B else 8
+	ddOff = optOff + (96 if magic == 0x10B else 112)
+	impRva, _impSize = struct.unpack_from("<II", data, ddOff + 8)
+	assert impRva != 0
+
+	sections: list[tuple[int, int, int]] = []
+	secOff = optOff + optSize
+	for i in range(numSections):
+		vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, secOff + i * 40 + 8)
+		sections.append((vaddr, max(vsize, rsize), rptr))
+
+	def rvaToOff(rva: int) -> int:
+		for vaddr, span, rptr in sections:
+			if vaddr <= rva < vaddr + span:
+				return rptr + (rva - vaddr)
+		raise AssertionError(f"RVA {rva:#x} outside sections")
+
+	stripped = 0
+	off = rvaToOff(impRva)
+	while True:
+		oft, ts, fwd, nameRva, ft = struct.unpack_from("<IIIII", data, off)
+		if not (oft or ts or fwd or nameRva or ft):
+			break
+		if oft and ft:
+			src = rvaToOff(oft)
+			dst = rvaToOff(ft)
+			if src != dst:
+				pos = 0
+				while True:
+					entry = data[src + pos : src + pos + thunkSize]
+					data[dst + pos : dst + pos + thunkSize] = entry
+					if not any(entry):
+						break
+					pos += thunkSize
+			struct.pack_into("<I", data, off, 0)
+			stripped += 1
+		off += 20
+	assert stripped >= 1
+	pePath.write_bytes(data)
+	return stripped
+
+
+_ZERO_OFT_DLL_SRC = r"""
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+__declspec(dllexport) int WINAPI zero_oft_ping(void) {
+	HMODULE k32 = LoadLibraryA("kernel32.dll");
+	if (!k32) {
+		return 0;
+	}
+	FARPROC p = GetProcAddress(k32, "GetTickCount");
+	FreeLibrary(k32);
+	return p != NULL ? 1 : 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
+	(void)hinst;
+	(void)reason;
+	(void)reserved;
+	return TRUE;
+}
+"""
+
+_ZERO_OFT_HOST_SRC = r"""
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+typedef int (WINAPI *pfn_ping)(void);
+
+static HWND g_btn = NULL;
+static HMODULE g_early = NULL;
+static wchar_t g_late_path[MAX_PATH] = L"";
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+	if (msg == WM_CREATE) {
+		g_btn = CreateWindowW(
+			L"BUTTON", L"Zero OFT Alive",
+			WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+			20, 20, 220, 36, hwnd, (HMENU)101, NULL, NULL
+		);
+		SetFocus(g_btn);
+		return 0;
+	}
+	if (msg == WM_COMMAND && LOWORD(wp) == 101) {
+		HMODULE late = LoadLibraryW(g_late_path);
+		int ok1 = 0, ok2 = 0;
+		if (g_early) {
+			pfn_ping p1 = (pfn_ping)(void *)GetProcAddress(g_early, "zero_oft_ping");
+			if (!p1) p1 = (pfn_ping)(void *)GetProcAddress(g_early, "zero_oft_ping@0");
+			if (p1) ok1 = p1();
+		}
+		if (late) {
+			pfn_ping p2 = (pfn_ping)(void *)GetProcAddress(late, "zero_oft_ping");
+			if (!p2) p2 = (pfn_ping)(void *)GetProcAddress(late, "zero_oft_ping@0");
+			if (p2) ok2 = p2();
+		}
+		SetWindowTextW(g_btn, (ok1 && ok2) ? L"Zero OFT Passed" : L"Zero OFT Failed");
+		return 0;
+	}
+	if (msg == WM_DESTROY) {
+		PostQuitMessage(0);
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE prev, LPWSTR cmd, int show) {
+	(void)prev;
+	(void)cmd;
+	wchar_t dir[MAX_PATH];
+	GetModuleFileNameW(NULL, dir, MAX_PATH);
+	wchar_t *slash = wcsrchr(dir, L'\\');
+	if (slash) *(slash + 1) = L'\0';
+	wchar_t early_path[MAX_PATH];
+	lstrcpyW(early_path, dir);
+	lstrcatW(early_path, L"zero_oft32_early.dll");
+	lstrcpyW(g_late_path, dir);
+	lstrcatW(g_late_path, L"zero_oft32_late.dll");
+	g_early = LoadLibraryW(early_path);
+
+	WNDCLASSW wc;
+	ZeroMemory(&wc, sizeof(wc));
+	wc.lpfnWndProc = WndProc;
+	wc.hInstance = hinst;
+	wc.lpszClassName = L"LindaZeroOftHost";
+	RegisterClassW(&wc);
+
+	HWND hwnd = CreateWindowW(
+		L"LindaZeroOftHost", L"Zero OFT Host",
+		WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+		100, 100, 320, 140, NULL, NULL, hinst, NULL
+	);
+	ShowWindow(hwnd, show ? show : SW_SHOW);
+	UpdateWindow(hwnd);
+	MSG m;
+	while (GetMessageW(&m, NULL, 0, 0) > 0) {
+		TranslateMessage(&m);
+		DispatchMessageW(&m);
+	}
+	return 0;
+}
+"""
+
+
+def test_hookSurvivesDllWithoutOriginalFirstThunk(
+	wineRig: _WineTestHarness,
+	tmp_path: Path,
+) -> None:
+	"""Hook IAT patching must not fault on DLLs whose OriginalFirstThunk is 0 (issue #112)."""
+	earlyDll = _compileFixture(_ZERO_OFT_DLL_SRC, tmp_path / "zero_oft32_early.dll", "x86", shared=True)
+	_stripOriginalFirstThunk(earlyDll)
+	lateDll = tmp_path / "zero_oft32_late.dll"
+	shutil.copy2(earlyDll, lateDll)
+	hostExe = _compileFixture(_ZERO_OFT_HOST_SRC, tmp_path / "zero_oft_host32.exe", "x86")
+
+	wineRig.spawnWine(hostExe)
+	wineRig.startBridge()
+	focus = wineRig.waitUntilFocus(
+		lambda f: f.get("isWine") and f.get("name") == "Zero OFT Alive",
+		timeout=20.0,
+	)
+	assert focus["role"] == "BUTTON"
+
+	# Pressing Space triggers LoadLibraryW on zero_oft32_late.dll (patched via My_LoadLibraryW)
+	# and verifies both zero-OFT DLLs run GetProcAddress/LoadLibraryA cleanly without crashing.
+	wineRig.desktop.press("space")
+	wineRig.waitUntilFocus(
+		lambda f: f.get("isWine") and f.get("name") == "Zero OFT Passed",
+		timeout=10.0,
+	)
 	wineRig.finishClean()
 
 
