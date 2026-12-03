@@ -33,7 +33,7 @@ def _isTitleBar(obj: NVDAObject, title: str, depth: int = 0) -> bool:
 		return depth > 0
 	children = [child for child in obj.children if child is not None]
 	if not children:
-		return obj.name in ("", title)
+		return obj.name in ("", title) and obj.basicText.strip() in ("", title)
 	if obj.name or depth >= _TITLE_BAR_DEPTH:
 		return False
 	return all(_isTitleBar(child, title, depth + 1) for child in children)
@@ -45,6 +45,15 @@ def _hasTitle(obj: NVDAObject, title: str, depth: int = 0) -> bool:
 	return depth < _TITLE_BAR_DEPTH and any(
 		_hasTitle(child, title, depth + 1) for child in obj.children if child is not None
 	)
+
+
+def _isInWindowTitleBar(obj: NVDAObject, title: str) -> bool:
+	"""Whether obj is the title bar drawn in the window holding nothing but title; an object that
+	cannot be probed is not one, so one dead object cannot take the whole window's text with it."""
+	try:
+		return _isTitleBar(obj, title) and _hasTitle(obj, title)
+	except LookupError:
+		return False
 
 
 def _windowText(foreground: NVDAObject) -> str:
@@ -73,9 +82,7 @@ def _windowText(foreground: NVDAObject) -> str:
 				lines.append(text)
 			children = [child for child in reversed(obj.children) if child is not None]
 			if obj is foreground and title:
-				children = [
-					child for child in children if not (_isTitleBar(child, title) and _hasTitle(child, title))
-				]
+				children = [child for child in children if not _isInWindowTitleBar(child, title)]
 			pending.extend(children)
 		except LookupError:
 			# A control can disappear while the window's tree is being read.

@@ -198,12 +198,12 @@ def test_titleBarDrawnInTheWindowIsLeftOut(tmp_path: Path):
 		from linuxPlatform.virtualReview import _windowText
 		from NVDAObjects import NVDAObjectTextInfo
 
-		def node(role, name="", children=()):
+		def node(role, name="", children=(), text=None):
 			return SimpleNamespace(
 				role=role,
 				name=name,
 				states=(),
-				basicText=name,
+				basicText=name if text is None else text,
 				children=children,
 				TextInfo=NVDAObjectTextInfo,
 				treeInterceptor=None,
@@ -268,6 +268,12 @@ def test_titleBarDrawnInTheWindowIsLeftOut(tmp_path: Path):
 		assert _windowText(window(content, buttons)) == "First label.\\nOK\\nCancel"
 		nested = node(Role.FILLER, children=(node(Role.FILLER, children=(gtk3,)), content))
 		assert _windowText(window(nested)) == "Close\\nFixture\\nFirst label."
+		# A leaf with no name but text of its own, from its value or description, is content.
+		unnamed = node(
+			Role.PANEL,
+			children=(node(Role.STATICTEXT, "Fixture"), node(Role.STATICTEXT, "", text="Status: ready")),
+		)
+		assert _windowText(window(unnamed, content)) == "Fixture\\nStatus: ready\\nFirst label."
 		""",
 	)
 	done.assertClean()
