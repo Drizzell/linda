@@ -41,6 +41,7 @@ _preOwnGuiWineActive = False
 _pendingWineRefocus = False
 _wineForegroundSessionId: int | None = None
 _wineForegroundHwnd: int = 0
+_wineFocusHwnd: int = 0
 _wineForegroundAt = 0.0
 _nativeFocusedAt = 0.0
 _ownGuiClosedAt = 0.0
@@ -225,7 +226,7 @@ def _x11ActiveWindowInfo() -> tuple[int | None, tuple[str, ...]] | None:
 				return None
 			winId = int(prop.value[0])
 			if not winId:
-				return None
+				return 0, ()
 			return _x11WindowInfo(winId)
 		except Exception:  # noqa: BLE001
 			return None
@@ -413,6 +414,9 @@ def isWineForeground() -> bool:
 			elif xpid:
 				# An explicit non-Wine X11 window is active.
 				return False
+			elif xpid == 0 and not wmClasses:
+				# EWMH window manager explicitly reports no active window (_NET_ACTIVE_WINDOW == 0).
+				return False
 	elif kind == "wayland" and displayServer.compositor() == "sway":
 		tree = _swayQueryTree()
 		if tree is not None:
@@ -553,7 +557,7 @@ def _notifyInputHookCapture() -> None:
 
 def onWineForegroundWindow(sessionId: int, params: dict[str, Any]) -> None:
 	global _wineForegroundActive, _preOwnGuiWineActive, _pendingWineRefocus
-	global _wineForegroundSessionId, _wineForegroundHwnd
+	global _wineForegroundSessionId, _wineForegroundHwnd, _wineFocusHwnd
 	global _wineForegroundAt, _nativeFocusPid, _stateVersion
 	active = bool(params.get("active", False))
 	snap = params.get("snapshot")
@@ -569,13 +573,17 @@ def onWineForegroundWindow(sessionId: int, params: dict[str, Any]) -> None:
 			_preOwnGuiWineActive = False
 			_wineForegroundSessionId = sessionId
 			_wineForegroundHwnd = int(hwnd) if isinstance(hwnd, int) else 0
+			_wineFocusHwnd = 0
 			_wineForegroundAt = time.monotonic()
 			_nativeFocusPid = 0
-		elif _wineForegroundSessionId == sessionId and (not hwnd or hwnd == _wineForegroundHwnd):
+		elif _wineForegroundSessionId == sessionId and (
+			not hwnd or hwnd in (_wineForegroundHwnd, _wineFocusHwnd)
+		):
 			_wineForegroundActive = False
 			_preOwnGuiWineActive = False
 			_pendingWineRefocus = False
 			_wineForegroundHwnd = 0
+			_wineFocusHwnd = 0
 		_stateVersion += 1
 	if active and not isWineForeground() and not _isOwnGuiOverrideActive():
 		with _lock:
@@ -592,7 +600,8 @@ def onWineForegroundWindow(sessionId: int, params: dict[str, Any]) -> None:
 
 
 def onWineFocus(sessionId: int, snapshot: dict[str, Any]) -> None:
-	global _wineForegroundActive, _preOwnGuiWineActive, _wineForegroundSessionId, _wineForegroundHwnd
+	global _wineForegroundActive, _preOwnGuiWineActive, _wineForegroundSessionId
+	global _wineForegroundHwnd, _wineFocusHwnd
 	global _wineForegroundAt, _nativeFocusPid, _stateVersion
 	linuxPid = snapshot.get("linuxPid")
 	if isinstance(linuxPid, int) and not isinstance(linuxPid, bool) and linuxPid > 0:
@@ -604,12 +613,18 @@ def onWineFocus(sessionId: int, snapshot: dict[str, Any]) -> None:
 		if _nativeFocusPid == os.getpid() and _nativeFocusedAt > _wineForegroundAt:
 			return
 		if _nativeFocusedAt <= _wineForegroundAt or not _wineForegroundActive:
+			sameSession = _wineForegroundSessionId == sessionId
 			_wineForegroundActive = True
 			_preOwnGuiWineActive = False
 			_wineForegroundSessionId = sessionId
 			hwnd = snapshot.get("hwnd", 0)
 			if isinstance(hwnd, int) and hwnd:
-				_wineForegroundHwnd = hwnd
+				_wineFocusHwnd = hwnd
+				if snapshot.get("isTopLevel") or not sameSession or not _wineForegroundHwnd:
+					_wineForegroundHwnd = hwnd
+			elif not sameSession:
+				_wineForegroundHwnd = 0
+				_wineFocusHwnd = 0
 			_wineForegroundAt = time.monotonic()
 			_nativeFocusPid = 0
 			_stateVersion += 1
@@ -617,18 +632,26 @@ def onWineFocus(sessionId: int, snapshot: dict[str, Any]) -> None:
 
 
 def onWineWindowDestroyed(sessionId: int, hwnd: int) -> None:
-	global _wineForegroundActive, _wineForegroundHwnd, _stateVersion
+	global _wineForegroundActive, _preOwnGuiWineActive, _pendingWineRefocus
+	global _wineForegroundHwnd, _wineFocusHwnd, _stateVersion
 	with _lock:
-		if _wineForegroundSessionId == sessionId and _wineForegroundHwnd == hwnd:
-			_wineForegroundActive = False
-			_wineForegroundHwnd = 0
+		if _wineForegroundSessionId == sessionId:
+			matchedFocus = hwnd == _wineFocusHwnd
+			if matchedFocus:
+				_wineFocusHwnd = 0
+			if hwnd == _wineForegroundHwnd or (_wineForegroundHwnd == 0 and matchedFocus):
+				_wineForegroundActive = False
+				_preOwnGuiWineActive = False
+				_pendingWineRefocus = False
+				_wineForegroundHwnd = 0
+				_wineFocusHwnd = 0
 		_stateVersion += 1
 	_notifyInputHookCapture()
 
 
 def onSessionClosed(sessionId: int) -> None:
 	global _wineForegroundActive, _preOwnGuiWineActive, _pendingWineRefocus
-	global _wineForegroundSessionId, _wineForegroundHwnd
+	global _wineForegroundSessionId, _wineForegroundHwnd, _wineFocusHwnd
 	global _stateVersion
 	with _lock:
 		if _wineForegroundSessionId == sessionId:
@@ -637,6 +660,7 @@ def onSessionClosed(sessionId: int) -> None:
 			_pendingWineRefocus = False
 			_wineForegroundSessionId = None
 			_wineForegroundHwnd = 0
+			_wineFocusHwnd = 0
 		_stateVersion += 1
 	_notifyInputHookCapture()
 
@@ -748,7 +772,7 @@ def initialize() -> None:
 
 def terminate() -> None:
 	global _initialized, _wineForegroundActive, _preOwnGuiWineActive, _pendingWineRefocus
-	global _wineForegroundSessionId, _wineForegroundHwnd
+	global _wineForegroundSessionId, _wineForegroundHwnd, _wineFocusHwnd
 	global _nativeFocusedAt, _nativeFocusPid, _stateVersion, _swayTreeCache
 	_closeXDisplay()
 	with _lock:
@@ -758,6 +782,7 @@ def terminate() -> None:
 		_pendingWineRefocus = False
 		_wineForegroundSessionId = None
 		_wineForegroundHwnd = 0
+		_wineFocusHwnd = 0
 		_nativeFocusedAt = 0.0
 		_nativeFocusPid = 0
 		_stateVersion += 1

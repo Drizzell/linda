@@ -3382,6 +3382,27 @@ try:
 		finally:
 			eventHandler.lastQueuedFocusObject = orig_last_queued
 			atspiHandler.client = orig_atspi_client
+
+		# Child control focus must not clobber top-level foreground HWND, so closing/deactivating the
+		# top-level Wine window clears Wine foreground cleanly (issue #112).
+		displayServer.kind = lambda: "x11"
+		displayServer.compositor = lambda: None
+		arbitrator._x11ActiveWindowInfo = lambda: None
+		arbitrator.onWineForegroundWindow(sid, {"active": True, "hwnd": 888, "linuxPid": 998877})
+		arbitrator.onWineFocus(sid, {"id": "w:889:-4:0", "hwnd": 889, "isTopLevel": False, "linuxPid": 998877})
+		assert arbitrator.isWineForeground() is True
+		arbitrator.onWineWindowDestroyed(sid, 888)
+		assert arbitrator.isWineForeground() is False
+
+		arbitrator.onWineForegroundWindow(sid, {"active": True, "hwnd": 888, "linuxPid": 998877})
+		arbitrator.onWineFocus(sid, {"id": "w:889:-4:0", "hwnd": 889, "isTopLevel": False, "linuxPid": 998877})
+		arbitrator.onWineForegroundWindow(sid, {"active": False, "hwnd": 888})
+		assert arbitrator.isWineForeground() is False
+
+		# EWMH _NET_ACTIVE_WINDOW == 0 reports no active window -> Wine is not foreground.
+		arbitrator.onWineForegroundWindow(sid, {"active": True, "hwnd": 888, "linuxPid": 998877})
+		arbitrator._x11ActiveWindowInfo = lambda: (0, ())
+		assert arbitrator.isWineForeground() is False
 	finally:
 		displayServer.kind = orig_kind
 		displayServer.compositor = orig_comp
