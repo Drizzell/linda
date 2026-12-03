@@ -87,6 +87,7 @@ def test_browseBufferDoesNotCopyProtectedText(tmp_path: Path):
 			return SimpleNamespace(
 				role=role,
 				states=states,
+				name="",
 				basicText=text,
 				children=children,
 				TextInfo=NVDAObjectTextInfo,
@@ -117,6 +118,94 @@ def test_browseBufferDoesNotCopyProtectedText(tmp_path: Path):
 			),
 		]
 		assert _windowText(doc) == "Visible text"
+		""",
+	)
+	done.assertClean()
+
+
+def test_titleBarDrawnInTheWindowIsLeftOut(tmp_path: Path):
+	"""The title bar GTK 3 and GTK 4 draw inside a window under Wayland, as AT-SPI shows them, gives
+	neither its title nor its buttons; content with more than the title and buttons, or deeper in the
+	window, stays."""
+	done = harness.runChild(
+		tmp_path,
+		"""
+		from types import SimpleNamespace
+
+		from controlTypes import Role
+		from linuxPlatform.virtualReview import _windowText
+		from NVDAObjects import NVDAObjectTextInfo
+
+		def node(role, name="", children=()):
+			return SimpleNamespace(
+				role=role,
+				name=name,
+				states=(),
+				basicText=name,
+				children=children,
+				TextInfo=NVDAObjectTextInfo,
+				treeInterceptor=None,
+				presentationType="content",
+				presType_content="content",
+				presType_unavailable="unavailable",
+			)
+
+		def window(*children):
+			return node(Role.FRAME, "Fixture", children)
+
+		content = node(Role.FILLER, children=(node(Role.STATICTEXT, "First label."),))
+		gtk3 = node(
+			Role.PANEL,
+			children=(
+				node(Role.FILLER, children=(node(Role.SEPARATOR), node(Role.BUTTON, "Close"))),
+				node(Role.FILLER, children=(node(Role.STATICTEXT, "Fixture"), node(Role.STATICTEXT))),
+			),
+		)
+		gtk4 = node(
+			Role.GROUPING,
+			children=(
+				node(
+					Role.PANEL,
+					children=(
+						node(
+							Role.PANEL,
+							children=(
+								node(Role.PANEL),
+								node(Role.STATICTEXT, "Fixture"),
+								node(
+									Role.PANEL,
+									children=(
+										node(
+											Role.GROUPING,
+											children=(
+												node(Role.BUTTON, "Minimize"),
+												node(Role.BUTTON, "Maximize"),
+												node(Role.BUTTON, "Close"),
+											),
+										),
+									),
+								),
+							),
+						),
+					),
+				),
+			),
+		)
+		assert _windowText(window(gtk3, content)) == "First label."
+		assert _windowText(window(content, gtk4)) == "First label."
+		# Buttons cannot be told from the window's own by name, which GTK translates: a header bar of
+		# the application's with only buttons beside the title goes too, one with any other control stays.
+		custom = node(Role.PANEL, children=(node(Role.STATICTEXT, "Fixture"), node(Role.BUTTON, "Open")))
+		assert _windowText(window(custom, content)) == "First label."
+		withEntry = node(
+			Role.PANEL, children=(node(Role.STATICTEXT, "Fixture"), node(Role.EDITABLETEXT, "Search"))
+		)
+		assert _windowText(window(withEntry, content)) == "Fixture\\nSearch\\nFirst label."
+		# Buttons with no title are not a title bar, nor is the title deeper in the content.
+		buttons = node(Role.PANEL, children=(node(Role.BUTTON, "OK"), node(Role.BUTTON, "Cancel")))
+		assert _windowText(window(content, buttons)) == "First label.\\nOK\\nCancel"
+		nested = node(Role.FILLER, children=(node(Role.FILLER, children=(gtk3,)), content))
+		assert _windowText(window(nested)) == "Close\\nFixture\\nFirst label."
 		""",
 	)
 	done.assertClean()

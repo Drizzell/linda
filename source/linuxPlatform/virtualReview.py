@@ -22,8 +22,34 @@ from linuxPlatform.wine import arbitrator as wineArbitrator
 _dialog: wx.Dialog | None = None
 
 
+#: How deep a title bar's controls may sit below it: GTK 4 puts its window buttons four levels down.
+_TITLE_BAR_DEPTH = 5
+
+
+def _isTitleBar(obj: NVDAObject, title: str, depth: int = 0) -> bool:
+	"""Whether obj holds nothing but the window's title and buttons, as the title bar GTK draws in the
+	window itself does under Wayland, where the X display's window manager would draw it outside."""
+	if obj.role in (Role.BUTTON, Role.SEPARATOR):
+		return depth > 0
+	children = [child for child in obj.children if child is not None]
+	if not children:
+		return obj.name in ("", title)
+	if obj.name or depth >= _TITLE_BAR_DEPTH:
+		return False
+	return all(_isTitleBar(child, title, depth + 1) for child in children)
+
+
+def _hasTitle(obj: NVDAObject, title: str, depth: int = 0) -> bool:
+	if obj.name == title:
+		return True
+	return depth < _TITLE_BAR_DEPTH and any(
+		_hasTitle(child, title, depth + 1) for child in obj.children if child is not None
+	)
+
+
 def _windowText(foreground: NVDAObject) -> str:
 	lines = []
+	title = foreground.name
 	pending = [foreground]
 	while pending:
 		obj = pending.pop()
@@ -45,7 +71,12 @@ def _windowText(foreground: NVDAObject) -> str:
 				and (text := obj.basicText.strip())
 			):
 				lines.append(text)
-			pending.extend(child for child in reversed(obj.children) if child is not None)
+			children = [child for child in reversed(obj.children) if child is not None]
+			if obj is foreground and title:
+				children = [
+					child for child in children if not (_isTitleBar(child, title) and _hasTitle(child, title))
+				]
+			pending.extend(children)
 		except LookupError:
 			# A control can disappear while the window's tree is being read.
 			continue
