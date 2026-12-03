@@ -611,3 +611,167 @@ result = {
 	assert value["builtCount"] == 1
 	assert value["replacementSet"]
 	assert value["queued"] == ["_applyToBuffer"]
+
+
+def test_gtk414FocusRetriesAndX11ActiveWindowFallback(tmp_path: Path):
+	"""Progressive NodeGone retries and X11 _NET_ACTIVE_WINDOW PID fallback focus GTK 4.14 dialogs
+	that emit focus before becoming readable and never mark themselves active (issue #115)."""
+	value = _run(
+		tmp_path,
+		r"""
+import time
+import eventHandler
+from linuxPlatform import displayServer
+from linuxPlatform.atspi import handler
+from linuxPlatform.atspi.client import Node, NodeGone
+from linuxPlatform.wine import arbitrator as wineArbitrator
+
+app = Node(":1.52", handler.ROOT_PATH, None)
+dialog = Node(":1.52", "/org/gnome/Zenity/a11y/dialog", None)
+entry = Node(":1.52", "/org/gnome/Zenity/a11y/entry", None)
+
+reads = {"n": 0}
+x11Calls = {"n": 0}
+queued = []
+
+class FakeClient:
+	def parent(self, node):
+		if node == entry:
+			if reads["n"] < 2:
+				reads["n"] += 1
+				raise NodeGone(node.path)
+			return dialog
+		if node == dialog:
+			return app
+		return None
+
+	def states(self, node):
+		if node == dialog:
+			return frozenset({"showing"})
+		if node == entry:
+			return frozenset({"focused", "focusable", "showing", "editable"})
+		return frozenset()
+
+	def role(self, node):
+		if node == dialog:
+			return "dialog"
+		if node == entry:
+			return "text"
+		if node == app:
+			return "application"
+		return "unknown"
+
+	def children(self, node):
+		if node == app:
+			return [dialog]
+		if node == dialog:
+			return [entry]
+		return []
+
+	def matchesWithState(self, node, state, limit):
+		if node == dialog and state == "focused":
+			return [entry]
+		return []
+
+	def toolkit(self, node):
+		return "GTK"
+
+	def interfaces(self, node):
+		return frozenset({"Text"})
+
+	def isHung(self, busName):
+		return False
+
+	def processID(self, node):
+		return 4242
+
+fakeObj = types.SimpleNamespace(
+	node=entry,
+	role=None,
+	name="Type something:",
+	states=set(),
+	value="",
+	description="",
+	keyboardShortcut="",
+	positionInfo={},
+	atspiRole="text",
+)
+
+handler.client = lambda: FakeClient()
+handler.applications = lambda: [app]
+handler.eventObject = lambda node: fakeObj
+handler._processIDs[":1.52"] = 4242
+handler._applicationNames[":1.52"] = "zenity"
+eventHandler.lastQueuedFocusObject = None
+eventHandler.queueEvent = lambda name, obj: queued.append((name, obj.node.path))
+wineArbitrator.shouldSuppressAtspiNode = lambda node: False
+wineArbitrator.isWineLinuxPid = lambda pid: False
+wineArbitrator.onAtspiNativeFocus = lambda pid: None
+
+# 1. Wayland never queries X11 even when no AT-SPI window carries "active".
+displayServer.kind = lambda: "wayland"
+wineArbitrator._x11ActiveWindowInfo = lambda: (x11Calls.__setitem__("n", x11Calls["n"] + 1) or (4242, ("zenity",)))
+waylandScan = handler._scanForActiveWindow()
+waylandX11Calls = x11Calls["n"]
+
+# 2. X11: progressive NodeGone retries succeed on the 3rd attempt (after two NodeGone failures),
+# and _ownsActiveWindow accepts the showing dialog via _NET_ACTIVE_WINDOW PID.
+displayServer.kind = lambda: "x11"
+handler._setForeground(None)
+handler._retries.clear()
+handler._retryCounts.clear()
+ev = ("object:state-changed:focused", entry, 1, 0, None)
+handler._firstSeen[entry.key] = time.monotonic()
+
+ok1 = handler._processFocus(ev)
+retriesAfter1 = len(handler._retries)
+handler._retries.clear()
+ok2 = handler._processFocus(ev)
+retriesAfter2 = len(handler._retries)
+handler._retries.clear()
+ok3 = handler._processFocus(ev)
+retriesAfter3 = len(handler._retries)
+
+# 3. X11 _scanForActiveWindow falls back to showing dialog matching _NET_ACTIVE_WINDOW PID
+# when no window carries "active".
+handler._setForeground(None)
+x11Scan = handler._scanForActiveWindow()
+
+# 4. NodeGone retries are strictly bounded by RETRY_DELAYS_SECONDS.
+dead = Node(":1.52", "/org/gnome/Zenity/a11y/dead", None)
+handler._firstSeen[dead.key] = time.monotonic()
+deadEv = ("object:state-changed:focused", dead, 1, 0, None)
+origParent = FakeClient.parent
+def alwaysGone(self, node):
+	if node == dead:
+		raise NodeGone(node.path)
+	return origParent(self, node)
+FakeClient.parent = alwaysGone
+attempts = 0
+for _ in range(len(handler.RETRY_DELAYS_SECONDS) + 3):
+	handler._retries.clear()
+	handler._processFocus(deadEv)
+	if handler._retries:
+		attempts += 1
+	else:
+		break
+
+result = {
+	"waylandScan": waylandScan,
+	"waylandX11Calls": waylandX11Calls,
+	"ok": [ok1, ok2, ok3],
+	"retries": [retriesAfter1, retriesAfter2, retriesAfter3],
+	"queued": queued,
+	"x11ScanPath": x11Scan.path if x11Scan else None,
+	"boundedAttempts": attempts,
+	"maxRetries": len(handler.RETRY_DELAYS_SECONDS),
+}
+""",
+	)
+	assert value["waylandScan"] is None
+	assert value["waylandX11Calls"] == 0
+	assert value["ok"] == [False, False, True]
+	assert value["retries"] == [1, 1, 0]
+	assert value["queued"] == [["gainFocus", "/org/gnome/Zenity/a11y/entry"]]
+	assert value["x11ScanPath"] == "/org/gnome/Zenity/a11y/dialog"
+	assert value["boundedAttempts"] == value["maxRetries"]

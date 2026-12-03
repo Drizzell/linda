@@ -93,9 +93,10 @@ MAX_QUEUED = 5000
 SETTLE_QUIET_SECONDS = 0.03
 SETTLE_MAX_SECONDS = 0.15
 #: GTK 4 announces objects of a new window before they can be read; one seen this recently that cannot
-#: be read is tried again once, after RETRY_DELAY_SECONDS.
+#: be read is retried along RETRY_DELAYS_SECONDS while still within NEW_OBJECT_SECONDS.
 NEW_OBJECT_SECONDS = 1.0
 RETRY_DELAY_SECONDS = 0.02
+RETRY_DELAYS_SECONDS = (RETRY_DELAY_SECONDS, 0.06, 0.15, 0.35)
 #: How long after the foreground deactivated, with no window activated since, to look for an active
 #: window again.
 RESCAN_DELAYS_SECONDS = (0.25, 1.0)
@@ -180,6 +181,8 @@ _settleStartedAt: float | None = None
 _firstSeen: dict[tuple[str, str], float] = {}
 #: Focus events waiting to be tried again, with when.
 _retries: list[tuple[float, tuple]] = []
+#: Retry attempt count per (eventType, source.key) for progressive GTK 4 NodeGone retries.
+_retryCounts: dict[tuple[str, tuple[str, str]], int] = {}
 #: When to look again for an active window, after the foreground deactivated and none took its place.
 _rescans: list[float] = []
 #: Whether those looks wait for the keyboard to be given back, as no window says it is active while a
@@ -351,8 +354,10 @@ def _focusDesktop() -> None:
 	node = getattr(focus, "node", None)
 	try:
 		top = _topLevelOf(node) if node is not None else None
-		if top is not None and "active" in client().states(top):
-			return
+		if top is not None:
+			states = client().states(top)
+			if "active" in states or _isX11ActiveWindow(top, states):
+				return
 	except NodeGone:
 		pass
 	log.debug("AT-SPI focus: no window took the focus that went; the desktop has it")
@@ -424,12 +429,58 @@ def eventObject(node: Node):
 # The foreground and the focus, which AT-SPI has no call for.
 
 
+#: Top-level window roles accepted by the X11 _NET_ACTIVE_WINDOW fallback when a toolkit (such as
+#: GTK 4.14 on X11) maps and focuses a dialog without setting the AT-SPI "active" state on it.
+_X11_ACTIVE_WINDOW_ROLES = frozenset(
+	{"dialog", "alert", "frame", "window", "file chooser", "color chooser", "font chooser"}
+)
+
+
+def _x11ActiveWindowPid() -> int | None:
+	"""The PID of the X11 _NET_ACTIVE_WINDOW on an X11 session, or None on Wayland / when unavailable.
+
+	Never opens an X11 display connection on Wayland.
+	"""
+	from linuxPlatform import displayServer
+
+	if displayServer.kind() != "x11":
+		return None
+	from linuxPlatform.wine import arbitrator as wineArbitrator
+
+	info = wineArbitrator._x11ActiveWindowInfo()
+	if info is None:
+		return None
+	pid, wmClasses = info
+	if not pid or pid <= 0:
+		return None
+	if wineArbitrator.isWineLinuxPid(pid) or wineArbitrator._isExeWmClass(wmClasses):
+		return None
+	return pid
+
+
+def _isX11ActiveWindow(window: Node, states: frozenset[str]) -> bool:
+	"""Whether window is a showing top-level belonging to X11's _NET_ACTIVE_WINDOW PID."""
+	if "showing" not in states:
+		return False
+	activePid = _x11ActiveWindowPid()
+	if activePid is None or processIDOf(window) != activePid:
+		return False
+	try:
+		return client().role(window) in _X11_ACTIVE_WINDOW_ROLES
+	except NodeGone:
+		return False
+
+
 def _scanForActiveWindow() -> Node | None:
 	"""The top-level that says it is active, asking every application that answers.
 
 	An application marked hung is not skipped here: the client refuses it at once for a while and then
 	lets one call through, which is how one that was busy as NVDA started is found again. One that has
-	just answered slowly is asked last: marco's switcher is found active after it."""
+	just answered slowly is asked last: marco's switcher is found active after it.
+
+	On X11, if no AT-SPI top-level carries the "active" state (as with GTK 4.14 dialogs such as zenity
+	on Ubuntu 24.04), falls back to a showing top-level belonging to _NET_ACTIVE_WINDOW's PID.
+	"""
 	from linuxPlatform.wine import arbitrator as wineArbitrator
 
 	c = client()
@@ -442,7 +493,33 @@ def _scanForActiveWindow() -> Node | None:
 					return window
 		except NodeGone:
 			continue
-	return None
+	activePid = _x11ActiveWindowPid()
+	if activePid is None:
+		return None
+	candidates: list[Node] = []
+	for app in apps:
+		try:
+			if processIDOf(app) != activePid:
+				continue
+			for window in c.children(app):
+				if wineArbitrator.shouldSuppressAtspiNode(window) or _isSwitcher(window):
+					continue
+				states = c.states(window)
+				if "showing" in states and c.role(window) in _X11_ACTIVE_WINDOW_ROLES:
+					candidates.append(window)
+		except NodeGone:
+			continue
+	if not candidates:
+		return None
+	if len(candidates) == 1:
+		return candidates[0]
+	for window in reversed(candidates):
+		try:
+			if _focusIn(window) is not None:
+				return window
+		except NodeGone:
+			continue
+	return candidates[-1]
 
 
 def _isSwitcherChoice(event) -> bool:
@@ -591,7 +668,10 @@ def _ownsActiveWindow(node: Node) -> bool:
 	if _foreground is not None and _foregroundActive and _foreground.busName == node.busName:
 		return True
 	top = _topLevelOf(node)
-	if top is None or "active" not in client().states(top):
+	if top is None:
+		return False
+	states = client().states(top)
+	if "active" not in states and not _isX11ActiveWindow(top, states):
 		return False
 	_setForeground(top)
 	return True
@@ -1037,6 +1117,7 @@ def terminate() -> None:
 	_windowFocus.clear()
 	_firstSeen.clear()
 	_retries.clear()
+	_retryCounts.clear()
 	_rescans.clear()
 	_keyboardWait = False
 	_keyboardLookAt = None
@@ -1428,11 +1509,24 @@ def _processFocus(event, mayRetry: bool = True) -> bool:
 		_deferWhileHung(event)
 		return True
 	except NodeGone:
+		retryKey = (event[0], source.key)
+		attempt = _retryCounts.get(retryKey, 0)
 		seen = _firstSeen.get(source.key)
-		if mayRetry and seen is not None and time.monotonic() - seen < NEW_OBJECT_SECONDS:
-			_retries.append((time.monotonic() + RETRY_DELAY_SECONDS, event))
+		if (
+			mayRetry
+			and attempt < len(RETRY_DELAYS_SECONDS)
+			and seen is not None
+			and time.monotonic() - seen < NEW_OBJECT_SECONDS
+		):
+			if len(_retryCounts) > MAX_QUEUED:
+				_retryCounts.clear()
+			_retryCounts[retryKey] = attempt + 1
+			_retries.append((time.monotonic() + RETRY_DELAYS_SECONDS[attempt], event))
+		else:
+			_retryCounts.pop(retryKey, None)
 		log.debug(f"AT-SPI focus: {event[0]} on {source} could not be read")
 		return False
+	prevAttempt = _retryCounts.pop((event[0], source.key), 0)
 	if node is None:
 		log.debug(f"AT-SPI focus: {event[0]} on {source} no longer holds")
 		return False
@@ -1467,8 +1561,9 @@ def _processFocus(event, mayRetry: bool = True) -> bool:
 		# libatspi saw it go between the event and now, as Caja's views do while they are rebuilt; the
 		# focus is looked for again once, after the application has had a moment.
 		log.debug(f"AT-SPI focus: {event[0]} on {source} went as it was read")
-		if mayRetry and _foreground is not None:
+		if mayRetry and prevAttempt < len(RETRY_DELAYS_SECONDS) and _foreground is not None:
 			again = ("window:activate", _foreground, 0, 0, None)
+			_retryCounts[(again[0], again[1].key)] = len(RETRY_DELAYS_SECONDS)
 			_retries.append((time.monotonic() + INVALID_RETRY_SECONDS, again))
 		return False
 	_focusWhileHung.clear()
@@ -2183,8 +2278,9 @@ def pumpAll() -> None:
 		# order once they stop.
 		core.requestPump()
 		return
-	due = [event for at, event in _retries if at <= now]
+	dueRetries = [event for at, event in _retries if at <= now]
 	_retries[:] = [(at, event) for at, event in _retries if at > now]
+	dueActivations: list[tuple] = []
 	if _keyboardWait:
 		_keyboardBack(now)
 	if _rescans and _rescans[0] <= now:
@@ -2206,7 +2302,7 @@ def pumpAll() -> None:
 				# the keyboard ends, as marco's does on Alt+Tab before it activates the window chosen; the
 				# focus never left it.
 				if window != left:
-					due.append(("window:activate", window, 0, 0, None))
+					dueActivations.append(("window:activate", window, 0, 0, None))
 			elif not _rescans and _waylandRules and not _rescansExtended and _anyApplicationBusy():
 				# KWin, building its switcher the first time it is asked for, answered nothing for two
 				# seconds, and the desktop would have been said before the switcher.
@@ -2253,11 +2349,13 @@ def pumpAll() -> None:
 			resumed.append((event, since))
 	if _retries or _rescans or _focusWhileHung or _switcherEventsWhileHung:
 		core.requestPump()
-	if not events and not due and not resumed and not released and not found:
+	if not events and not dueRetries and not dueActivations and not resumed and not released and not found:
 		if _heldDescendantChanges:
 			core.requestPump()
 		return
-	for event in due:
+	for event in dueRetries:
+		_processFocus(event, mayRetry=True)
+	for event in dueActivations:
 		_processFocus(event, mayRetry=False)
 	for event in found:
 		_processFocus(event)
