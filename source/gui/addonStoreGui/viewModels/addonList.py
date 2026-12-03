@@ -9,6 +9,7 @@ from enum import Enum
 
 from functools import lru_cache
 from locale import strxfrm
+import sys
 from datetime import datetime
 from typing import (
 	Any,
@@ -166,12 +167,16 @@ class AddonListItemVM(Generic[_AddonModelT]):  # noqa: UP046
 		return self.status == AvailableAddonStatus.AVAILABLE
 
 	def canUseInstallOverrideIncompatibilityAction(self) -> bool:
+		if sys.platform != "win32" and self.status == AvailableAddonStatus.MAY_WORK:
+			return self.model.canOverrideCompatibility
 		return self.status == AvailableAddonStatus.INCOMPATIBLE and self.model.canOverrideCompatibility
 
 	def canUseUpdateAction(self) -> bool:
 		return self.status == AvailableAddonStatus.UPDATE
 
 	def canUseUpdateOverrideIncompatibilityAction(self) -> bool:
+		if sys.platform != "win32" and self.status == AvailableAddonStatus.UPDATE_MAY_WORK:
+			return self.model.canOverrideCompatibility
 		return self.status == AvailableAddonStatus.UPDATE_INCOMPATIBLE and self.model.canOverrideCompatibility
 
 	def canUseReplaceAction(self) -> bool:

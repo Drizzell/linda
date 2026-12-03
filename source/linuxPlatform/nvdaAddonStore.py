@@ -1,11 +1,11 @@
-"""NVDA's add-on store on Linux: off until the user turns it on, and named as NVDA's.
+"""NVDA's add-on store on Linux: off until the user turns it on.
 
 The store at addonStore.nvaccess.org holds add-ons written for NVDA on Windows. Many of them do not
 work on Linux, and some keep Linda from starting, so Linda asks the store for nothing, not even its
 list, until the user has turned it on in its settings category and confirmed a warning. Without the
 store the same window still manages the installed add-ons and installs one from a file, and is
-called Add-ons; with it, it is the NVDA Add-on Store, a name that keeps NVDA because the add-ons are
-NVDA's (linuxPlatform.branding leaves the word alone in that name).
+called Add-ons; with it, it is the Add-on Store, by NVDA's own translation of that name, in which
+linuxPlatform.branding gives Linda where a language says NVDA.
 """
 
 import config
@@ -13,22 +13,13 @@ import wx
 
 from . import branding
 
-#: The store's name, NVDA's translated "Add-on Store" put after NVDA. Listed in
-#: branding.UPSTREAM_NAMED_MESSAGES, which keeps the word NVDA in it in every language.
-STORE_NAME = "NVDA {addonStore}"
-
 
 def isEnabled() -> bool:
 	return config.conf["addonStore"]["enabled"]
 
 
 def storeName() -> str:
-	return pgettext(
-		"addonStore",
-		# Translators: The name of NVDA's add-on store where a program other than NVDA uses it.
-		# {addonStore} is replaced with the translation of "Add-on Store". NVDA stays NVDA.
-		STORE_NAME,
-	).format(addonStore=pgettext("addonStore", "Add-on Store"))
+	return pgettext("addonStore", "Add-on Store")
 
 
 def windowName() -> str:

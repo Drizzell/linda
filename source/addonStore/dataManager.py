@@ -7,6 +7,7 @@ from copy import deepcopy  # noqa: I001
 import json
 import os
 import pathlib
+import sys
 import threading
 from typing import (
 	TYPE_CHECKING,
@@ -364,6 +365,8 @@ class _DataManager:
 		addonsPendingUpdate: dict[str, _AddonGUIModel] = {}
 		if config.conf["addonStore"]["allowIncompatibleUpdates"]:
 			updatableAddonStatuses.add(AvailableAddonStatus.UPDATE_INCOMPATIBLE)
+			if sys.platform != "win32":
+				updatableAddonStatuses.add(AvailableAddonStatus.UPDATE_MAY_WORK)
 			compatibleAddons = self.getLatestAddons(onDisplayableError)
 		else:
 			compatibleAddons = self.getLatestCompatibleAddons(onDisplayableError)

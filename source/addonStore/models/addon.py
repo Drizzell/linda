@@ -7,6 +7,7 @@ from collections.abc import Generator  # noqa: I001
 import dataclasses
 import json
 import os
+import sys
 from datetime import datetime
 from typing import (
 	TYPE_CHECKING,
@@ -192,9 +193,15 @@ class _AddonStoreModel(_AddonGUIModel):
 	@property
 	def platforms(self) -> tuple[str, ...]:
 		"""The store's listing does not say which platforms an add-on supports, so until its manifest is
-		read, it counts as written for NVDA on Windows, as every add-on was before manifests said."""
+		read, it counts as written for NVDA on Windows, as every add-on was before manifests said.
+		On Linux, a package read by linuxPlatform.addonPortability gives what its manifest lists."""
 		from addonHandler.addonVersionCheck import WINDOWS
 
+		if sys.platform != "win32":
+			from linuxPlatform import addonPortability
+
+			if (report := addonPortability.getReport(self)) is not None:
+				return report.platforms
 		return (WINDOWS,)
 
 	@property

@@ -13,6 +13,7 @@ from typing import (
 	cast,
 )
 from collections.abc import Iterable
+import sys
 import threading
 
 import wx
@@ -117,6 +118,22 @@ class AddonStoreVM:
 		for action in self.actionVMList:
 			action.actionTarget = selectedVM
 
+	def _linuxActions(self, selectedListItem: AddonListItemVM | None) -> list[AddonActionVM]:
+		if sys.platform == "win32":
+			return []
+		from linuxPlatform import addonPortability
+
+		return [
+			AddonActionVM(
+				# Translators: Label for an action that checks whether the selected add-on, which is not
+				# installed and does not say it supports Linux, may work on Linux, and offers to install it.
+				displayName=pgettext("addonStore", "Check for &Linux compatibility"),
+				actionHandler=lambda aVM: addonPortability.checkAndOfferInstall(self, aVM),
+				validCheck=addonPortability.canCheck,
+				actionTarget=selectedListItem,
+			),
+		]
+
 	def _makeActionsList(self):
 		selectedListItem: AddonListItemVM | None = self.listVM.getSelection()
 		return [
@@ -134,6 +151,7 @@ class AddonStoreVM:
 				validCheck=lambda aVM: aVM.canUseInstallOverrideIncompatibilityAction(),
 				actionTarget=selectedListItem,
 			),
+			*self._linuxActions(selectedListItem),
 			AddonActionVM(
 				# Translators: Label for an action that updates the selected addon
 				displayName=pgettext("addonStore", "&Update"),

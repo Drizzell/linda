@@ -5,6 +5,7 @@
 
 import enum  # noqa: I001
 import os
+import sys
 from pathlib import Path
 from typing import (
 	Protocol,
@@ -60,6 +61,11 @@ class AvailableAddonStatus(DisplayStringEnum):
 	Encourage the user to compare the version strings.
 	"""
 	INCOMPATIBLE = enum.auto()
+	MAY_WORK = enum.auto()
+	"""Does not say it supports the platform NVDA runs on, but its package depends on Windows not at all
+	or only in part (linuxPlatform.addonPortability), so it may work. Installs as an incompatible one."""
+	UPDATE_MAY_WORK = enum.auto()
+	"""An update that, as MAY_WORK, does not say it supports this platform but may work on it."""
 	DOWNLOADING = enum.auto()
 	DOWNLOAD_FAILED = enum.auto()
 	DOWNLOAD_SUCCESS = enum.auto()
@@ -91,6 +97,12 @@ class AvailableAddonStatus(DisplayStringEnum):
 			self.REPLACE_SIDE_LOAD: pgettext("addonStore", "Migrate to add-on store"),
 			# Translators: Status for addons shown in the add-on store dialog
 			self.INCOMPATIBLE: pgettext("addonStore", "Incompatible"),
+			# Translators: Status for addons shown in the add-on store dialog: an add-on not made for Linux
+			# whose code does not or only partly depend on Windows.
+			self.MAY_WORK: pgettext("addonStore", "May work on Linux"),
+			# Translators: Status for addons shown in the add-on store dialog: an update not made for Linux
+			# whose code does not or only partly depend on Windows.
+			self.UPDATE_MAY_WORK: pgettext("addonStore", "Update Available (may work on Linux)"),
 			# Translators: Status for addons shown in the add-on store dialog
 			self.DOWNLOADING: pgettext("addonStore", "Downloading"),
 			# Translators: Status for addons shown in the add-on store dialog
@@ -214,6 +226,14 @@ class _StatusFilterKey(DisplayStringEnum):
 			raise e  # noqa: TRY201
 
 
+def _mayWorkDespitePlatform(model: "_AddonGUIModel") -> bool:
+	if sys.platform == "win32":
+		return False
+	from linuxPlatform.addonPortability import mayWorkDespitePlatform
+
+	return mayWorkDespitePlatform(model)
+
+
 def _getDownloadableStatus(model: "_AddonGUIModel") -> AvailableAddonStatus | None:
 	from ..dataManager import addonDataManager
 
@@ -232,6 +252,8 @@ def _getDownloadableStatus(model: "_AddonGUIModel") -> AvailableAddonStatus | No
 
 		if not model.isCompatible:
 			# Installed incompatible add-ons have a status of disabled or running
+			if _mayWorkDespitePlatform(model):
+				return AvailableAddonStatus.MAY_WORK
 			return AvailableAddonStatus.INCOMPATIBLE
 
 		# Any compatible add-on which is not installed should be listed as available
@@ -320,6 +342,8 @@ def _getUpdateStatus(model: "_AddonGUIModel") -> AvailableAddonStatus | None:
 			# Add-on is installed and can be updated.
 			if model.isCompatible:
 				return AvailableAddonStatus.UPDATE
+			if _mayWorkDespitePlatform(model):
+				return AvailableAddonStatus.UPDATE_MAY_WORK
 			return AvailableAddonStatus.UPDATE_INCOMPATIBLE
 		case False:
 			# Add-on is not installed or cannot be updated.
@@ -453,6 +477,7 @@ _installingStatuses: set[AvailableAddonStatus] = {
 _updatableStatuses: set[AvailableAddonStatus] = {
 	AvailableAddonStatus.UPDATE,
 	AvailableAddonStatus.UPDATE_INCOMPATIBLE,
+	AvailableAddonStatus.UPDATE_MAY_WORK,
 	AvailableAddonStatus.REPLACE_SIDE_LOAD,
 }
 
@@ -465,6 +490,7 @@ _statusFilters: OrderedDict[_StatusFilterKey, set[AvailableAddonStatus]] = Order
 		.union(
 			{
 				AvailableAddonStatus.INCOMPATIBLE,
+				AvailableAddonStatus.MAY_WORK,
 				AvailableAddonStatus.AVAILABLE,
 			},
 		),

@@ -33,7 +33,7 @@ WARNING = "Add-on Store Warning dialog Add-ons are created by the NVDA community
 WARNING_CHECK_BOX = "Don't show this message again check box not checked Alt plus D"
 FETCH_FAILURE = "Add-on data update failure dialog Unable to fetch latest add-on data…"
 FETCH_FAILURE_TITLE = "Add-on data update failure"
-STORE = "NVDA Add-on Store - …"
+STORE = "Add-on Store - …"
 WELCOME = "Welcome to Linda dialog Welcome to Linda!…"
 DESKTOP_LAYOUT = "Keyboard layout: combo box desktop collapsed Alt plus K"
 EXIT_DIALOG = ("Exit Linda dialog", "What would you like to do? combo box Exit collapsed Alt plus D")
@@ -78,7 +78,7 @@ def step(desktop: DesktopSession, chord: str, *expected: str, timeout: float = 5
 def openAddonStore(desktop: DesktopSession, *expected: str) -> int:
 	step(desktop, "Insert+n", "Preferences sub Menu P 1 of 9")
 	step(desktop, "t", "View log L 1 of 6")
-	return step(desktop, "n", *expected)
+	return step(desktop, "a", *expected)
 
 
 def answerFetchFailure(desktop: DesktopSession, since: int) -> None:

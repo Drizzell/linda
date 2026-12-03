@@ -442,7 +442,7 @@ CATEGORY_NAMES = (
 	"Remote Access",
 	"Resource Monitor",
 	"Math",
-	"NVDA Add-on Store",
+	"Add-on Store",
 	"Advanced",
 )
 

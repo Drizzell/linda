@@ -3,6 +3,7 @@
 # This file is covered by the GNU General Public License.
 # See the file COPYING for more details.
 
+import sys
 from typing import TYPE_CHECKING
 
 import wx
@@ -39,12 +40,18 @@ def _platformsText(details: "_AddonGUIModel") -> str:
 			# {platform} is that platform, such as Linux.
 			"Supports {platform}",
 		).format(platform=getPlatformDisplayName(CURRENT_PLATFORM))
-	return pgettext(
+	text = pgettext(
 		"addonStore",
 		# Translators: In the details of an add-on that does not say it supports the platform NVDA runs
 		# on. {platforms} is what it lists, such as Windows.
 		"Made for {platforms}",
 	).format(platforms=", ".join(getPlatformDisplayName(platform) for platform in details.platforms))
+	if sys.platform != "win32":
+		from linuxPlatform import addonPortability
+
+		if (report := addonPortability.getReport(details)) is not None:
+			text += ". " + addonPortability.describe(report)
+	return text
 
 
 class AddonDetails(

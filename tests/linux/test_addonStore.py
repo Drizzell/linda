@@ -5,7 +5,7 @@ nix develop . -c tests/linux/rig python3 -m pytest -q tests/linux/test_addonStor
 Each test points the store at a small HTTP server in the test process, on the rig's loopback, which
 serves a few add-ons in the store's own format and records every request. Off, the window that opens
 from the Tools menu is called Add-ons and manages the installed add-ons, and the server hears
-nothing; on, it is the NVDA Add-on Store.
+nothing; on, it is the Add-on Store.
 """
 
 import json
@@ -31,7 +31,7 @@ GTK = ("gtkFixture", "Fixture window")
 AT_START = ("Fixture window", "Press me button Does nothing Alt plus P")
 WARNING = "Add-on Store Warning dialog Add-ons are created by the NVDA community…"
 WARNING_CHECK_BOX = "Don't show this message again check box not checked Alt plus D"
-STORE_NAME = "NVDA Add-on Store"
+STORE_NAME = "Add-on Store"
 SWITCH_OFF = f"Enable the {STORE_NAME} check box not checked…"
 SWITCH_ON = f"Enable the {STORE_NAME} check box checked…"
 TURN_ON_WARNING = f"{STORE_NAME} dialog The {STORE_NAME} holds add-ons written for NVDA on Windows.…"
@@ -260,7 +260,7 @@ def test_onTheStoreIsAskedAtStartAndDaily(tmp_path: Path, store: StoreServer):
 	assert store.requests.count("/cacheHash.json") == 3, store.requests
 
 
-def test_theStoreIsNamedNvdasInEveryLanguage(tmp_path: Path):
+def test_theStoreIsNamedWithoutNvdaInEveryLanguage(tmp_path: Path):
 	done = harness.runChild(
 		tmp_path,
 		"""
@@ -272,7 +272,6 @@ def test_theStoreIsNamedNvdasInEveryLanguage(tmp_path: Path):
 			languageHandler.setLanguage(language)
 			result[language] = {
 				"store": nvdaAddonStore.storeName(),
-				"translated": pgettext("addonStore", "Add-on Store"),
 				"renamed": _("Exit NVDA"),
 			}
 		""",
@@ -280,9 +279,9 @@ def test_theStoreIsNamedNvdasInEveryLanguage(tmp_path: Path):
 	)
 	done.assertClean()
 	for language, names in done.value.items():
-		assert names["store"] == f"NVDA {names['translated']}", language
+		assert "NVDA" not in names["store"], language
 		assert "Linda" in names["renamed"] and "NVDA" not in names["renamed"], language
-	assert done.value["en"]["store"] == "NVDA Add-on Store"
+	assert done.value["en"]["store"] == "Add-on Store"
 
 
 def sessionConfig(directory: Path, store: StoreServer, *, enabled: bool | None = None) -> Path:
@@ -419,7 +418,7 @@ def test_switchWarnsAndOnTheStoreIsAsked(desktop: DesktopSession, store: StoreSe
 	assert store.requests == []
 
 	openToolsMenu(desktop)
-	step(desktop, "n", WARNING, WARNING_CHECK_BOX)
+	step(desktop, "a", WARNING, WARNING_CHECK_BOX)
 	# Its first add-on is chosen and its details filled while the window is still being shown, which
 	# crashed GTK's text view while the details were frozen.
 	step(desktop, "Return", f"{STORE_NAME} - …")
