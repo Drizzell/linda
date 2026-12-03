@@ -1551,8 +1551,9 @@ class TableRowItem(AtSpi):
 		states = super().states
 		rowTable = self._rowTable
 		if rowTable is not None and handler.isETable(rowTable[0]):
-			# Evolution's list never marks a row selected, the one its cursor is on included, so a
-			# selectable row would always be said to be not selected.
+			# Evolution's list never marks a row selected, the one its cursor is on included, though it
+			# calls every row selectable, so each would be said to be not selected.
+			states.discard(State.SELECTABLE)
 			return states
 		# GTK 3 says nothing of a row being selectable; it is, and NVDA leaves the selection of a
 		# selectable item unsaid.

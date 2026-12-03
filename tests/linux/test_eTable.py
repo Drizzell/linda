@@ -36,7 +36,7 @@ class FakeClient:
 	def states(self, node):
 		if node == LIST:
 			return frozenset({"manages-descendants", "showing"})
-		return frozenset({"focusable", "showing", "transient"})
+		return frozenset({"focusable", "selectable", "showing", "transient"})
 
 	def attributes(self, node):
 		return self.listAttributes if node == LIST else {}
