@@ -20,7 +20,9 @@ use futures_util::future::{
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use mirror::client::{Client, Transport, is_connection_lost, is_gone, is_unknown_method};
-use mirror::consts::{IFACE_ACCESSIBLE, IFACE_APPLICATION, IFACE_PROPERTIES, ROOT_PATH};
+use mirror::consts::{
+    IFACE_ACCESSIBLE, IFACE_APPLICATION, IFACE_COLLECTION, IFACE_PROPERTIES, ROOT_PATH,
+};
 use mirror::decode;
 use mirror::discovery::{self, Timeouts};
 use mirror::{app, time};
@@ -63,6 +65,20 @@ const IGNORED_STATES: [&str; 6] = [
 ];
 /// Changes are gathered this long after the first before the changed parts are walked again.
 const COALESCE: Duration = Duration::from_millis(100);
+/// Delays between Chromium structural reconciliation checks after user/DOM activity, followed by
+/// a steady low-frequency fallback to catch SPA updates when Chromium omits ChildrenChanged
+/// signals for ignored generic <div> wrappers (issue #110).
+const RECONCILE_DELAYS: [Duration; 4] = [
+    Duration::from_millis(150),
+    Duration::from_millis(450),
+    Duration::from_millis(900),
+    Duration::from_millis(2000),
+];
+/// Skip Collection.GetMatches structural reconciliation on enormous documents so huge pages keep
+/// full responsiveness.
+const MAX_RECONCILE_OBJECTS: usize = 15_000;
+const MAX_RECONCILE_ADD_RUNS: usize = 16;
+const MAX_RECONCILE_PARENT_HOPS: usize = 16;
 /// The top of a large document is returned once this many objects are complete, or once this much
 /// time has passed, whichever comes first.
 const FIRST_PART_OBJECTS: usize = 2_000;
@@ -141,6 +157,10 @@ impl App {
 
     fn is_gecko(&self) -> bool {
         self.toolkit.eq_ignore_ascii_case("gecko")
+    }
+
+    fn is_chromium(&self) -> bool {
+        self.toolkit.eq_ignore_ascii_case("chromium")
     }
 
     fn take_note(&self, info: &mut Map<String, Value>) {
@@ -226,6 +246,22 @@ struct Pending {
     /// again and carries "loadComplete" with it, because Chromium withholds children-changed
     /// signals while a page is still loading.
     load_complete: bool,
+    /// Explicit full re-walk requested when buffer storage could not wholly apply an update batch.
+    resync: bool,
+    /// Whether the most recent walk hit MAX_OBJECTS or MAX_WALK_TIME (so GetMatches diffing is
+    /// skipped to avoid false diffs against unwalked tail nodes).
+    truncated: bool,
+    /// Document root returned UnknownMethod for Collection.GetMatches; do not retry reconciliation.
+    collection_unsupported: bool,
+    /// A Chromium structural reconciliation task is in flight for this document.
+    reconciling: bool,
+    /// Next scheduled Chromium structural reconciliation check, if any.
+    reconcile_due: Option<Instant>,
+    /// Index into `RECONCILE_DELAYS` for the next scheduled check.
+    reconcile_stage: u8,
+    /// (live count, FNV-1a hash) of the last live tree that triggered a reconcile invalidation,
+    /// preventing repeated invalidations if a browser quirk leaves a node unwalked.
+    last_reconcile_fingerprint: Option<(usize, u64)>,
     /// The first few signals behind the next update, for its info.
     why: Vec<String>,
     /// Wakes an in-flight or_cancel wait immediately when this document is unwatched or superseded.
@@ -277,6 +313,8 @@ fn mark_unwatched(d: &Doc) {
     let waker = {
         let mut p = d.p.borrow_mut();
         p.unwatched = true;
+        p.resync = false;
+        p.reconcile_due = None;
         p.cancel_waker.take()
     };
     if let Some(w) = waker {
@@ -332,6 +370,10 @@ fn abort_render(
         p.early.clear();
         p.invalid.clear();
         p.load_complete = false;
+        p.resync = false;
+        p.reconciling = false;
+        p.reconcile_due = None;
+        p.last_reconcile_fingerprint = None;
         p.url_check = false;
         p.since = None;
         p.why.clear();
@@ -610,6 +652,61 @@ impl State {
         self.emit(&d.bus, &d.root, &[event], None, Map::new());
     }
 
+    fn is_chromium_bus(&self, bus: &str) -> bool {
+        self.apps
+            .borrow()
+            .get(bus)
+            .is_some_and(|a| a.is_chromium())
+    }
+
+    fn trigger_reconcile_doc(&self, d: &Doc) {
+        let mut p = d.p.borrow_mut();
+        if p.unwatched || p.collection_unsupported || p.truncated {
+            return;
+        }
+        let target = Instant::now() + RECONCILE_DELAYS[0];
+        p.reconcile_stage = 0;
+        p.last_reconcile_fingerprint = None;
+        p.reconcile_due = Some(match p.reconcile_due {
+            Some(existing) if existing < target => existing,
+            _ => target,
+        });
+    }
+
+    fn schedule_reconcile_doc(&self, d: &Doc, stage: u8) {
+        let mut p = d.p.borrow_mut();
+        if p.unwatched || p.collection_unsupported || p.truncated || p.reconcile_due.is_some() {
+            return;
+        }
+        let idx = usize::from(stage).min(RECONCILE_DELAYS.len() - 1);
+        p.reconcile_stage = idx as u8;
+        p.reconcile_due = Some(Instant::now() + RECONCILE_DELAYS[idx]);
+    }
+
+    fn request_reconcile(&self, bus: &str, doc: &str) {
+        if !self.is_chromium_bus(bus) {
+            return;
+        }
+        if let Some(d) = self.doc(bus, doc) {
+            self.trigger_reconcile_doc(&d);
+        }
+    }
+
+    fn request_resync(&self, bus: &str, doc: &str) {
+        if let Some(d) = self.doc(bus, doc) {
+            let mut p = d.p.borrow_mut();
+            if p.unwatched {
+                return;
+            }
+            p.resync = true;
+            p.last_reconcile_fingerprint = None;
+            p.reconcile_due = None;
+            if p.why.len() < 8 {
+                p.why.push("resync".to_owned());
+            }
+        }
+    }
+
     /// Marks the rendered object nearest path as changed, in whichever watched document holds it.
     fn invalidate(&self, bus: &str, path: &str, why: &str) {
         for d in self.docs_of(bus) {
@@ -630,6 +727,7 @@ impl State {
                     p.why
                         .push(format!("{why} {}", path.rsplit('/').next().unwrap_or("")));
                 }
+                p.last_reconcile_fingerprint = None;
                 p.invalid.insert(t);
                 p.since.get_or_insert_with(Instant::now);
             }
@@ -708,18 +806,43 @@ impl State {
                 match (state, root) {
                     // A link to a place in the same page moves focus to the document, and nothing else
                     // says the address changed.
-                    ("focused", Some(d)) if e.detail1 == 1 => self.check_url(&d),
+                    ("focused", Some(d)) if e.detail1 == 1 => {
+                        self.check_url(&d);
+                        if self.is_chromium_bus(&e.sender) {
+                            self.trigger_reconcile_doc(&d);
+                        }
+                    }
+                    ("focused", None) if e.detail1 == 1 => {
+                        if self.is_chromium_bus(&e.sender) {
+                            for d in self.docs_of(&e.sender) {
+                                if d.objs.borrow().contains_key(&e.path) {
+                                    self.trigger_reconcile_doc(&d);
+                                }
+                            }
+                        }
+                    }
                     ("defunct", Some(d)) if e.detail1 == 1 => {
                         self.lifecycle(&d, "gone");
                         self.drop_doc(&d);
                     }
                     ("busy", Some(_)) => {}
                     (s, _) if IGNORED_STATES.contains(&s) => {}
-                    _ => self.invalidate(
-                        &e.sender,
-                        &e.path,
-                        &format!("state-changed:{} {}", e.minor, e.detail1),
-                    ),
+                    _ => {
+                        self.invalidate(
+                            &e.sender,
+                            &e.path,
+                            &format!("state-changed:{} {}", e.minor, e.detail1),
+                        );
+                        if matches!(state, "selected" | "checked" | "pressed" | "expanded")
+                            && self.is_chromium_bus(&e.sender)
+                        {
+                            for d in self.docs_of(&e.sender) {
+                                if d.root == e.path || d.objs.borrow().contains_key(&e.path) {
+                                    self.trigger_reconcile_doc(&d);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             ("Object", "PropertyChange") => {
@@ -728,6 +851,9 @@ impl State {
                     && let Some(d) = self.doc(&e.sender, &e.path)
                 {
                     self.check_url(&d);
+                    if self.is_chromium_bus(&e.sender) {
+                        self.trigger_reconcile_doc(&d);
+                    }
                 }
             }
             _ => {}
@@ -808,27 +934,37 @@ impl State {
     }
 
     /// Documents whose changes have waited long enough, and when the next one will have.
-    fn due(&self, now: Instant) -> (Vec<Rc<Doc>>, Option<Instant>) {
+    fn due(&self, now: Instant) -> (Vec<Rc<Doc>>, Option<Instant>, Vec<Rc<Doc>>) {
         let mut ready = Vec::new();
+        let mut reconcile = Vec::new();
         let mut next: Option<Instant> = None;
         for d in self.docs.borrow().values() {
             let p = d.p.borrow();
-            if p.walking || p.updating || p.unwatched {
+            if p.walking || p.updating || p.reconciling || p.unwatched {
                 continue;
             }
-            if p.load_complete {
+            if p.resync || p.load_complete {
                 ready.push(d.clone());
                 continue;
             }
-            let Some(since) = p.since else { continue };
-            let at = since + COALESCE;
-            if at <= now {
-                ready.push(d.clone());
-            } else {
-                next = Some(next.map_or(at, |n| n.min(at)));
+            if let Some(since) = p.since {
+                let at = since + COALESCE;
+                if at <= now {
+                    ready.push(d.clone());
+                } else {
+                    next = Some(next.map_or(at, |n| n.min(at)));
+                }
+                continue;
+            }
+            if let Some(due) = p.reconcile_due {
+                if due <= now {
+                    reconcile.push(d.clone());
+                } else {
+                    next = Some(next.map_or(due, |n| n.min(due)));
+                }
             }
         }
-        (ready, next)
+        (ready, next, reconcile)
     }
 }
 
@@ -1461,6 +1597,7 @@ async fn render_doc(
     let early = {
         let mut p = d.p.borrow_mut();
         p.walking = false;
+        p.truncated = walk.truncated;
         p.cancel_waker = None;
         std::mem::take(&mut p.early)
     };
@@ -1469,6 +1606,9 @@ async fn render_doc(
         if seen.insert(path.clone()) {
             st.invalidate(&d.bus, &path, &why);
         }
+    }
+    if app.is_chromium() && !walk.truncated {
+        st.schedule_reconcile_doc(&d, 2);
     }
 }
 
@@ -1568,7 +1708,17 @@ fn merge(
                 continue;
             }
             if let Some(o) = objs.get(&p) {
-                stack.extend(o.children.iter().cloned());
+                for c in &o.children {
+                    // Only remove children that still belong to `p`; a child already reparented
+                    // into another live subtree must not be evicted when its former parent merges.
+                    if objs
+                        .get(c)
+                        .and_then(|child| child.parent.as_deref())
+                        == Some(p.as_str())
+                    {
+                        stack.push(c.clone());
+                    }
+                }
             }
             remove.push(p);
         }
@@ -1649,6 +1799,7 @@ async fn full_rewalk(
             *objs = std::mem::take(&mut walk.objs);
             apply_marks(&mut objs, marks, true);
         }
+        d.p.borrow_mut().truncated = walk.truncated;
         if has_content && let Some(rid) = root_id {
             if crate::render::is_named_path(&d.root) {
                 named_ids.insert(rid);
@@ -1675,11 +1826,12 @@ async fn full_rewalk(
 }
 
 async fn update_task(st: Rc<State>, d: Rc<Doc>) {
-    let (load_complete, invalid, url_check, signals) = {
+    let (resync, load_complete, invalid, url_check, signals) = {
         let mut p = d.p.borrow_mut();
         p.since = None;
         p.updating = true;
         (
+            std::mem::take(&mut p.resync),
             std::mem::take(&mut p.load_complete),
             std::mem::take(&mut p.invalid),
             std::mem::take(&mut p.url_check),
@@ -1699,10 +1851,15 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
     let mut stream = None;
     let mut info = Map::new();
     let mut did_full_walk = false;
-    if load_complete && d.objs.borrow().len() <= FULL_RELOAD_OBJECTS {
+    if resync || (load_complete && d.objs.borrow().len() <= FULL_RELOAD_OBJECTS) {
         match full_rewalk(&st, &app, &d, &mut info).await {
             FullRewalk::Done(full_stream) => {
-                events.push("loadComplete");
+                if resync {
+                    events.push("resync");
+                }
+                if load_complete {
+                    events.push("loadComplete");
+                }
                 stream = full_stream;
                 did_full_walk = true;
             }
@@ -1717,7 +1874,8 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
                     && !is_aborted(&st, &d)
                 {
                     let mut p = d.p.borrow_mut();
-                    p.load_complete = true;
+                    p.resync |= resync;
+                    p.load_complete |= load_complete;
                     p.invalid.extend(invalid);
                     p.url_check |= url_check;
                     p.why.extend(signals);
@@ -1870,6 +2028,8 @@ async fn update_task(st: Rc<State>, d: Rc<Doc>) {
                         return;
                     }
                 }
+            } else if app.is_chromium() && route_changed(&old_url, &url) {
+                st.trigger_reconcile_doc(&d);
             }
         }
     }
@@ -1893,6 +2053,9 @@ fn end_update(st: &State, d: &Rc<Doc>) {
             p.early.clear();
             p.invalid.clear();
             p.load_complete = false;
+            p.resync = false;
+            p.reconcile_due = None;
+            p.last_reconcile_fingerprint = None;
             p.url_check = false;
             p.since = None;
             p.why.clear();
@@ -1906,6 +2069,442 @@ fn end_update(st: &State, d: &Rc<Doc>) {
             st.invalidate(&d.bus, &path, &why);
         }
     }
+    if st.is_chromium_bus(&d.bus) {
+        st.schedule_reconcile_doc(d, (RECONCILE_DELAYS.len() - 1) as u8);
+    }
+}
+
+fn fingerprint_paths(paths: &[String]) -> (usize, u64) {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for path in paths {
+        for b in path.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (paths.len(), hash)
+}
+
+fn dfs_order_in_objs(objs: &HashMap<String, Obj>, root: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(objs.len().saturating_sub(1));
+    let mut seen: HashSet<&str> = HashSet::with_capacity(objs.len());
+    seen.insert(root);
+    let mut stack: Vec<&str> = Vec::new();
+    if let Some(r) = objs.get(root) {
+        for c in r.children.iter().rev() {
+            stack.push(c.as_str());
+        }
+    }
+    while let Some(path) = stack.pop() {
+        if !seen.insert(path) {
+            continue;
+        }
+        out.push(path.to_owned());
+        if let Some(o) = objs.get(path) {
+            for c in o.children.iter().rev() {
+                stack.push(c.as_str());
+            }
+        }
+    }
+    out
+}
+
+fn lca_in_objs(
+    objs: &HashMap<String, Obj>,
+    a: Option<&str>,
+    b: Option<&str>,
+    root: &str,
+) -> String {
+    let (Some(mut ca), Some(mut cb)) = (a, b) else {
+        return a.or(b).unwrap_or(root).to_owned();
+    };
+    let mut ancestors: HashSet<&str> = HashSet::new();
+    loop {
+        if !ancestors.insert(ca) {
+            break;
+        }
+        if ca == root {
+            break;
+        }
+        let Some(p) = objs.get(ca).and_then(|o| o.parent.as_deref()) else {
+            break;
+        };
+        ca = p;
+    }
+    let mut visited: HashSet<&str> = HashSet::new();
+    loop {
+        if ancestors.contains(cb) {
+            return cb.to_owned();
+        }
+        if !visited.insert(cb) || cb == root {
+            break;
+        }
+        let Some(p) = objs.get(cb).and_then(|o| o.parent.as_deref()) else {
+            break;
+        };
+        cb = p;
+    }
+    root.to_owned()
+}
+
+struct ReconcileAddRun {
+    start: usize,
+    end: usize,
+    prev_known: Option<String>,
+    next_known: Option<String>,
+}
+
+struct ReconcilePlan {
+    invalid: HashSet<String>,
+    add_runs: Vec<ReconcileAddRun>,
+    reorder_check: Option<(String, String)>,
+}
+
+impl ReconcilePlan {
+    fn is_empty(&self) -> bool {
+        self.invalid.is_empty() && self.add_runs.is_empty() && self.reorder_check.is_none()
+    }
+}
+
+/// Pure structural diff between the engine's cached document tree (`objs`) and the canonical DFS
+/// pre-order list of live descendants (`live`) returned by `Collection.GetMatches`.
+fn plan_reconcile(objs: &HashMap<String, Obj>, root: &str, live: &[String]) -> ReconcilePlan {
+    let mut live_set: HashSet<&str> = HashSet::with_capacity(live.len() + 1);
+    live_set.insert(root);
+    for path in live {
+        live_set.insert(path.as_str());
+    }
+
+    let mut invalid = HashSet::new();
+    // 1. Removed nodes: invalidate the nearest ancestor still alive in `live_set`.
+    for (path, obj) in objs {
+        if path == root || live_set.contains(path.as_str()) {
+            continue;
+        }
+        let mut cur = obj.parent.as_deref();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut survivor = root;
+        while let Some(p) = cur {
+            if !seen.insert(p) {
+                break;
+            }
+            if live_set.contains(p) {
+                survivor = p;
+                break;
+            }
+            cur = objs.get(p).and_then(|o| o.parent.as_deref());
+        }
+        invalid.insert(survivor.to_owned());
+    }
+
+    // 2. Added nodes: group contiguous unknown runs in DFS pre-order so resolving the run's
+    //    endpoints with `parent_of` locates the containing parent(s) in O(runs) RPCs.
+    let mut add_runs = Vec::new();
+    let mut i = 0;
+    while i < live.len() {
+        if objs.contains_key(&live[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let prev_known = if start > 0 && objs.contains_key(&live[start - 1]) {
+            Some(live[start - 1].clone())
+        } else {
+            None
+        };
+        while i < live.len() && !objs.contains_key(&live[i]) {
+            i += 1;
+        }
+        let end = i - 1;
+        let next_known = if i < live.len() && objs.contains_key(&live[i]) {
+            Some(live[i].clone())
+        } else {
+            None
+        };
+        add_runs.push(ReconcileAddRun {
+            start,
+            end,
+            prev_known,
+            next_known,
+        });
+    }
+
+    // 3. Pure reorders / reparentings when the path sets match exactly.
+    let mut reorder_check = None;
+    if invalid.is_empty() && add_runs.is_empty() {
+        let cached = dfs_order_in_objs(objs, root);
+        if cached.len() != live.len() {
+            invalid.insert(root.to_owned());
+        } else {
+            for (expected, actual) in cached.iter().zip(live.iter()) {
+                if expected != actual {
+                    reorder_check = Some((expected.clone(), actual.clone()));
+                    break;
+                }
+            }
+        }
+    }
+
+    ReconcilePlan {
+        invalid,
+        add_runs,
+        reorder_check,
+    }
+}
+
+async fn find_known_ancestor(
+    st: &Rc<State>,
+    d: &Rc<Doc>,
+    client: &Rc<Client>,
+    start_path: &str,
+    stop_at: Option<&str>,
+    live_set: &HashSet<String>,
+) -> Option<Option<String>> {
+    let mut cur = start_path.to_owned();
+    let mut seen: HashSet<String> = HashSet::new();
+    for _ in 0..MAX_RECONCILE_PARENT_HOPS {
+        if !seen.insert(cur.clone()) {
+            return Some(None);
+        }
+        let Some(parent) = or_cancel(st, d, parent_of(client, &cur)).await else {
+            return None;
+        };
+        let Some(parent) = parent else {
+            return Some(None);
+        };
+        if stop_at.is_some_and(|s| s == parent) {
+            return Some(Some(parent));
+        }
+        if live_set.contains(&parent) && d.objs.borrow().contains_key(&parent) {
+            return Some(Some(parent));
+        }
+        if parent == d.root {
+            return Some(Some(d.root.clone()));
+        }
+        cur = parent;
+    }
+    Some(None)
+}
+
+fn finish_reconcile(st: &State, d: &Rc<Doc>, next_stage: Option<u8>) {
+    let aborted = is_aborted(st, d);
+    let mut p = d.p.borrow_mut();
+    p.reconciling = false;
+    p.cancel_waker = None;
+    if aborted || p.collection_unsupported || p.truncated {
+        p.reconcile_due = None;
+        return;
+    }
+    if let Some(stage) = next_stage
+        && p.reconcile_due.is_none()
+    {
+        let idx = usize::from(stage).min(RECONCILE_DELAYS.len() - 1);
+        p.reconcile_stage = idx as u8;
+        p.reconcile_due = Some(Instant::now() + RECONCILE_DELAYS[idx]);
+    }
+}
+
+async fn reconcile_task(st: Rc<State>, d: Rc<Doc>) {
+    let stage = {
+        let mut p = d.p.borrow_mut();
+        p.reconcile_due = None;
+        p.reconcile_stage
+    };
+    if is_aborted(&st, &d) {
+        finish_reconcile(&st, &d, None);
+        return;
+    }
+    let Some(app) = st.apps.borrow().get(&d.bus).cloned() else {
+        finish_reconcile(&st, &d, None);
+        return;
+    };
+    if !app.is_chromium() || d.p.borrow().collection_unsupported || d.p.borrow().truncated {
+        finish_reconcile(&st, &d, None);
+        return;
+    }
+    let steady_stage = (RECONCILE_DELAYS.len() - 1) as u8;
+    if d.objs.borrow().len() > MAX_RECONCILE_OBJECTS {
+        finish_reconcile(&st, &d, Some(steady_stage));
+        return;
+    }
+    let client = app.client();
+    let max_count = (MAX_RECONCILE_OBJECTS + 1) as i32;
+    let Some(reply) = or_cancel(
+        &st,
+        &d,
+        client.call(
+            &d.root,
+            IFACE_COLLECTION,
+            "GetMatches",
+            &(crate::walk::match_all(), crate::walk::SORT_CANONICAL, max_count, true),
+        ),
+    )
+    .await
+    else {
+        finish_reconcile(&st, &d, None);
+        return;
+    };
+    if is_aborted(&st, &d) {
+        finish_reconcile(&st, &d, None);
+        return;
+    }
+    let msg = match reply {
+        Ok(m) => m,
+        Err(e) => {
+            if is_unknown_method(&e) {
+                d.p.borrow_mut().collection_unsupported = true;
+                finish_reconcile(&st, &d, None);
+                return;
+            }
+            if client.transport == Transport::PeerToPeer
+                && let Some(lost) = client.lost()
+            {
+                let why = format!("its peer-to-peer connection was lost during reconcile: {lost}");
+                let _ = or_cancel(&st, &d, st.fall_back(&app, &client, why)).await;
+                finish_reconcile(&st, &d, Some(stage));
+                return;
+            }
+            finish_reconcile(&st, &d, Some(stage.saturating_add(1).min(steady_stage)));
+            return;
+        }
+    };
+    let Ok(refs) = decode::children(&msg) else {
+        finish_reconcile(&st, &d, Some(stage.saturating_add(1).min(steady_stage)));
+        return;
+    };
+    let mut live = Vec::with_capacity(refs.len());
+    let mut live_set: HashSet<String> = HashSet::with_capacity(refs.len() + 1);
+    live_set.insert(d.root.clone());
+    for r in refs {
+        if r.bus != d.bus || r.is_null() || r.path == d.root {
+            continue;
+        }
+        if live_set.insert(r.path.clone()) {
+            live.push(r.path);
+        }
+    }
+    if live.len() > MAX_RECONCILE_OBJECTS {
+        finish_reconcile(&st, &d, Some(steady_stage));
+        return;
+    }
+    let fp = fingerprint_paths(&live);
+    let plan = {
+        let objs = d.objs.borrow();
+        plan_reconcile(&objs, &d.root, &live)
+    };
+    if plan.is_empty() {
+        d.p.borrow_mut().last_reconcile_fingerprint = None;
+        finish_reconcile(&st, &d, Some(stage.saturating_add(1).min(steady_stage)));
+        return;
+    }
+    if d.p.borrow().last_reconcile_fingerprint == Some(fp) {
+        finish_reconcile(&st, &d, Some(steady_stage));
+        return;
+    }
+
+    let mut to_invalidate = plan.invalid;
+    let mut need_resync = false;
+    if plan.add_runs.len() > MAX_RECONCILE_ADD_RUNS {
+        need_resync = true;
+    } else {
+        for run in plan.add_runs {
+            let first = &live[run.start];
+            let Some(anc_first) =
+                find_known_ancestor(&st, &d, &client, first, None, &live_set).await
+            else {
+                finish_reconcile(&st, &d, None);
+                return;
+            };
+            let anc_last = if run.end > run.start {
+                let last = &live[run.end];
+                let Some(found) =
+                    find_known_ancestor(&st, &d, &client, last, Some(first.as_str()), &live_set)
+                        .await
+                else {
+                    finish_reconcile(&st, &d, None);
+                    return;
+                };
+                match found {
+                    Some(ref p) if p == first => anc_first.clone(),
+                    other => other,
+                }
+            } else {
+                anc_first.clone()
+            };
+            // Every known ancestor of any node inside a contiguous unknown DFS run lies on the
+            // chain from `anc_first` up to `anc_last`. Inserting both ensures `targets()` marks
+            // the entire chain dirty so `reuse` cannot skip an intermediate updated container.
+            let mut unresolved = false;
+            if let Some(a) = anc_first {
+                to_invalidate.insert(a);
+            } else {
+                unresolved = true;
+            }
+            if let Some(b) = anc_last {
+                to_invalidate.insert(b);
+            } else {
+                unresolved = true;
+            }
+            if unresolved {
+                let objs = d.objs.borrow();
+                if let Some(prev) = run.prev_known.as_deref() {
+                    to_invalidate.insert(prev.to_owned());
+                }
+                let fallback = lca_in_objs(
+                    &objs,
+                    run.prev_known.as_deref(),
+                    run.next_known.as_deref(),
+                    &d.root,
+                );
+                to_invalidate.insert(fallback);
+            }
+        }
+    }
+    if !need_resync
+        && to_invalidate.is_empty()
+        && let Some((expected, actual)) = plan.reorder_check
+    {
+        {
+            let objs = d.objs.borrow();
+            if let Some(p) = objs.get(&expected).and_then(|o| o.parent.clone()) {
+                to_invalidate.insert(p);
+            }
+            if let Some(p) = objs.get(&actual).and_then(|o| o.parent.clone()) {
+                to_invalidate.insert(p);
+            }
+        }
+        let Some(new_parent) = or_cancel(&st, &d, parent_of(&client, &actual)).await else {
+            finish_reconcile(&st, &d, None);
+            return;
+        };
+        if let Some(p) = new_parent
+            && d.objs.borrow().contains_key(&p)
+        {
+            to_invalidate.insert(p);
+        }
+        if to_invalidate.is_empty() {
+            need_resync = true;
+        }
+    }
+
+    if need_resync {
+        let mut p = d.p.borrow_mut();
+        p.resync = true;
+        p.why.push("reconcile".to_owned());
+        p.since.get_or_insert_with(Instant::now);
+    } else {
+        for target in to_invalidate {
+            st.invalidate(&d.bus, &target, "reconcile");
+        }
+    }
+    {
+        let mut p = d.p.borrow_mut();
+        p.last_reconcile_fingerprint = Some(fp);
+        p.url_check = true;
+    }
+    finish_reconcile(&st, &d, Some(1));
 }
 
 enum Wake {
@@ -1935,6 +2534,14 @@ fn dispatch_request(
         }
         Request::Unwatch { bus, doc } => {
             st.unwatch(&bus, &doc);
+            true
+        }
+        Request::Reconcile { bus, doc } => {
+            st.request_reconcile(&bus, &doc);
+            true
+        }
+        Request::Resync { bus, doc } => {
+            st.request_resync(&bus, &doc);
             true
         }
         Request::CancelRender => {
@@ -1982,10 +2589,14 @@ async fn run_with_state(st: Rc<State>, inbox: Arc<Inbox>) {
     'run: loop {
         tasks.extend(st.spawned.borrow_mut().drain(..));
         let now = Instant::now();
-        let (ready, next) = st.due(now);
+        let (ready, next, reconciles) = st.due(now);
         for d in ready {
             d.p.borrow_mut().updating = true;
             tasks.push(Box::pin(update_task(st.clone(), d)));
+        }
+        for d in reconciles {
+            d.p.borrow_mut().reconciling = true;
+            tasks.push(Box::pin(reconcile_task(st.clone(), d)));
         }
         if next != timer.as_ref().map(|t| t.0) {
             timer = next.and_then(|at| {
@@ -4514,5 +5125,417 @@ mod tests {
         let _ = zbus::block_on(client_conn.close());
         let _ = server.join();
         crate::named::clear();
+    }
+
+    #[test]
+    fn merge_keeps_reparented_children_when_former_parent_updates() {
+        let mut objs = HashMap::new();
+        objs.insert(
+            "/doc".into(),
+            Obj {
+                children: vec!["/old_parent".into(), "/new_parent".into()],
+                ..Default::default()
+            },
+        );
+        objs.insert(
+            "/old_parent".into(),
+            Obj {
+                parent: Some("/doc".into()),
+                // Still lists `/moved` as an old child before `/old_parent` itself merges.
+                children: vec!["/moved".into(), "/gone".into()],
+                ..Default::default()
+            },
+        );
+        objs.insert(
+            "/new_parent".into(),
+            Obj {
+                parent: Some("/doc".into()),
+                children: vec!["/moved".into()],
+                ..Default::default()
+            },
+        );
+        objs.insert(
+            "/moved".into(),
+            Obj {
+                parent: Some("/new_parent".into()),
+                children: vec!["/moved_leaf".into()],
+                ..Default::default()
+            },
+        );
+        objs.insert(
+            "/moved_leaf".into(),
+            Obj {
+                parent: Some("/moved".into()),
+                ..Default::default()
+            },
+        );
+        objs.insert(
+            "/gone".into(),
+            Obj {
+                parent: Some("/old_parent".into()),
+                ..Default::default()
+            },
+        );
+
+        let mut found = HashMap::new();
+        found.insert(
+            "/old_parent".into(),
+            Obj {
+                children: Vec::new(),
+                ..Default::default()
+            },
+        );
+
+        merge(&mut objs, found, &["/old_parent".into()], &HashSet::new());
+
+        assert!(!objs.contains_key("/gone"), "unreparented old child must be evicted");
+        assert!(objs.contains_key("/moved"), "reparented child must survive old parent merge");
+        assert!(
+            objs.contains_key("/moved_leaf"),
+            "descendants of reparented child must survive old parent merge"
+        );
+        assert_eq!(
+            objs.get("/moved").and_then(|o| o.parent.as_deref()),
+            Some("/new_parent")
+        );
+    }
+
+    #[test]
+    fn plan_reconcile_detects_removals_add_runs_and_reorders() {
+        let mut objs = HashMap::new();
+        objs.insert(
+            "/doc".into(),
+            Obj {
+                children: vec!["/box".into(), "/footer".into()],
+                ..Default::default()
+            },
+        );
+        objs.insert(
+            "/box".into(),
+            Obj {
+                parent: Some("/doc".into()),
+                children: vec!["/tab_a".into()],
+                ..Default::default()
+            },
+        );
+        objs.insert(
+            "/tab_a".into(),
+            Obj {
+                parent: Some("/box".into()),
+                children: vec!["/tab_a_h2".into()],
+                ..Default::default()
+            },
+        );
+        objs.insert(
+            "/tab_a_h2".into(),
+            Obj {
+                parent: Some("/tab_a".into()),
+                ..Default::default()
+            },
+        );
+        objs.insert(
+            "/footer".into(),
+            Obj {
+                parent: Some("/doc".into()),
+                ..Default::default()
+            },
+        );
+
+        // Identical live tree produces an empty plan.
+        let unchanged = vec![
+            "/box".into(),
+            "/tab_a".into(),
+            "/tab_a_h2".into(),
+            "/footer".into(),
+        ];
+        assert!(plan_reconcile(&objs, "/doc", &unchanged).is_empty());
+
+        // Tab swap: `/tab_a` and `/tab_a_h2` vanish while `/tab_b` and `/tab_b_h2` appear.
+        let swapped = vec![
+            "/box".into(),
+            "/tab_b".into(),
+            "/tab_b_h2".into(),
+            "/footer".into(),
+        ];
+        let plan = plan_reconcile(&objs, "/doc", &swapped);
+        assert_eq!(plan.invalid, HashSet::from(["/box".to_owned()]));
+        assert_eq!(plan.add_runs.len(), 1);
+        assert_eq!(plan.add_runs[0].start, 1);
+        assert_eq!(plan.add_runs[0].end, 2);
+        assert_eq!(plan.add_runs[0].prev_known.as_deref(), Some("/box"));
+        assert_eq!(plan.add_runs[0].next_known.as_deref(), Some("/footer"));
+        assert!(plan.reorder_check.is_none());
+
+        // Pure reorder of siblings with identical path set.
+        let reordered = vec![
+            "/footer".into(),
+            "/box".into(),
+            "/tab_a".into(),
+            "/tab_a_h2".into(),
+        ];
+        let plan = plan_reconcile(&objs, "/doc", &reordered);
+        assert!(plan.invalid.is_empty());
+        assert!(plan.add_runs.is_empty());
+        assert_eq!(
+            plan.reorder_check,
+            Some(("/box".to_owned(), "/footer".to_owned()))
+        );
+
+        // LCA of nodes in different branches resolves to `/doc`, same branch to `/box`.
+        assert_eq!(
+            lca_in_objs(&objs, Some("/tab_a_h2"), Some("/footer"), "/doc"),
+            "/doc"
+        );
+        assert_eq!(
+            lca_in_objs(&objs, Some("/tab_a_h2"), Some("/box"), "/doc"),
+            "/box"
+        );
+    }
+
+    #[test]
+    fn reconcile_task_recovers_silent_chromium_dom_swap_and_deduplicates() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Mutex;
+        use zbus::{Message, ObjectPath, Variant};
+
+        #[derive(Clone)]
+        struct Tree {
+            children: HashMap<String, Vec<String>>,
+            parents: HashMap<String, String>,
+            texts: HashMap<String, String>,
+            live: Vec<String>,
+        }
+
+        let initial = Tree {
+            children: HashMap::from([
+                ("/doc".into(), vec!["/box".into()]),
+                ("/box".into(), vec!["/h_old".into()]),
+                ("/h_old".into(), Vec::new()),
+            ]),
+            parents: HashMap::from([
+                ("/box".into(), "/doc".into()),
+                ("/h_old".into(), "/box".into()),
+            ]),
+            texts: HashMap::from([
+                ("/doc".into(), "\u{fffc}".into()),
+                ("/box".into(), "\u{fffc}".into()),
+                ("/h_old".into(), "Old tab".into()),
+            ]),
+            live: vec!["/box".into(), "/h_old".into()],
+        };
+        let tree = Arc::new(Mutex::new(initial));
+        let tree_srv = tree.clone();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+
+        let server = std::thread::spawn(move || {
+            zbus::block_on(async move {
+                let conn = zbus::connection::Builder::unix_stream(theirs)
+                    .p2p()
+                    .server(zbus::Guid::generate())
+                    .build()
+                    .await
+                    .unwrap();
+                let mut stream = zbus::MessageStream::from(&conn);
+                while let Some(Ok(call)) = stream.next().await {
+                    let header = call.header();
+                    if header.message_type() != zbus::message::Type::MethodCall {
+                        continue;
+                    }
+                    let iface = header.interface().map(|s| s.as_str()).unwrap_or("");
+                    let member = header.member().map(|s| s.as_str()).unwrap_or("");
+                    let path = header.path().map(|s| s.as_str()).unwrap_or("");
+                    let snap = tree_srv.lock().unwrap().clone();
+                    let reply = match (iface, member, path) {
+                        (IFACE_COLLECTION, "GetMatches", "/doc") => {
+                            let refs: Vec<(&str, ObjectPath<'_>)> = snap
+                                .live
+                                .iter()
+                                .map(|p| (FAKE_BUS, ObjectPath::try_from(p.as_str()).unwrap()))
+                                .collect();
+                            Message::method_return(&header).build(&refs).unwrap()
+                        }
+                        (IFACE_ACCESSIBLE, "GetChildren", p) => {
+                            let kids: Vec<(&str, ObjectPath<'_>)> = snap
+                                .children
+                                .get(p)
+                                .into_iter()
+                                .flatten()
+                                .map(|k| (FAKE_BUS, ObjectPath::try_from(k.as_str()).unwrap()))
+                                .collect();
+                            Message::method_return(&header).build(&kids).unwrap()
+                        }
+                        (IFACE_ACCESSIBLE, "GetRole", "/doc") => {
+                            Message::method_return(&header)
+                                .build(&ROLE_DOCUMENT_WEB)
+                                .unwrap()
+                        }
+                        (IFACE_ACCESSIBLE, "GetRole", _) => {
+                            Message::method_return(&header)
+                                .build(&ROLE_PARAGRAPH)
+                                .unwrap()
+                        }
+                        (IFACE_ACCESSIBLE, "GetState", _) => Message::method_return(&header)
+                            .build(&vec![(1u32 << 30) | (1u32 << 8) | (1u32 << 24), 0u32])
+                            .unwrap(),
+                        (IFACE_ACCESSIBLE, "GetInterfaces", _) => Message::method_return(&header)
+                            .build(&vec!["org.a11y.atspi.Accessible", "org.a11y.atspi.Text"])
+                            .unwrap(),
+                        (IFACE_ACCESSIBLE, "GetAttributes", _) => Message::method_return(&header)
+                            .build(&HashMap::<&str, &str>::new())
+                            .unwrap(),
+                        (IFACE_DOCUMENT, "GetAttributes", "/doc") => {
+                            Message::method_return(&header)
+                                .build(&HashMap::from([("DocURL", "https://example.test/tabs")]))
+                                .unwrap()
+                        }
+                        ("org.a11y.atspi.Text", "GetText", p) => {
+                            let text = snap.texts.get(p).map(|s| s.as_str()).unwrap_or("");
+                            Message::method_return(&header).build(&text).unwrap()
+                        }
+                        (IFACE_PROPERTIES, "Get", p) => {
+                            let (_, prop): (String, String) = call.body().deserialize().unwrap();
+                            match prop.as_str() {
+                                "Name" | "Description" => Message::method_return(&header)
+                                    .build(&Variant::new(""))
+                                    .unwrap(),
+                                "Parent" => {
+                                    if let Some(parent) = snap.parents.get(p) {
+                                        let r = (
+                                            FAKE_BUS,
+                                            ObjectPath::try_from(parent.as_str()).unwrap(),
+                                        );
+                                        Message::method_return(&header)
+                                            .build(&Variant::new(r))
+                                            .unwrap()
+                                    } else {
+                                        let r = ("", ObjectPath::try_from("/org/a11y/atspi/null").unwrap());
+                                        Message::method_return(&header)
+                                            .build(&Variant::new(r))
+                                            .unwrap()
+                                    }
+                                }
+                                _ => Message::error(
+                                    &header,
+                                    "org.freedesktop.DBus.Error.UnknownMethod",
+                                )
+                                .build(&("no",))
+                                .unwrap(),
+                            }
+                        }
+                        _ => Message::error(&header, "org.freedesktop.DBus.Error.UnknownMethod")
+                            .build(&("no",))
+                            .unwrap(),
+                    };
+                    let _ = conn.send(&reply).await;
+                }
+            });
+        });
+
+        let client_conn = zbus::block_on(async move {
+            zbus::connection::Builder::unix_stream(ours)
+                .p2p()
+                .method_timeout(Duration::from_secs(2))
+                .build()
+                .await
+                .unwrap()
+        });
+        let st = test_state(Arc::new(Shared::new_for_test()));
+        st.registered.set(true);
+        let app = Rc::new(App {
+            client: RefCell::new(Rc::new(Client::p2p(client_conn.clone(), FAKE_BUS))),
+            name: "Chromium".into(),
+            toolkit: "Chromium".into(),
+            p2p_failed: Cell::new(false),
+            primed: Cell::new(true),
+            actions_primed: Cell::new(true),
+            match_rules: RefCell::new(Vec::new()),
+            note: RefCell::new(None),
+        });
+        st.apps.borrow_mut().insert(FAKE_BUS.into(), app);
+
+        zbus::block_on(async {
+            // 1. Initial render captures `/h_old` ("Old tab").
+            let (tx, rx) = mpsc::channel();
+            render_task(
+                st.clone(),
+                FAKE_BUS.into(),
+                "/doc".into(),
+                1,
+                2,
+                Arc::new(AtomicBool::new(false)),
+                tx,
+            )
+            .await;
+            let initial_render = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let initial_text = String::from_utf16_lossy(initial_render.stream.as_ref().unwrap());
+            assert!(initial_text.contains("Old tab"), "{initial_text}");
+
+            // 2. Silently swap DOM so `/box` gains `/h_new` AND `/doc` gains `/after_box` in one
+            //    contiguous unknown run (zero ChildrenChanged signals emitted!).
+            {
+                let mut t = tree.lock().unwrap();
+                t.children = HashMap::from([
+                    ("/doc".into(), vec!["/box".into(), "/after_box".into()]),
+                    ("/box".into(), vec!["/h_new".into()]),
+                    ("/h_new".into(), Vec::new()),
+                    ("/after_box".into(), Vec::new()),
+                ]);
+                t.parents = HashMap::from([
+                    ("/box".into(), "/doc".into()),
+                    ("/h_new".into(), "/box".into()),
+                    ("/after_box".into(), "/doc".into()),
+                ]);
+                t.texts = HashMap::from([
+                    ("/doc".into(), "\u{fffc}\u{fffc}".into()),
+                    ("/box".into(), "\u{fffc}".into()),
+                    ("/h_new".into(), "New tab".into()),
+                    ("/after_box".into(), "Extra banner".into()),
+                ]);
+                t.live = vec!["/box".into(), "/h_new".into(), "/after_box".into()];
+            }
+
+            let d = st.doc(FAKE_BUS, "/doc").unwrap();
+            reconcile_task(st.clone(), d.clone()).await;
+            let invalid_after = d.p.borrow().invalid.clone();
+            assert!(
+                invalid_after.contains("/box") && invalid_after.contains("/doc"),
+                "both nested ancestor `/box` and outer ancestor `/doc` must be invalidated: {invalid_after:?}"
+            );
+
+            // Running update_task now renders BOTH `/h_new` and `/after_box` cleanly.
+            update_task(st.clone(), d.clone()).await;
+            let objs = d.objs.borrow();
+            assert!(objs.contains_key("/h_new"));
+            assert!(objs.contains_key("/after_box"));
+            assert!(!objs.contains_key("/h_old"));
+            drop(objs);
+
+            // 3. Reconciling again when live matches cached clears the fingerprint and does not invalidate.
+            reconcile_task(st.clone(), d.clone()).await;
+            assert!(d.p.borrow().invalid.is_empty());
+            assert_eq!(d.p.borrow().last_reconcile_fingerprint, None);
+
+            // Drain the incremental batch emitted by step 2 before checking step 4's resync batch.
+            while st.shared.pop_for_test().is_some() {}
+
+            // 4. Request::Resync triggers full_rewalk and emits a `"resync"` batch.
+            let mut tasks = FuturesUnordered::new();
+            assert!(dispatch_request(
+                &st,
+                &mut tasks,
+                Request::Resync {
+                    bus: FAKE_BUS.into(),
+                    doc: "/doc".into(),
+                }
+            ));
+            assert!(d.p.borrow().resync);
+            update_task(st.clone(), d.clone()).await;
+            let (stream, info) = st.shared.pop_for_test().unwrap();
+            assert!(info.contains("\"resync\""), "{info}");
+            assert!(stream.is_some());
+        });
+
+        let _ = zbus::block_on(client_conn.close());
+        let _ = server.join();
     }
 }

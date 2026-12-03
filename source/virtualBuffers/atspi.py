@@ -777,6 +777,12 @@ class AtSpiBuffer(VirtualBuffer):
 			return reader
 		return None
 
+	def _activateNVDAObject(self, obj):
+		super()._activateNVDAObject(obj)
+		reconcile = getattr(vbufEngine, "reconcile", None)
+		if callable(reconcile):
+			reconcile(self.busName, self.docPath)
+
 	def _unwatch(self) -> None:
 		unwatch = getattr(vbufEngine, "unwatch", None)
 		# An engine that does not watch documents has nothing to forget.

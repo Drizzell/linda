@@ -677,3 +677,208 @@ class TestChromiumStartedFirst:
 			nvda.waitForExit(EXIT_BOUND)
 			assert nvda.process.returncode == 0, nvda.describe()
 			nvda.assertClean(logNames=("nvda.log",))
+
+
+_SPA_TABS_HTML = """<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Channel tabs</title></head>
+<body>
+<h1>Creator channel</h1>
+<nav>
+	<button id="btn-home" onclick="showTab('home')">Home tab</button>
+	<button id="btn-live" onclick="showTab('live')">Live tab</button>
+	<button id="btn-async" onclick="loadAsync()">Async panel</button>
+</nav>
+<div id="tab-box">
+	<div class="tab-home">
+		<h2>Home tab heading</h2>
+		<p>Home tab paragraph.</p>
+	</div>
+	<div class="tab-live" style="display:none">
+		<h2>Live tab heading</h2>
+		<p>Live tab paragraph.</p>
+	</div>
+</div>
+<script>
+function showTab(which) {
+	document.querySelector('.tab-home').style.display = which === 'home' ? 'block' : 'none';
+	document.querySelector('.tab-live').style.display = which === 'live' ? 'block' : 'none';
+}
+function loadAsync() {
+	setTimeout(() => {
+		const box = document.getElementById('tab-box');
+		box.innerHTML = '';
+		const wrap = document.createElement('div');
+		wrap.className = 'async-panel';
+		wrap.innerHTML = '<h2>Async panel heading</h2><p>Async panel paragraph.</p>';
+		box.appendChild(wrap);
+	}, 250);
+}
+</script>
+</body>
+</html>
+"""
+
+
+def _largeSpaTabsHtml() -> str:
+	# Over 2,500 accessible objects (above FULL_RELOAD_OBJECTS) so SPA tab switching exercises the
+	# incremental Collection.GetMatches reconcile path rather than full-document reload.
+	cards = "".join(f"<article><h3>Clip {i}</h3><p>Summary {i}.</p></article>" for i in range(650))
+	return (
+		"<!doctype html><html><head><meta charset='utf-8'><title>Large channel</title></head><body>"
+		"<h1>Large channel</h1>"
+		"<button id='btn-videos' onclick=\"history.pushState({}, '', '/large/videos'); "
+		"document.title = 'Videos channel'; "
+		"document.querySelector('.feed-home').style.display = 'none'; "
+		"document.querySelector('.feed-videos').style.display = 'block';\">Videos tab</button>"
+		"<div id='feed-box'>"
+		"<div class='feed-home'><h2>Home feed heading</h2><p>Home feed paragraph.</p>"
+		f"{cards}"
+		"</div>"
+		"<div class='feed-videos' style='display:none'>"
+		"<h2>Videos feed heading</h2><p>Videos feed paragraph.</p>"
+		"</div>"
+		"</div>"
+		"</body></html>"
+	)
+
+
+class _SpaTabsHandler(http.server.BaseHTTPRequestHandler):
+	def do_GET(self) -> None:
+		body = _largeSpaTabsHtml() if self.path.startswith("/large") else _SPA_TABS_HTML
+		data = body.encode("utf-8")
+		self.send_response(200)
+		self.send_header("Content-Type", "text/html; charset=utf-8")
+		self.send_header("Content-Length", str(len(data)))
+		self.end_headers()
+		self.wfile.write(data)
+
+	def log_message(self, format: str, *args: object) -> None:
+		pass
+
+
+def _waitForReconcileUpdate(nvda: harness.Launch, url: str, previousCount: int, timeout: float = 10.0) -> int:
+	"""Wait until nvda.log records a newer reconcile-triggered update for url."""
+	deadline = time.monotonic() + timeout
+	while True:
+		lines = [
+			line
+			for line in nvda.text("nvda.log").splitlines()
+			if "Update for " in line and "'reconcile" in line and url in line
+		]
+		if len(lines) > previousCount:
+			return len(lines)
+		assert time.monotonic() < deadline, nvda.describe()
+		time.sleep(0.05)
+
+
+class TestChromiumSpaTabSwitch:
+	"""Chromium drops AT-SPI ChildrenChanged signals when a plain wrapper div without an id or ARIA
+	role is toggled with display:none/display:block or replaced via appendChild (GitHub #110).
+	The engine's Chromium reconciler detects those silent DOM mutations without needing Linda+F5."""
+
+	def test_silentWrapperDivTabSwitchAndLargeSpaRouteUpdateAutomatically(
+		self, tmp_path_factory: pytest.TempPathFactory
+	):
+		webSession.requireBrowseLibraries()
+		directory = tmp_path_factory.mktemp("spaTabs")
+		server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SpaTabsHandler)
+		server.daemon_threads = True
+		threading.Thread(target=server.serve_forever, daemon=True).start()
+		baseUrl = f"http://127.0.0.1:{server.server_address[1]}"
+		smallUrl = f"{baseUrl}/tabs"
+		largeUrl = f"{baseUrl}/large"
+		try:
+			with DesktopSession(directory / "desktop") as desktop:
+				chromiumSession.clearAccessibilityStatus()
+				nvda = desktop.startNVDA(webSession.BROWSE_CONFIG, env=TIMED_SPEECH)
+				nvda.waitForLog("NVDA initialized", STARTUP_BOUND)
+				browser = chromiumSession.startChromium(desktop, "usable.html")
+				session = Session(desktop, nvda, browser, directory)
+				desktop.expect("heading level 1 Welcome", since=0, timeout=STARTUP_BOUND)
+				desktop.press("Control_L")
+				time.sleep(SETTLE)
+
+				def navigateTo(url: str, heading: str) -> None:
+					mark = desktop.mark()
+					desktop.press("ctrl+l")
+					waitForRecord(
+						session,
+						lambda spoken: ADDRESS_BAR in spoken,
+						since=mark,
+						timeout=STEP_BOUND,
+						what="the address bar",
+					)
+					time.sleep(SETTLE)
+					desktop.typeText(url)
+					time.sleep(SETTLE)
+					mark = desktop.mark()
+					desktop.press("Return")
+					desktop.expect(heading, since=mark, timeout=STEP_BOUND * 2)
+					desktop.press("Control_L")
+					time.sleep(SETTLE)
+
+				navigateTo(smallUrl, "heading level 1 Creator channel")
+
+				# 1. Confirm initial Home tab is in the buffer.
+				step(session, "ctrl+Home", "heading level 1 Creator channel")
+				step(session, "2", "Home tab heading heading level 2")
+				step(session, "Down", "Home tab paragraph.")
+
+				# 2. Switch to Live tab (class-based wrapper div toggled via display:none/block;
+				#    Chromium emits zero ChildrenChanged signals for the swapped subtree).
+				reconcileCount = 0
+				step(session, "ctrl+Home", "heading level 1 Creator channel")
+				step(session, "b", "navigation landmark Home tab button")
+				step(session, "b", "Live tab button")
+				desktop.press("Return")
+				reconcileCount = _waitForReconcileUpdate(nvda, smallUrl, reconcileCount)
+				step(session, "2", "Live tab heading heading level 2")
+				step(session, "Down", "Live tab paragraph.")
+
+				# 3. Trigger async innerHTML clear + delayed appendChild(<div>...</div>) without id.
+				step(session, "ctrl+Home", "heading level 1 Creator channel")
+				step(session, "b", "navigation landmark Home tab button")
+				step(session, "b", "Live tab button")
+				step(session, "b", "Async panel button")
+				desktop.press("Return")
+				reconcileCount = _waitForReconcileUpdate(nvda, smallUrl, reconcileCount)
+				step(session, "2", "Async panel heading heading level 2")
+				step(session, "Down", "Async panel paragraph.")
+
+				# 4. Navigate to a >2,500-node channel page and switch tabs with pushState + title +
+				#    class-based wrapper div toggle (above FULL_RELOAD_OBJECTS).
+				navigateTo(largeUrl, "heading level 1 Large channel")
+				# Wait for the progressive full render of the large page to finish before switching tabs.
+				deadline = time.monotonic() + STEP_BOUND * 3
+				while not any(
+					(
+						"Buffer rendered by the engine" in line
+						and "'complete': True" in line
+						and largeUrl in line
+					)
+					or ("Update for " in line and "'complete'" in line and largeUrl in line)
+					for line in nvda.text("nvda.log").splitlines()
+				):
+					assert time.monotonic() < deadline, nvda.describe()
+					time.sleep(0.05)
+				desktop.press("Control_L")
+				time.sleep(SETTLE)
+
+				step(session, "ctrl+Home", "heading level 1 Large channel")
+				step(session, "2", "Home feed heading heading level 2")
+				step(session, "ctrl+Home", "heading level 1 Large channel")
+				step(session, "b", "Videos tab button")
+				desktop.press("Return")
+				_waitForReconcileUpdate(nvda, f"{baseUrl}/large", 0)
+				step(session, "2", "Videos feed heading heading level 2")
+				step(session, "Down", "Videos feed paragraph.")
+
+				step(session, "Insert+q", "Exit Linda…")
+				desktop.press("Return")
+				nvda.waitForExit(EXIT_BOUND)
+				assert nvda.process.returncode == 0, nvda.describe()
+				nvda.assertClean(logNames=("nvda.log",))
+		finally:
+			server.shutdown()
+			server.server_close()

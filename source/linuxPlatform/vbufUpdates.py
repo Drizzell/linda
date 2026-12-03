@@ -44,6 +44,10 @@ _held: dict[tuple[str, str], list[tuple[float, object]]] = {}
 _ready: list[object] = []
 #: Storage handles holding a document's old fields, swapped out on the main thread, to free here.
 _spent: list[int] = []
+#: Minimum seconds between automatic resync requests for the same document.
+RESYNC_COOLDOWN_SECONDS = 1.0
+#: Last time.monotonic() when a resync was requested for (busName, docPath).
+_lastResync: dict[tuple[str, str], float] = {}
 #: Held while a batch is applied, so that once unregister returns no update touches that buffer.
 _lock = threading.Lock()
 _thread: threading.Thread | None = None
@@ -77,6 +81,7 @@ def unregister(buffer: "AtSpiBuffer") -> None:
 	with _lock:
 		if _buffers.get(key) is buffer:
 			del _buffers[key]
+		_lastResync.pop(key, None)
 		held = _held.pop(key, ())
 	for _came, batch in held:
 		if batch.stream is not None:
@@ -117,6 +122,7 @@ def terminate(timeout: float | None = None) -> None:
 		thread = _thread
 		_thread = None
 		_buffers.clear()
+		_lastResync.clear()
 		pendingBatches = [batch for entries in _held.values() for _came, batch in entries]
 		_held.clear()
 		pendingBatches.extend(_ready)
@@ -253,10 +259,10 @@ def _apply(batch, *, hold: bool = True, stop: threading.Event | None = None) -> 
 					kept = True
 				return
 		if batch.stream is not None and any(
-			event in batch.events for event in ("complete", "loadComplete", "urlChanged")
+			event in batch.events for event in ("complete", "loadComplete", "urlChanged", "resync")
 		):
-			# The rest of a large page, or a whole document walked again on loadComplete or SPA route
-			# change: built here, not on the main thread.
+			# The rest of a large page, or a whole document walked again on loadComplete, SPA route
+			# change, or resync: built here, not on the main thread.
 			batch.stream.replacement = vbufLib.buildReplacement(batch.stream)
 		if stop is not None and stop.is_set():
 			return
@@ -272,6 +278,26 @@ def _apply(batch, *, hold: bool = True, stop: threading.Event | None = None) -> 
 					log.exception("Could not free an expired update stream")
 		if batch.stream is not None and not kept:
 			_release(batch.stream)
+
+
+def _requestResync(busName: str, docPath: str) -> None:
+	"""Ask the engine for a full replacement stream when an incremental update batch did not apply."""
+	resync = getattr(vbufEngine, "resync", None)
+	if not callable(resync):
+		return
+	key = (busName, docPath)
+	now = time.monotonic()
+	with _lock:
+		if key not in _buffers:
+			return
+		last = _lastResync.get(key)
+		if last is not None and now - last < RESYNC_COOLDOWN_SECONDS:
+			return
+		_lastResync[key] = now
+	try:
+		resync(busName, docPath)
+	except Exception:
+		log.exception("Could not request virtual buffer resync")
 
 
 def _applyToBuffer(buffer: "AtSpiBuffer", batch) -> None:
@@ -290,11 +316,11 @@ def _applyToBuffer(buffer: "AtSpiBuffer", batch) -> None:
 			else:
 				applied = vbufLib.update(buffer.VBufHandle, batch.stream)
 			if not applied:
-				# The buffer stays as it was, or lacks the fields it no longer had; the next change to
-				# the document renders them again.
 				log.debugWarning(
 					f"Update for {batch.busName} {batch.docPath} not wholly applied: {batch.info}",
 				)
+				if "resync" not in batch.events:
+					_requestResync(batch.busName, batch.docPath)
 	finally:
 		if batch.stream is not None:
 			_release(batch.stream, onMainThread=True)

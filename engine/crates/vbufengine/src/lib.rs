@@ -77,6 +77,14 @@ pub(crate) enum Request {
         bus: String,
         doc: String,
     },
+    Reconcile {
+        bus: String,
+        doc: String,
+    },
+    Resync {
+        bus: String,
+        doc: String,
+    },
     CancelRender,
     Shutdown,
 }
@@ -197,6 +205,13 @@ impl Shared {
     #[cfg(test)]
     pub(crate) fn len_for_test(&self) -> usize {
         lock_recover(&self.queue.batches).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pop_for_test(&self) -> Option<(Option<Vec<u16>>, String)> {
+        lock_recover(&self.queue.batches)
+            .pop_front()
+            .map(|b| (b.stream, b.info))
     }
 
     pub(crate) fn push(&self, stream: Option<Vec<u16>>, info: String) {
@@ -531,14 +546,18 @@ fn next_from(queue: &SharedQueue, timeout_ms: u32) -> NextResult {
     }
 }
 
-fn unwatch_in(slot: &Mutex<Option<Engine>>, bus: String, doc: String) {
+fn send_if_running(slot: &Mutex<Option<Engine>>, request: Request) {
     let inbox = {
         let e = lock_recover(slot);
         e.as_ref().map(|engine| engine.inbox.clone())
     };
     if let Some(inbox) = inbox {
-        let _ = inbox.send(Request::Unwatch { bus, doc });
+        let _ = inbox.send(request);
     }
+}
+
+fn unwatch_in(slot: &Mutex<Option<Engine>>, bus: String, doc: String) {
+    send_if_running(slot, Request::Unwatch { bus, doc });
 }
 
 fn shutdown_in(slot: &Mutex<Option<Engine>>, queue: &Arc<SharedQueue>, timeout: Duration) -> bool {
@@ -708,6 +727,44 @@ pub unsafe extern "C" fn bre_vbuf_unwatch(bus_name: *const c_char, doc_path: *co
                 return;
             };
             unwatch_in(&ENGINE, bus, doc);
+        },
+    );
+}
+
+/// Schedules a fast structural reconciliation check on a watched Chromium/Electron document (no-op
+/// for toolkits that emit complete ChildrenChanged signals).
+///
+/// # Safety
+/// bus_name and doc_path are NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bre_vbuf_reconcile(bus_name: *const c_char, doc_path: *const c_char) {
+    ffi_guard(
+        || (),
+        || {
+            let (Ok(bus), Ok(doc)) = (unsafe { cstr_arg(bus_name) }, unsafe { cstr_arg(doc_path) })
+            else {
+                return;
+            };
+            send_if_running(&ENGINE, Request::Reconcile { bus, doc });
+        },
+    );
+}
+
+/// Requests a full document re-walk replacement for a watched document, used to self-heal if an
+/// incremental update batch could not be wholly applied to buffer storage.
+///
+/// # Safety
+/// bus_name and doc_path are NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bre_vbuf_resync(bus_name: *const c_char, doc_path: *const c_char) {
+    ffi_guard(
+        || (),
+        || {
+            let (Ok(bus), Ok(doc)) = (unsafe { cstr_arg(bus_name) }, unsafe { cstr_arg(doc_path) })
+            else {
+                return;
+            };
+            send_if_running(&ENGINE, Request::Resync { bus, doc });
         },
     );
 }

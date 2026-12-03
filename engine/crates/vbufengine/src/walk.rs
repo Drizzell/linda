@@ -95,7 +95,7 @@ pub enum Field {
 /// one would keep every other client waiting.
 const SUBTREE_LIMIT: u32 = 200;
 /// Collection's canonical order.
-const SORT_CANONICAL: u32 = 1;
+pub(crate) const SORT_CANONICAL: u32 = 1;
 
 /// New children of one parent from which a GetTree on the parent replaces one on each.
 const PARENT_TREE_CHILDREN: usize = 16;
@@ -119,7 +119,7 @@ const TREE_PROPERTIES: [&str; 12] = [
 
 /// The match rule `(aiia{ss}iaiiasib)` matching everything; the bridge parses it for GetTree and
 /// does not apply it.
-type MatchAll = (
+pub(crate) type MatchAll = (
     &'static [i32],
     i32,
     HashMap<&'static str, &'static str>,
@@ -134,7 +134,7 @@ type MatchAll = (
 const MATCH_ALL_STATES: [i32; 2] = [0, 0];
 const MATCH_ALL_ROLES: [i32; 5] = [0; 5];
 
-fn match_all() -> MatchAll {
+pub(crate) fn match_all() -> MatchAll {
     (
         &MATCH_ALL_STATES,
         1,

@@ -2648,3 +2648,98 @@ def test_coreMainShutdownTerminatesVbufUpdates(tmp_path: Path, library: Path, la
 	)
 	dlopens = [entry for entry in idle.result().reached if entry.startswith("ctypes.dlopen ")]
 	assert not any("libnvdaVbuf" in entry or "libbre_vbuf" in entry for entry in dlopens), dlopens
+
+
+def test_unappliedUpdateRequestsRateLimitedResync(tmp_path: Path, library: Path):
+	"""When an incremental update fails to apply cleanly, vbufUpdates requests a rate-limited resync
+	from the engine, builds resync replacement streams off the main thread, and never loops if a
+	resync batch itself returns False."""
+	doc = control(1, control(2, text("Hello world.")))
+	resyncStream = replace(1, control(1, control(2, text("Resynced."))))
+	res = harness.runChild(
+		tmp_path,
+		f"""
+		import ctypes
+		import queue
+		import time
+		import queueHandler
+		from linuxPlatform import vbufEngine, vbufLib, vbufUpdates
+
+		class FakeStream:
+			replacement = None
+			def __init__(self, value):
+				data = value.encode("utf-16-le", "surrogatepass")
+				self.length = len(data) // 2
+				self._array = (ctypes.c_uint16 * max(self.length, 1)).from_buffer_copy(data or b"\\0\\0")
+				self.pointer = ctypes.addressof(self._array)
+				self.freed = 0
+			def free(self):
+				self.freed += 1
+
+		class FakeBuffer:
+			def __init__(self, applyResult):
+				self.busName = ":1.55"
+				self.docPath = "/org/a11y/atspi/accessible/55"
+				self.VBufHandle = ctypes.c_void_p(vbufLib.create())
+				vbufLib.build(self.VBufHandle.value, FakeStream({doc!r}))
+				self.applyResult = applyResult
+				self.events = []
+			def applyUpdate(self, stream):
+				return self.applyResult
+			def onEngineEvents(self, events, info):
+				self.events.append(list(events))
+
+		resyncCalls = []
+		vbufEngine.resync = lambda bus, docPath: resyncCalls.append((bus, docPath))
+		buf = FakeBuffer(applyResult=False)
+		key = (buf.busName, buf.docPath)
+		vbufUpdates._buffers[key] = buf
+		try:
+			# 1. Incremental batch returns False -> triggers resync once; immediate repeat is rate-limited.
+			s1 = FakeStream({resyncStream!r})
+			s2 = FakeStream({resyncStream!r})
+			b1 = vbufEngine.Batch(s1, buf.busName, buf.docPath, (), {{}})
+			b2 = vbufEngine.Batch(s2, buf.busName, buf.docPath, (), {{}})
+			vbufUpdates._applyToBuffer(buf, b1)
+			vbufUpdates._applyToBuffer(buf, b2)
+			firstCount = len(resyncCalls)
+
+			# 2. A batch already carrying "resync" never triggers another resync even if applyUpdate is False.
+			vbufUpdates._lastResync.clear()
+			s3 = FakeStream({resyncStream!r})
+			b3 = vbufEngine.Batch(s3, buf.busName, buf.docPath, ("resync",), {{}})
+			vbufUpdates._applyToBuffer(buf, b3)
+			afterResyncBatchCount = len(resyncCalls)
+
+			# 3. _apply builds a replacement storage off the main thread for "resync" batches.
+			s4 = FakeStream({resyncStream!r})
+			b4 = vbufEngine.Batch(s4, buf.busName, buf.docPath, ("resync",), {{}})
+			vbufUpdates._apply(b4)
+			fn, args, kwargs = queueHandler.eventQueue.get(timeout=2.0)
+			hadReplacement = b4.stream.replacement is not None
+			fn(*args, **kwargs)
+		finally:
+			vbufUpdates._buffers.pop(key, None)
+			vbufUpdates._lastResync.pop(key, None)
+			vbufLib.destroy(buf.VBufHandle.value)
+
+		result = {{
+			"firstCount": firstCount,
+			"afterResyncBatchCount": afterResyncBatchCount,
+			"resyncCalls": resyncCalls,
+			"hadReplacement": hadReplacement,
+			"freed": [s1.freed, s2.freed, s3.freed, s4.freed],
+			"events": buf.events,
+		}}
+		""",
+		env={"LINDA_VBUF_LIB": str(library)},
+	)
+	res.assertClean()
+	assert res.value == {
+		"firstCount": 1,
+		"afterResyncBatchCount": 1,
+		"resyncCalls": [[":1.55", "/org/a11y/atspi/accessible/55"]],
+		"hadReplacement": True,
+		"freed": [1, 1, 1, 1],
+		"events": [[], [], ["resync"], ["resync"]],
+	}
