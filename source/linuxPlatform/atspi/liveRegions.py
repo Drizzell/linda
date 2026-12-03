@@ -7,7 +7,7 @@ new child, and a text change is the same event carrying the new text. Each one f
 region is read here while the event is handled: the region's politeness, busy, relevant and atomic
 come from the container-* attributes the browser puts on every object inside a region. An element
 with the alert role announces itself with a showing state change, which is how Gecko maps its alert
-event to ATK.
+event to ATK; Firefox 161 gives such an element the role notification, with xml-roles alert.
 """
 
 import collections
@@ -275,6 +275,15 @@ def _isRepeatedLiveText(busName: str, text: str) -> bool:
 	)
 
 
+def _isAlert(node: Node) -> bool:
+	"""Whether node is an element of a page with the alert role: Firefox 161 gives it the role
+	notification, its xml-roles attribute still saying alert, where Firefox 160 gives it the role alert."""
+	role = _client().role(node)
+	if role == "alert":
+		return True
+	return role == "notification" and "alert" in _client().attributes(node).get("xml-roles", "").split()
+
+
 def _isRepeatedAlert(source: Node) -> bool:
 	return (
 		_lastAlert is not None
@@ -336,7 +345,7 @@ def handle(event) -> bool:
 		if isInsert:
 			_textInserted(event)
 			return False
-		if _client().role(source) != "alert":
+		if not _isAlert(source):
 			return False
 		_alertShown(source)
 		return True
