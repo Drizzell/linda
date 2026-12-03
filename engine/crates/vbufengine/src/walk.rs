@@ -775,8 +775,13 @@ impl Walk {
                     o.text = Some(String::new());
                     o.queued |= bit(Field::Text);
                     o.done |= bit(Field::Text);
-                } else if chars > 0 && Some(chars) == e.child_count {
-                    // Text that is all embedded objects, one for each child.
+                } else if chars > 0
+                    && Some(chars) == e.child_count
+                    && o.name.encode_utf16().count() != chars as usize
+                {
+                    // Text that is all embedded objects, one for each child. Not when the name is as
+                    // long as the text: Chromium gives a link whose letters are each in a span of their
+                    // own a text leaf per letter, so its text is those letters, not embedded objects.
                     o.text = Some("\u{fffc}".repeat(chars as usize));
                     o.queued |= bit(Field::Text);
                     o.done |= bit(Field::Text);
@@ -1796,5 +1801,34 @@ mod tests {
         );
         walk.tree("/neg", Some(&msg));
         assert_eq!(walk.objs["/neg"].text, None);
+    }
+    #[test]
+    fn text_as_long_as_the_name_is_not_taken_for_embedded_objects() {
+        let harness = start_p2p(Duration::from_secs(1), |call| {
+            Action::Reply(default_field_reply(call, &[]))
+        });
+        let mut walk = Walk::new(harness.client.clone(), None, 1000, Duration::from_secs(10));
+        let mut tree = |path: &str, name: &str| {
+            let mut props: HashMap<&str, Variant<'_>> = HashMap::new();
+            props.insert("Name", Variant::new(name));
+            props.insert("ChildCount", Variant::new(2i32));
+            props.insert("Text.CharacterCount", Variant::new(2i32));
+            let msg = Message::method_call(path, "GetTree")
+                .build(&vec![((APP_BUS, ObjectPath::try_from(path).unwrap()), props)])
+                .unwrap();
+            walk.objs.insert(
+                path.into(),
+                Obj {
+                    awaiting_tree: true,
+                    ..Obj::default()
+                },
+            );
+            walk.tree(path, Some(&msg));
+            walk.objs[path].text.clone()
+        };
+        // <a><span>g</span><span>o</span></a> in Chromium: two text leaves, so its text is "go".
+        assert_eq!(tree("/letters", "go"), None);
+        // A paragraph holding two links: its text is two embedded objects.
+        assert_eq!(tree("/links", ""), Some("\u{fffc}\u{fffc}".to_owned()));
     }
 }
