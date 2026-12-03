@@ -1861,6 +1861,20 @@ class GlobalCommands(ScriptableObject):
 		# Translators: the message reported when there is no action to perform on the review position or navigator object.
 		ui.message(_("No action"))
 
+	if sys.platform != "win32":
+
+		@script(
+			# Translators: Input help mode message for the Virtual Review command.
+			description=_("Opens or closes a read-only view of the focused window's text."),
+			category=SCRCAT_TEXTREVIEW,
+			gesture="kb:NVDA+control+w",
+			speakOnDemand=True,
+		)
+		def script_toggleVirtualReview(self, gesture: inputCore.InputGesture):
+			from linuxPlatform import virtualReview
+
+			virtualReview.toggle()
+
 	@script(
 		description=_(
 			# Translators: Input help mode message for move review cursor to top line command.
