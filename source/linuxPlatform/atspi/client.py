@@ -635,6 +635,14 @@ class Client:
 		r = call(node, Atspi.Text.get_string_at_offset, offset, granularity)
 		return (r.start_offset, r.end_offset, r.content or "")
 
+	def insertText(self, node: Node, position: int, text: str) -> bool:
+		"""Insert text at character offset position on an EditableText node."""
+		return bool(call(node, Atspi.EditableText.insert_text, position, text, len(text.encode("utf-8"))))
+
+	def deleteText(self, node: Node, start: int, end: int) -> bool:
+		"""Delete characters in [start, end) on an EditableText node."""
+		return bool(call(node, Atspi.EditableText.delete_text, start, end))
+
 	def _firstMatch(self, node: Node, rule) -> Node | None:
 		matches = call(
 			node,

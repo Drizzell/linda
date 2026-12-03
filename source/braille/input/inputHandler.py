@@ -16,7 +16,6 @@ import keyLabels
 import louisHelper
 import speech
 from baseObject import AutoPropertyObject
-from linuxPlatform import NoLinuxImplementation
 from logHandler import log
 
 import braille
@@ -390,7 +389,18 @@ class BrailleInputHandler(AutoPropertyObject):
 		"""Sends the provided unicode characters to the system.
 		:param chars: The characters to send to the system.
 		"""
-		raise NoLinuxImplementation("braille.input.inputHandler.BrailleInputHandler.sendChars")
+		if not chars:
+			return
+		from linuxPlatform import inputHook
+
+		if not inputHook.sendChars(chars):
+			return
+		focus = api.getFocusObject()
+		if focus is not None:
+			import eventHandler
+
+			for ch in chars:
+				eventHandler.queueEvent("typedCharacter", focus, ch=ch)
 
 	def handleGainFocus(self, obj):
 		"""Clear all state when the focus changes.

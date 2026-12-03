@@ -88,6 +88,16 @@ _echoing = False
 #: else was.
 _echoSinceCancel = False
 _otherSinceCancel = True
+#: time.monotonic() until which inserts without a recent physical typing key are ignored because NVDA
+#: itself sent the characters (such as from braille input) and already queued typedCharacter for them.
+_syntheticUntil: float = 0.0
+
+
+def noteSyntheticSend(seconds: float = TYPING_WINDOW) -> None:
+	"""Note that NVDA itself is sending text to the focused application, so AT-SPI text-changed inserts
+	during the next seconds do not echo a second time when no physical key was pressed recently."""
+	global _syntheticUntil
+	_syntheticUntil = max(_syntheticUntil, time.monotonic() + seconds)
 
 
 def _isTerminalFocus() -> bool:
@@ -545,6 +555,10 @@ def handleTextChange(
 		_layoutCheck.compare(focus, text)
 	# Without a key source there is nothing to tell typing from an application's own inserts by.
 	afterTyping = False
+	if time.monotonic() < _syntheticUntil and not (
+		isRecent and key is not None and key.typing and key.text >= " "
+	):
+		return
 	if key is not None and not (isRecent and key.typing and key.text >= " "):
 		key = _lastTypingKey
 		if key is None or key is _echoedKey or time.monotonic() - key.time > TYPING_WINDOW:
