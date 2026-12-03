@@ -9,8 +9,12 @@ import time
 import braille
 import braille.display.driver
 import braille.display.gesture
+import braille.input
+import braille.input.constants
+import braille.input.gesture
 import config
 import inputCore
+import keyboardHandler
 import wx
 from braille.constants import AUTO_DISPLAY_NAME, NO_BRAILLE_DISPLAY_NAME
 from linuxPlatform import brlapiClient
@@ -26,6 +30,44 @@ except ImportError:
 	brlapi = None
 
 KEY_CHECK_INTERVAL = 50
+# BRLAPI_KEY_FLG_* bits in expandKeyCode(key)["flags"] (already shifted right by KEY_FLAGS_SHIFT).
+_BRLAPI_FLAG_SHIFT = 0x01
+_BRLAPI_FLAG_UPPER = 0x02
+_BRLAPI_FLAG_CONTROL = 0x04
+_BRLAPI_FLAG_META = 0x08
+_BRLAPI_FLAG_ALTGR = 0x10
+_BRLAPI_FLAG_GUI = 0x20
+_BRLAPI_DOT_MASK = 0xFF
+
+
+def _configureKeys(con) -> None:
+	# Let BRLTTY keep simulated navigation/function keys (arrows, Tab, Escape, etc.), while taking
+	# braille dot patterns (PASSDOTS) plus Backspace and Enter so NVDA's braille input handler can
+	# translate contracted and uncontracted braille using the configured input table.
+	con.ignoreKeys(brlapi.rangeType_type, (brlapi.KEY_TYPE_SYM,))
+	con.acceptKeys(brlapi.rangeType_command, (brlapi.KEY_TYPE_CMD | brlapi.KEY_CMD_PASSDOTS,))
+	con.acceptKeys(
+		brlapi.rangeType_code,
+		(
+			brlapi.KEY_TYPE_SYM | brlapi.KEY_SYM_BACKSPACE,
+			brlapi.KEY_TYPE_SYM | brlapi.KEY_SYM_LINEFEED,
+		),
+	)
+
+
+def _modifiersFromFlags(flags: int) -> list[str]:
+	modifiers: list[str] = []
+	if flags & _BRLAPI_FLAG_CONTROL:
+		modifiers.append("control")
+	if flags & _BRLAPI_FLAG_META:
+		modifiers.append("alt")
+	if flags & _BRLAPI_FLAG_ALTGR:
+		modifiers.append("rightAlt")
+	if flags & _BRLAPI_FLAG_GUI:
+		modifiers.append("leftWindows")
+	if flags & (_BRLAPI_FLAG_SHIFT | _BRLAPI_FLAG_UPPER):
+		modifiers.append("shift")
+	return modifiers
 
 
 class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver):
@@ -60,8 +102,7 @@ class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver):
 		try:
 			# Ask display metadata once on connect, where waiting for the answer is bounded.
 			self._link = brlapiClient.connect(
-				# BRLTTY simulates key presses for braille typing keys, so let BRLTTY handle them.
-				lambda con: con.ignoreKeys(brlapi.rangeType_type, (brlapi.KEY_TYPE_SYM,)),
+				_configureKeys,
 				onLost=self._connectionLost,
 			)
 		except Exception:
@@ -152,13 +193,82 @@ class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver):
 		keyType = key["type"]
 		command = key["command"]
 		argument = key["argument"]
+		flags = key.get("flags", 0)
 		if keyType == brlapi.KEY_TYPE_CMD:
+			if command == brlapi.KEY_CMD_PASSDOTS:
+				self._handlePassDots(argument, flags)
+				return
+			if command not in BRLAPI_CMD_KEYS:
+				return
 			try:
 				inputCore.manager.executeGesture(
 					InputGesture(self.driverName, command, argument),
 				)
 			except inputCore.NoInputGestureAction:
 				pass
+		elif keyType == brlapi.KEY_TYPE_SYM:
+			sym = command | argument
+			if sym == brlapi.KEY_SYM_BACKSPACE:
+				self._handleBrailleControlKey(braille.input.constants.DOT7, "backspace", flags)
+			elif sym == brlapi.KEY_SYM_LINEFEED:
+				self._handleBrailleControlKey(braille.input.constants.DOT8, "enter", flags)
+
+	def _handlePassDots(self, argument: int, flags: int) -> None:
+		dots = argument & _BRLAPI_DOT_MASK
+		space = bool(argument & brlapi.DOTC) or dots == 0
+		modifiers = _modifiersFromFlags(flags)
+		if modifiers and dots == 0 and space:
+			if (
+				braille.input.handler is not None
+				and braille.input.handler.bufferBraille
+				and not inputCore.manager.isInputHelpActive
+			):
+				braille.input.handler.translate()
+			inputCore.manager.emulateGesture(
+				keyboardHandler.KeyboardInputGesture.fromName("+".join([*modifiers, "space"])),
+			)
+			return
+		addedModifiers: list[str] = []
+		if modifiers and braille.input.handler is not None:
+			if braille.input.handler.bufferBraille and not inputCore.manager.isInputHelpActive:
+				braille.input.handler.translate()
+			addedModifiers = [m for m in modifiers if m not in braille.input.handler.currentModifiers]
+			braille.input.handler.currentModifiers.update(addedModifiers)
+		try:
+			inputCore.manager.executeGesture(
+				InputGesture(
+					self.driverName,
+					brlapi.KEY_CMD_PASSDOTS,
+					argument,
+					dots=dots,
+					space=space,
+				),
+			)
+		except inputCore.NoInputGestureAction:
+			pass
+		finally:
+			if addedModifiers and braille.input.handler is not None:
+				braille.input.handler.currentModifiers.difference_update(addedModifiers)
+
+	def _handleBrailleControlKey(self, dots: int, keyName: str, flags: int) -> None:
+		modifiers = _modifiersFromFlags(flags)
+		if modifiers:
+			if (
+				braille.input.handler is not None
+				and braille.input.handler.bufferBraille
+				and not inputCore.manager.isInputHelpActive
+			):
+				braille.input.handler.translate()
+			inputCore.manager.emulateGesture(
+				keyboardHandler.KeyboardInputGesture.fromName("+".join([*modifiers, keyName])),
+			)
+			return
+		try:
+			inputCore.manager.executeGesture(
+				InputGesture(self.driverName, None, 0, dots=dots, gestureId=keyName),
+			)
+		except inputCore.NoInputGestureAction:
+			pass
 
 	gestureMap = inputCore.GlobalGestureMap(
 		{
@@ -180,12 +290,25 @@ class BrailleDisplayDriver(braille.display.driver.BrailleDisplayDriver):
 	)
 
 
-class InputGesture(braille.display.gesture.BrailleDisplayGesture):
+class InputGesture(
+	braille.display.gesture.BrailleDisplayGesture,
+	braille.input.gesture.BrailleInputGesture,
+):
 	source = BrailleDisplayDriver.name
 
-	def __init__(self, model, command, argument):
+	def __init__(
+		self,
+		model,
+		command,
+		argument,
+		dots: int = 0,
+		space: bool = False,
+		gestureId: str | None = None,
+	):
 		super().__init__()
 		self.model = model
-		self.id = BRLAPI_CMD_KEYS[command]
+		self.id = gestureId if gestureId is not None else BRLAPI_CMD_KEYS[command]
 		if command == brlapi.KEY_CMD_ROUTE:
 			self.cellIndexes = [argument]
+		self.dots = dots
+		self.space = space

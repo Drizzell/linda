@@ -284,3 +284,167 @@ result = (firstCalls, echoesAfterSynthetic, waylandCalls, saidOnFallback)
 		("caret", 11),
 	]
 	assert saidOnFallback is False
+
+
+def test_brlttyKeyConfigurationAndBrailleInputGestures(tmp_path: Path):
+	"""brltty driver accepts PASSDOTS + Backspace/Enter, maps them to BrailleInputGesture, handles
+	modifier flags, and leaves ordinary BRLTTY navigation commands unchanged."""
+	value = _run(
+		tmp_path,
+		r"""
+import brlapi
+import braille.input
+import braille.input.constants as brailleInputConstants
+import config
+import inputCore
+from brailleDisplayDrivers import brltty as brlttyDriver
+
+config.conf = config.ConfigManager()
+
+class FakeConnection:
+	def __init__(self):
+		self.calls = []
+
+	def ignoreKeys(self, rangeType, keys):
+		self.calls.append(("ignore", rangeType, list(keys)))
+
+	def acceptKeys(self, rangeType, keys):
+		self.calls.append(("accept", rangeType, list(keys)))
+
+con = FakeConnection()
+brlttyDriver._configureKeys(con)
+
+executed = []
+emulated = []
+
+class FakeManager:
+	isInputHelpActive = False
+
+	def executeGesture(self, gesture):
+		executed.append((
+			gesture.id,
+			gesture.dots,
+			gesture.space,
+			list(gesture.identifiers),
+			gesture.displayName,
+			sorted(braille.input.handler.currentModifiers),
+		))
+
+	def emulateGesture(self, gesture):
+		emulated.append(gesture.identifiers[0])
+
+class FakeInputHandler:
+	def __init__(self):
+		self.bufferBraille = []
+		self.currentModifiers = set()
+		self.translatedCount = 0
+
+	def translate(self):
+		self.translatedCount += 1
+		self.bufferBraille.clear()
+
+driver = object.__new__(brlttyDriver.BrailleDisplayDriver)
+driver._link = types.SimpleNamespace(driverName="cb")
+
+oldManager = inputCore.manager
+oldHandler = braille.input.handler
+fakeHandler = FakeInputHandler()
+inputCore.manager = FakeManager()
+braille.input.handler = fakeHandler
+try:
+	# 1. Plain dots ("en" = dots 2-6).
+	driver._onKeyPress(
+		brlapi.expandKeyCode(
+			brlapi.KEY_TYPE_CMD | brlapi.KEY_CMD_PASSDOTS | brlapi.DOT2 | brlapi.DOT6
+		)
+	)
+	# 2. Space bar alone (PASSDOTS with argument 0).
+	driver._onKeyPress(brlapi.expandKeyCode(brlapi.KEY_TYPE_CMD | brlapi.KEY_CMD_PASSDOTS))
+	# 3. Chord with DOTC + dot1.
+	driver._onKeyPress(
+		brlapi.expandKeyCode(
+			brlapi.KEY_TYPE_CMD | brlapi.KEY_CMD_PASSDOTS | brlapi.DOTC | brlapi.DOT1
+		)
+	)
+	# 4. Backspace (Dot7) and Enter (Dot8) as KEY_TYPE_SYM with no modifiers.
+	driver._onKeyPress(brlapi.expandKeyCode(brlapi.KEY_TYPE_SYM | brlapi.KEY_SYM_BACKSPACE))
+	driver._onKeyPress(brlapi.expandKeyCode(brlapi.KEY_TYPE_SYM | brlapi.KEY_SYM_LINEFEED))
+	# 5. Modified PASSDOTS (Control + dot1) flushes buffered braille, applies transient control, and cleans up.
+	braille.input.handler.bufferBraille = [brlapi.DOT2 | brlapi.DOT6]
+	driver._onKeyPress(
+		brlapi.expandKeyCode(
+			brlapi.KEY_TYPE_CMD
+			| brlapi.KEY_CMD_PASSDOTS
+			| brlapi.DOT1
+			| (brlttyDriver._BRLAPI_FLAG_CONTROL << brlapi.KEY_FLAGS_SHIFT)
+		)
+	)
+	modsAfterModified = sorted(braille.input.handler.currentModifiers)
+	# 6. Modified Backspace (Control + Backspace) and Shift + Enter emulate keyboard chords.
+	braille.input.handler.bufferBraille = [brlapi.DOT1]
+	driver._onKeyPress(
+		brlapi.expandKeyCode(
+			brlapi.KEY_TYPE_SYM
+			| brlapi.KEY_SYM_BACKSPACE
+			| (brlttyDriver._BRLAPI_FLAG_CONTROL << brlapi.KEY_FLAGS_SHIFT)
+		)
+	)
+	driver._onKeyPress(
+		brlapi.expandKeyCode(
+			brlapi.KEY_TYPE_SYM
+			| brlapi.KEY_SYM_LINEFEED
+			| (brlttyDriver._BRLAPI_FLAG_SHIFT << brlapi.KEY_FLAGS_SHIFT)
+		)
+	)
+	# 7. Ordinary navigation command (FWINLT) keeps pure BrailleDisplayGesture behavior.
+	driver._onKeyPress(brlapi.expandKeyCode(brlapi.KEY_TYPE_CMD | brlapi.KEY_CMD_FWINLT))
+finally:
+	inputCore.manager = oldManager
+	braille.input.handler = oldHandler
+
+result = (con.calls, executed, emulated, fakeHandler.translatedCount, modsAfterModified)
+""",
+	)
+	conCalls, executed, emulated, translatedCount, modsAfterModified = value
+	assert len(conCalls) == 3
+	assert conCalls[0][0] == "ignore"
+	assert conCalls[1][0] == "accept"
+	assert conCalls[2][0] == "accept"
+	# 1. Plain dots 2-6
+	assert executed[0][0] == "passdots"
+	assert executed[0][1] == (0x02 | 0x20)
+	assert executed[0][2] is False
+	assert "bk:dots" in executed[0][3]
+	assert executed[0][4] == "dot 2 6"
+	# 2. Space alone
+	assert executed[1][1] == 0
+	assert executed[1][2] is True
+	assert "bk:dots" in executed[1][3]
+	assert executed[1][4] == "space"
+	# 3. Space + dot1 chord
+	assert executed[2][1] == 0x01
+	assert executed[2][2] is True
+	assert "bk:dot1+space" in executed[2][3]
+	assert "bk:dots+space" in executed[2][3]
+	# 4. Backspace -> DOT7, Enter -> DOT8
+	assert executed[3][0] == "backspace"
+	assert executed[3][1] == 0x40
+	assert "bk:dot7" in executed[3][3]
+	assert executed[4][0] == "enter"
+	assert executed[4][1] == 0x80
+	assert "bk:dot8" in executed[4][3]
+	# 5. Modified PASSDOTS had control active during executeGesture and cleaned up afterward.
+	assert executed[5][1] == 0x01
+	assert executed[5][5] == ["control"]
+	assert modsAfterModified == []
+	# 6. Modified Backspace and Enter emulated keyboard gestures and flushed pending buffer.
+	assert translatedCount == 2
+	assert len(emulated) == 2
+	assert "backspace" in emulated[0] and "control" in emulated[0]
+	assert "enter" in emulated[1] and "shift" in emulated[1]
+	# 7. Ordinary FWINLT has no bk:* identifiers and dots=0, space=False.
+	assert executed[6][0] == "fwinlt"
+	assert executed[6][1] == 0
+	assert executed[6][2] is False
+	assert all(not ident.startswith("bk:") for ident in executed[6][3])
+	assert "br(brltty):fwinlt" in executed[6][3]

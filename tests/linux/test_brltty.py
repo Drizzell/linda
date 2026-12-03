@@ -17,6 +17,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import tty
@@ -55,7 +56,16 @@ MODEL = 1
 #: The bit a CombiBraille gives each dot, dot 1 first: BRLTTY's output table for it.
 DOT_BITS = (0x01, 0x02, 0x04, 0x80, 0x40, 0x20, 0x08, 0x10)
 #: Keys as BRLTTY's cb driver numbers them, and what its key table, Tables/Input/cb/all.ktb, binds.
+DOT6_KEY = 1 << 0
+DOT5_KEY = 1 << 1
+DOT4_KEY = 1 << 2
+DOT1_KEY = 1 << 3
+DOT2_KEY = 1 << 4
+DOT3_KEY = 1 << 5
 THUMB1 = 1 << 8  # FWINLT
+THUMB2 = 1 << 9
+THUMB3 = 1 << 10
+THUMB4 = 1 << 11
 THUMB5 = 1 << 12  # FWINRT
 #: The status keys come as routing keys 0 to 5; the fifth is bound to LEARN.
 STATUS5 = 4
@@ -174,27 +184,30 @@ class Brltty:
 		self.process: subprocess.Popen | None = None
 		self._starts = 0
 
-	def start(self, waitForDisplay: bool = True) -> None:
+	def start(self, waitForDisplay: bool = True, tablesDirectory: Path | None = None) -> None:
 		state = self.directory / "state"
 		state.mkdir(parents=True, exist_ok=True)
 		self._starts += 1
+		command = [
+			os.environ["LINDA_BRLTTY"],
+			"--no-daemon",
+			"--standard-error",
+			"--log-level=info,brlkeys,server",
+			"--configuration-file=/dev/null",
+			f"--preferences-file={state / 'brltty.prefs'}",
+			"--braille-driver=cb",
+			f"--braille-device=serial:{self.device}",
+			"--screen-driver=no",
+			"--speech-driver=no",
+			"--api-parameters=auth=none",
+			f"--updatable-directory={state}",
+			f"--writable-directory={state}",
+		]
+		if tablesDirectory is not None:
+			command.append(f"--tables-directory={tablesDirectory}")
 		with open(self.directory / f"brltty{self._starts}.log", "w") as log:
 			self.process = subprocess.Popen(
-				[
-					os.environ["LINDA_BRLTTY"],
-					"--no-daemon",
-					"--standard-error",
-					"--log-level=info,brlkeys,server",
-					"--configuration-file=/dev/null",
-					f"--preferences-file={state / 'brltty.prefs'}",
-					"--braille-driver=cb",
-					f"--braille-device=serial:{self.device}",
-					"--screen-driver=no",
-					"--speech-driver=no",
-					"--api-parameters=auth=none",
-					f"--updatable-directory={state}",
-					f"--writable-directory={state}",
-				],
+				command,
 				stdout=log,
 				stderr=subprocess.STDOUT,
 			)
@@ -236,8 +249,11 @@ def dots(text: str) -> list[int]:
 	return [ord(character) & 0xFF for character in braille]
 
 
-def sessionConfig(directory: Path, display: str) -> Path:
-	text = SESSION_CONFIG.read_text(encoding="utf-8").replace("display = noBraille", f"display = {display}")
+def sessionConfig(directory: Path, display: str, inputTable: str | None = None) -> Path:
+	replacement = f"display = {display}"
+	if inputTable is not None:
+		replacement += f"\n\tinputTable = {inputTable}"
+	text = SESSION_CONFIG.read_text(encoding="utf-8").replace("display = noBraille", replacement)
 	assert f"display = {display}" in text
 	directory.mkdir(parents=True, exist_ok=True)
 	path = directory / "nvda.ini"
@@ -286,8 +302,13 @@ def desktop(tmp_path: Path) -> Iterator[DesktopSession]:
 		yield session
 
 
-def startNVDA(desktop: DesktopSession, tmp_path: Path, display: str = "auto") -> harness.Launch:
-	nvda = desktop.startNVDA(sessionConfig(tmp_path / "config", display))
+def startNVDA(
+	desktop: DesktopSession,
+	tmp_path: Path,
+	display: str = "auto",
+	inputTable: str | None = None,
+) -> harness.Launch:
+	nvda = desktop.startNVDA(sessionConfig(tmp_path / "config", display, inputTable=inputTable))
 	nvda.waitForLog("NVDA initialized", STARTUP_BOUND)
 	return nvda
 
@@ -577,3 +598,118 @@ def test_brlttyIsChosenInItsDialogAndKeptForTheNextStart(
 	toggleInputHelp(desktop, display, on=True)
 	toggleInputHelp(desktop, display, on=False)
 	assertExitedCleanly(desktop, again)
+
+
+def brailleTypingTables(directory: Path) -> Path:
+	"""Copy BRLTTY's tables into directory with CombiBraille's dot/thumb keys mapped for braille typing."""
+	source = Path(os.environ["LINDA_BRLTTY"]).resolve().parent.parent / "etc" / "brltty"
+	shutil.copytree(source, directory)
+	for root, _dirs, files in os.walk(directory):
+		os.chmod(root, 0o755)
+		for name in files:
+			os.chmod(Path(root) / name, 0o644)
+	ktb = directory / "Input" / "cb" / "all.ktb"
+	ktb.write_text(
+		"""title CombiBraille
+map Dot1 DOT1
+map Dot2 DOT2
+map Dot3 DOT3
+map Dot4 DOT4
+map Dot5 DOT5
+map Dot6 DOT6
+map Thumb3 SPACE
+bind Thumb1 FWINLT
+bind Thumb2 KEY_BACKSPACE
+bind Thumb4 KEY_ENTER
+bind Thumb5 FWINRT
+bind Status5 LEARN
+bind RoutingKey ROUTE
+""",
+		encoding="utf-8",
+	)
+	return directory
+
+
+def waitForFileText(path: Path, expected: str, timeout: float = 5.0) -> None:
+	deadline = time.monotonic() + timeout
+	while True:
+		actual = path.read_text(encoding="utf-8") if path.exists() else ""
+		if actual == expected:
+			return
+		assert time.monotonic() < deadline, f"typed text is {actual!r}, expected {expected!r}"
+		time.sleep(0.05)
+
+
+def test_contractedBrailleInputTranslatesThroughNvda(
+	desktop: DesktopSession, brltty: Brltty, display: StandInDisplay, tmp_path: Path
+):
+	"""UEB Grade 2 contractions typed on a BRLTTY display translate through NVDA's braille input
+	handler instead of falling back to BRLTTY computer braille (issue #117)."""
+	tables = brailleTypingTables(tmp_path / "brltty-tables")
+	typedFile = tmp_path / "typed.txt"
+	editorScript = tmp_path / "editor.py"
+	editorScript.write_text(
+		"""import sys
+from pathlib import Path
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+
+out = Path(sys.argv[1])
+win = Gtk.Window(title="Braille input test")
+win.set_default_size(320, 160)
+win.connect("destroy", Gtk.main_quit)
+tv = Gtk.TextView()
+buf = tv.get_buffer()
+
+def onChanged(b):
+	out.write_text(b.get_text(b.get_start_iter(), b.get_end_iter(), True), encoding="utf-8")
+
+buf.connect("changed", onChanged)
+win.add(tv)
+win.show_all()
+win.present()
+tv.grab_focus()
+print("ready", flush=True)
+Gtk.main()
+""",
+		encoding="utf-8",
+	)
+
+	brltty.start(tablesDirectory=tables)
+	desktop.startApp([sys.executable, str(editorScript), str(typedFile)], title="Braille input test")
+	nvda = startNVDA(desktop, tmp_path, display="brltty", inputTable="en-ueb-g2.ctb")
+	waitForBrltty(nvda, STARTUP_BOUND)
+	waitUntilShown(nvda, display)
+
+	# 1. "en" contraction (dots 2-6) + space -> "enough " (not computer-braille "5").
+	display.press(DOT2_KEY | DOT6_KEY)
+	time.sleep(0.15)
+	display.press(THUMB3)
+	waitForFileText(typedFile, "enough ")
+
+	# 2. "for" contraction (dots 1-2-3-4-5-6) + space -> "for " (not computer-braille "=").
+	display.press(DOT1_KEY | DOT2_KEY | DOT3_KEY | DOT4_KEY | DOT5_KEY | DOT6_KEY)
+	time.sleep(0.15)
+	display.press(THUMB3)
+	waitForFileText(typedFile, "enough for ")
+
+	# 3. "and" contraction (dots 1-2-3-4-6) + space -> "and ".
+	display.press(DOT1_KEY | DOT2_KEY | DOT3_KEY | DOT4_KEY | DOT6_KEY)
+	time.sleep(0.15)
+	display.press(THUMB3)
+	waitForFileText(typedFile, "enough for and ")
+
+	# 4. Backspace erases an untranslated buffered cell without deleting the preceding space,
+	#    then Enter translates the buffered contraction ("t" -> "that") before inserting newline.
+	display.press(DOT1_KEY | DOT2_KEY)
+	time.sleep(0.15)
+	display.press(THUMB2)
+	time.sleep(0.15)
+	display.press(DOT2_KEY | DOT3_KEY | DOT4_KEY | DOT5_KEY)
+	time.sleep(0.15)
+	display.press(THUMB4)
+	waitForFileText(typedFile, "enough for and that\n")
+
+	assertExitedCleanly(desktop, nvda)
