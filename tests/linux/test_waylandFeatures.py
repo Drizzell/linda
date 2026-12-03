@@ -386,7 +386,7 @@ CATEGORIES = [
 	"Remote Access 14 of 18",
 	"Resource Monitor 15 of 18",
 	"Math 16 of 18",
-	"NVDA Add-on Store 17 of 18",
+	"Add-on Store 17 of 18",
 	"Advanced 18 of 18",
 ]
 

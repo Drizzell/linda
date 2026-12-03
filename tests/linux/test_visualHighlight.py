@@ -503,7 +503,7 @@ CATEGORIES = [
 			"Remote Access",
 			"Resource Monitor",
 			"Math",
-			"NVDA Add-on Store",
+			"Add-on Store",
 			"Advanced",
 		),
 		1,
