@@ -1791,13 +1791,16 @@ def processIDOf(node: Node) -> int:
 	if processID is not None:
 		return processID
 	c = client()
+	getProcessID = getattr(c, "processID", None)
+	if getProcessID is None:
+		return 0
 	try:
-		processID = c.processID(node)
+		processID = getProcessID(node)
 	except NodeGone:
 		# Asked of the application itself, which outlives a popup that vanished.
 		app = next((app for app in applications() if app.busName == node.busName), None)
 		try:
-			processID = c.processID(app) if app is not None else 0
+			processID = getProcessID(app) if app is not None else 0
 		except NodeGone:
 			processID = 0
 	if processID:
