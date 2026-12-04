@@ -507,3 +507,221 @@ result = {
 		"windowSwitcherFallback": ["Terminal — bash"],
 		"calendarFallback": [],
 	}, value
+
+
+def test_overviewSearchReportsTheSelectedResult(tmp_path: Path):
+	"""As the user types in the overview's search entry, the shell selects the first result while the
+	entry keeps the keyboard: that result is reported as a focused object, cutting off what was being
+	said, and becomes the navigator object. A selected item outside the overview's controls, a result
+	selected while focus is not a text field, and the deselection of the previous result stay
+	silent."""
+	value = _run(
+		tmp_path,
+		r"""
+events = []
+speech.cancelSpeech = lambda: events.append("cancel")
+speech.speakObject = lambda obj, reason=None, **kw: events.append(("speak", obj.name, reason.name))
+ui.message = lambda text, **kw: events.append(("message", text))
+navigator = []
+api.setNavigatorObject = lambda obj, isFocus=False: navigator.append((obj.name, isFocus)) or True
+import braille
+
+
+class FakeBraille:
+	def message(self, text):
+		events.append(("braille", text))
+
+
+braille.handler = FakeBraille()
+
+app = FakeApp()
+nextHandler = lambda: None
+
+
+def chain(top, roles):
+	node = top
+	for role in roles:
+		node = makeObj(FakeObj, role, "", parent=node)
+	return node
+
+
+# The overview's controls hold the search entry's bin and the results view (overviewControls.js).
+stage = makeObj(FakeObj, controlTypes.Role.WINDOW, "Main stage")
+controls = makeObj(FakePanel, controlTypes.Role.PANEL, "", parent=stage)
+entry = chain(controls, [controlTypes.Role.PANEL, controlTypes.Role.PANEL])
+text = makeObj(FakeObj, controlTypes.Role.EDITABLETEXT, "", states={controlTypes.State.FOCUSED}, parent=entry)
+text.appModule = app
+api.getFocusObject = lambda: text
+# A grid result lies nine levels below the controls: view, controller, scroll view, content, the
+# provider's results, their bin, the grid, then the icon.
+grid = chain(controls, [controlTypes.Role.PANEL] * 7)
+first = makeObj(FakeObj, controlTypes.Role.BUTTON, "Files", states={controlTypes.State.SELECTED}, parent=grid)
+app.event_stateChange(first, nextHandler)
+afterFirst = list(events)
+
+# The previous result loses its selection: nothing to say.
+events.clear()
+first._states.discard(controlTypes.State.SELECTED)
+first.invalidateCache()
+app.event_stateChange(first, nextHandler)
+afterDeselect = list(events)
+
+# A selected item elsewhere in the shell, outside the controls, while typing.
+events.clear()
+elsewhere = chain(stage, [controlTypes.Role.PANEL] * 3)
+day = makeObj(FakeObj, controlTypes.Role.BUTTON, "28", states={controlTypes.State.SELECTED}, parent=elsewhere)
+app.event_stateChange(day, nextHandler)
+afterElsewhere = list(events)
+
+# The same result selected while a password field has the focus.
+events.clear()
+text.role = controlTypes.Role.PASSWORDEDIT
+second = makeObj(FakeObj, controlTypes.Role.BUTTON, "Settings", states={controlTypes.State.SELECTED}, parent=grid)
+app.event_stateChange(second, nextHandler)
+afterPassword = list(events)
+
+result = {
+	"afterFirst": afterFirst,
+	"navigator": navigator,
+	"afterDeselect": afterDeselect,
+	"afterElsewhere": afterElsewhere,
+	"afterPassword": afterPassword,
+}
+""",
+	)
+	assert value == {
+		"afterFirst": ["cancel", ["speak", "Files", "FOCUS"], ["braille", "Files btn"]],
+		"navigator": [["Files", True]],
+		"afterDeselect": [],
+		"afterElsewhere": [],
+		"afterPassword": [],
+	}, value
+
+
+def test_overviewSearchSpeaksItsSettledStatus(tmp_path: Path):
+	"""With no result, the overview shows a status label in place of the results, renamed "Searching"
+	and then "No results" as each keystroke searches again: the text it settles on is spoken once the
+	renaming stops, a result cancels it, and a label renamed beside a text field in a dialog, as the
+	run dialog's is, is left to the rest of the module."""
+	value = _run(
+		tmp_path,
+		r"""
+import core
+
+events = []
+speech.cancelSpeech = lambda: events.append("cancel")
+speech.speakObject = lambda obj, reason=None, **kw: events.append(("speak", obj.name))
+ui.message = lambda text, **kw: events.append(("message", text))
+api.setNavigatorObject = lambda obj, isFocus=False: True
+import braille
+
+
+class FakeBraille:
+	def message(self, text):
+		pass
+
+
+braille.handler = FakeBraille()
+
+
+class Timer:
+	def __init__(self, delay, callback, *args):
+		self.delay, self.callback, self.args, self.stopped = delay, callback, args, False
+
+	def Stop(self):
+		self.stopped = True
+
+
+timers = []
+
+
+def callLater(delay, callback, *args, **kwargs):
+	timer = Timer(delay, callback, *args)
+	timers.append(timer)
+	return timer
+
+
+core.callLater = callLater
+
+
+def fire():
+	for timer in list(timers):
+		timers.remove(timer)
+		if not timer.stopped:
+			timer.callback(*timer.args)
+
+
+app = FakeApp()
+nextHandler = lambda: None
+
+
+def chain(top, roles):
+	node = top
+	for role in roles:
+		node = makeObj(FakeObj, role, "", parent=node)
+	return node
+
+
+stage = makeObj(FakeObj, controlTypes.Role.WINDOW, "Main stage")
+controls = makeObj(FakePanel, controlTypes.Role.PANEL, "", parent=stage)
+entry = chain(controls, [controlTypes.Role.PANEL, controlTypes.Role.PANEL])
+text = makeObj(FakeObj, controlTypes.Role.EDITABLETEXT, "", states={controlTypes.State.FOCUSED}, parent=entry)
+text.appModule = app
+api.getFocusObject = lambda: text
+# The results view, under the search controller, holds the status box with its label.
+statusBox = chain(controls, [controlTypes.Role.PANEL] * 3)
+status = makeObj(FakeObj, controlTypes.Role.LABEL, "Searching", parent=statusBox)
+
+# A keystroke: "Searching", then "No results" before the settling time is up.
+app.event_nameChange(status, nextHandler)
+status._name = "No results"
+app.event_nameChange(status, nextHandler)
+beforeSettle = list(events)
+fire()
+afterSettle = list(events)
+
+# Renamed again, then a result is selected before it settles: only the result is spoken.
+events.clear()
+status._name = "Searching"
+app.event_nameChange(status, nextHandler)
+grid = chain(controls, [controlTypes.Role.PANEL] * 7)
+first = makeObj(FakeObj, controlTypes.Role.BUTTON, "Files", states={controlTypes.State.SELECTED}, parent=grid)
+app.event_stateChange(first, nextHandler)
+fire()
+afterResult = list(events)
+
+# A label inside a result is renamed, as its description is highlighted: not a status.
+events.clear()
+inResult = makeObj(FakeObj, controlTypes.Role.LABEL, "Folder", parent=first)
+app.event_nameChange(inResult, nextHandler)
+fire()
+afterResultLabel = list(events)
+
+# The run dialog: its text field, its content and the dialog's layout lie in a dialog.
+events.clear()
+dialog = makeObj(FakeObj, controlTypes.Role.DIALOG, "", parent=stage)
+layout = chain(dialog, [controlTypes.Role.PANEL, controlTypes.Role.PANEL])
+runText = makeObj(FakeObj, controlTypes.Role.EDITABLETEXT, "", parent=chain(layout, [controlTypes.Role.PANEL]))
+runText.appModule = app
+api.getFocusObject = lambda: runText
+description = makeObj(FakeObj, controlTypes.Role.LABEL, "Press ESC to close", parent=layout)
+app.event_nameChange(description, nextHandler)
+fire()
+afterDialog = list(events)
+
+result = {
+	"beforeSettle": beforeSettle,
+	"afterSettle": afterSettle,
+	"afterResult": afterResult,
+	"afterResultLabel": afterResultLabel,
+	"afterDialog": afterDialog,
+}
+""",
+	)
+	assert value == {
+		"beforeSettle": [],
+		"afterSettle": ["cancel", ["message", "No results"]],
+		"afterResult": ["cancel", ["speak", "Files"]],
+		"afterResultLabel": [],
+		"afterDialog": [],
+	}, value
