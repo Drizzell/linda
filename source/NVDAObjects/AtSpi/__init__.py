@@ -1632,7 +1632,17 @@ class TableRowItem(AtSpi):
 
 
 class IconItem(AtSpi):
-	"""A file in Caja's icon view."""
+	"""A file in Caja's icon view, or an item of GTK's icon view."""
+
+	def _get_name(self) -> str:
+		name = super().name
+		if name or "Text" not in self.atspiInterfaces:
+			return name
+		# GTK's icon view names its items nothing, and keeps the caption each shows in its text.
+		try:
+			return _client().text(self.node).strip()
+		except NodeGone:
+			return ""
 
 	def _get_positionInfo(self) -> dict[str, int]:
 		parent = self.atspiParentNode

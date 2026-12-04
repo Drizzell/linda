@@ -423,6 +423,18 @@ def test_gtk4StatusBarAndListItems(desktop: DesktopSession, tmp_path: Path):
 	nvda.exitCleanly()
 
 
+def test_gtkIconViewItemsAreNamedByTheirCaptions(desktop: DesktopSession, tmp_path: Path):
+	"""GTK's icon view leaves its items unnamed, with the caption each shows in its text."""
+	_startApp(desktop, "firstLetter", "First letter window")
+	nvda = Reader(desktop, tmp_path)
+	desktop.expect("Start button", since=0, timeout=STARTUP_TIMEOUT)
+	nvda.settle(0)
+	nvda.step(_press(desktop, "Tab"), "list", "Apples 1 of 7")
+	nvda.step(_press(desktop, "Tab"), "list", "Ant 1 of 4")
+	nvda.step(_press(desktop, "Right"), "Bee 2 of 4")
+	nvda.exitCleanly()
+
+
 def test_gtk4ContextMenu(desktop: DesktopSession, tmp_path: Path):
 	"""GTK 4's GtkPopoverMenu items leave their accessible names empty and keep their text in
 	labelled-by labels; Linda reads the item names rather than bare menu items (issue 36)."""
