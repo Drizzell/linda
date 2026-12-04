@@ -444,36 +444,6 @@ def test_noPipewireOrWireplumberProgramIsOnPath(searchPath: str):
 	assert not found, f"on {searchPath}: {found}"
 
 
-#: Loads the library SYNTH_LIBRARY names, and reports what that mapped that could sound, and every
-#: shared object mapped, for the failure message.
-LOAD_LIBRARY = """
-import ctypes
-import os
-
-path = os.path.realpath(os.environ["SYNTH_LIBRARY"])
-ctypes.CDLL(path)
-with open("/proc/self/maps", encoding="utf-8") as maps:
-	mapped = {fields[5].strip() for line in maps if len(fields := line.split(None, 5)) == 6}
-result = {
-	"sound": [found for found in harness.soundReached(allowLinked=False) if found != f"mapped {path}"],
-	"mapped": sorted(name for name in mapped if ".so" in name),
-}
-"""
-
-
-@pytest.mark.parametrize(
-	("variable", "relative"),
-	[("LINDA_ESPEAK_LIB", ""), ("LINDA_OPENEVV_DRIVER_DIR", OPENEVV_ENGINE)],
-)
-def test_synthesizerLibraryNeedsNoSoundLibrary(tmp_path: Path, variable: str, relative: str):
-	"""Loaded alone, the library maps nothing that can reach a sound server or a sound card, through any
-	library it needs: synthesizers hand their audio to NVDA's player and play nothing themselves."""
-	env = {"SYNTH_LIBRARY": os.path.join(os.environ[variable], relative)}
-	done = harness.runChild(tmp_path, LOAD_LIBRARY, prepare="none", env=env)
-	done.assertClean()
-	assert done.value["sound"] == [], "\n".join(done.value["mapped"])
-
-
 def test_espeakAndSonicFetchPinnedCommits():
 	"""nix/espeak-ng.nix fetches both espeak-ng and sonic with builtins.fetchTree pinned to commit
 	hashes, and the library the shell names was built from that eSpeak commit."""

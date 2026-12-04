@@ -4,7 +4,7 @@ nix develop . -c tests/linux/rig python -m pytest tests/linux/test_audio.py
 
 Every case runs in a fresh interpreter through harness.runChild, whose clean run loads no sound
 library, opens no sound device and reaches no sound server, and enters NVDA's import graph where
-core.main does; the cases that play also check that playing mapped nothing new that could sound. The
+core.main does; the cases that play also check that playing left no sound device open. The
 timings asserted are loose enough for a loaded machine but tight enough to tell a player that paces
 its feeders from one that does not.
 """
@@ -21,7 +21,7 @@ ONJ_WAVES = harness.SOURCE / "linuxPlatform" / "soundThemes" / "onj"
 
 #: Opens nvwave the way core.main does, and notes what could sound before any audio plays. The harness
 #: fails a run that loads a sound library, opens a sound device or reaches a sound server; this keeps the
-#: finer claim that playing maps nothing that could sound, not even what WebKitGTK links.
+#: finer claim that playing holds no sound device open, before or after.
 PRELUDE = """
 import gc
 import os
@@ -35,7 +35,7 @@ import nvwave  # noqa: E402
 import wasapi  # noqa: E402
 
 nvwave.initialize()
-_soundBeforeAudio = harness.soundReached(allowLinked=False)
+_soundBeforeAudio = harness.soundReached()
 events = []
 
 
@@ -50,7 +50,7 @@ def done(tag):
 ISOLATION = """
 isolation = {
 	"soundAtStart": _soundBeforeAudio,
-	"addedByAudio": sorted(set(harness.soundReached(allowLinked=False)) - set(_soundBeforeAudio)),
+	"addedByAudio": sorted(set(harness.soundReached()) - set(_soundBeforeAudio)),
 }
 """
 
@@ -92,9 +92,9 @@ def captured(captureDir: Path) -> list[dict]:
 	return files
 
 
-def test_backEndAloneMapsNothingThatCouldSound(tmp_path: Path):
-	"""Without NVDA's GUI in the process, so that no sound library is there to start with, playing
-	through the back end, to either sink, maps no sound library and opens no sound device."""
+def test_backEndAloneReachesNoSound(tmp_path: Path):
+	"""Without NVDA's GUI in the process, playing through the back end, to either sink, loads no sound
+	library and opens no sound device."""
 	captureDir = tmp_path / "capture"
 	captureDir.mkdir()
 	code = """
@@ -116,7 +116,7 @@ def test_backEndAloneMapsNothingThatCouldSound(tmp_path: Path):
 		wasapi.wasPlay_destroy(player)
 		result = {
 			"calls": calls,
-			"sound": harness.soundReached(allowLinked=False),
+			"sound": harness.soundReached(),
 			"wx": "wx" in sys.modules,
 		}
 		"""

@@ -70,15 +70,14 @@ def _refuseOutsideTheRig() -> None:
 
 
 def assertCleanThroughPulse(done: harness.ChildResult, *, ignoring: Collection[str] = ()) -> None:
-	"""A child that played through the PulseAudio sink was clean, apart from mapped PulseAudio libraries and socket."""
+	"""A child that played through the PulseAudio sink was clean, apart from loading PulseAudio's client
+	library and connecting to its socket."""
 	done.assertClean(ignoring={"audio", *ignoring})
 	unexpected = []
 	for what in done.audio:
 		how, _, target = what.partition(" ")
 		targetLower = target.lower()
 		name = os.path.basename(target).lower()
-		if how == "mapped" and (name.startswith("libpulse") or "pulse" in name):
-			continue
 		if how == "loaded" and ("pulse" in name or "pulse" in targetLower):
 			continue
 		if how == "connected" and ("pulse" in targetLower):

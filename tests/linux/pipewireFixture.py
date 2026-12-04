@@ -66,27 +66,12 @@ def requireVariables() -> None:
 def assertCleanThroughPipewire(done: harness.ChildResult, *, ignoring: Collection[str] = ()) -> None:
 	"""A child that played through the PipeWire sink was clean, apart from the checks in ignoring.
 
-	Playing maps PipeWire's client library and the client modules it loads, which the harness's sound
-	check counts. That check is replaced here by a narrower one: the only sound libraries mapped are
-	libpipewire-0.3 and its modules, from the PipeWire package the fixture's daemon comes from, and
-	nothing was loaded as a sound library from Python, opened as a sound device or connected to as a
-	sound server. Anything else of that package, such as its JACK or PulseAudio libraries, still counts.
+	The sink reaches PipeWire through PipeWire's client library, from C, which loads no library through
+	ctypes and opens no socket the harness sees, so playing through it leaves the harness's sound check
+	as clean as any other: nothing was loaded as a sound library from Python, opened as a sound device
+	or connected to as a sound server.
 	"""
-	done.assertClean(ignoring={"audio", *ignoring})
-	pipewireLib = Path(os.path.realpath(os.environ["LINDA_PIPEWIRE_BIN"])).parent / "lib"
-	unexpected = []
-	for what in done.audio:
-		how, _, mapped = what.partition(" ")
-		path = Path(mapped)
-		if how == "mapped" and (
-			(path.parent == pipewireLib and path.name.startswith("libpipewire-0.3.so"))
-			or (path.parent == pipewireLib / "pipewire-0.3" and path.name.startswith("libpipewire-module-"))
-		):
-			continue
-		unexpected.append(what)
-	assert not unexpected, "sound reached other than through PipeWire's client library:\n" + "\n".join(
-		unexpected,
-	)
+	done.assertClean(ignoring=ignoring)
 
 
 #: Brings speech up as core.main does with the synthesizer SYNTH configured, speaks TEXT through

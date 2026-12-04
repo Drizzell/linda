@@ -457,22 +457,17 @@ def test_reachingForSoundIsReported(tmp_path: Path, reach: str):
 
 
 @pytest.mark.parametrize(
-	("names", "reported"),
+	"names",
 	[
-		(["libasound-harnessTest.so.2"], ["libasound-harnessTest.so.2"]),
-		(["libgstalsa.so"], ["libgstalsa.so"]),
-		(["libgstpipewire.so"], ["libgstpipewire.so"]),
-		(["libpulse-simple.so.0"], ["libpulse-simple.so.0"]),
-		# What WebKitGTK links is allowed while WebKitGTK is mapped, and only that.
-		(["libwebkit2gtk-4.1.so.0", "libpulse-simple.so.0", "libgstreamer-1.0.so.0.2808.0"], []),
-		(
-			["libwebkit2gtk-4.1.so.0", "libgstalsa.so", "libgstpulseaudio.so"],
-			["libgstalsa.so", "libgstpulseaudio.so"],
-		),
+		["libasound-harnessTest.so.2"],
+		["libgstalsa.so", "libgstpipewire.so"],
+		["libpulse-simple.so.0", "libSDL2-2.0.so.0"],
 	],
 )
-def test_audioLibraryMappedAtExitIsReported(tmp_path: Path, names: list[str], reported: list[str]):
-	# Mapped without the dynamic loader, so that only the scan of the maps at exit can see them.
+def test_audioLibraryMappedIsNotJudged(tmp_path: Path, names: list[str]):
+	"""Which libraries the dynamic linker maps is how a dependency was built, as Ubuntu's wxWidgets
+	links SDL, ALSA and PulseAudio, not a sound the code made (issue 99)."""
+	# Mapped without the dynamic loader, as the dynamic linker maps what an extension module links.
 	done = harness.runChild(
 		tmp_path,
 		f"""
@@ -484,16 +479,17 @@ def test_audioLibraryMappedAtExitIsReported(tmp_path: Path, names: list[str], re
 				f.write(bytes(mmap.PAGESIZE))
 			with open(name, "rb") as f:
 				kept.append(mmap.mmap(f.fileno(), mmap.PAGESIZE, prot=mmap.PROT_READ))
+		result = harness.soundReached()
 		""",
 		prepare="none",
 	)
-	assert [Path(what.removeprefix("mapped ")).name for what in done.audio] == reported
-	assert problemsBesides(done) == (["audio"] if reported else [])
+	done.assertClean()
+	assert done.audio == [] and done.value == []
 
 
 def test_onlyTheEspeakLibraryTheEnvironmentNamesIsAllowed(tmp_path: Path):
 	# Reached through a link, as LINDA_ESPEAK_LIB names the soname's link in the dev shell; a file
-	# of the same name anywhere else is still counted, loaded and mapped.
+	# of the same name anywhere else is still counted as loaded.
 	work = tmp_path.resolve()
 	named = work / "named" / "libespeak-ng.so.1.1.51"
 	link = work / "link" / "libespeak-ng.so.1"
@@ -507,51 +503,18 @@ def test_onlyTheEspeakLibraryTheEnvironmentNamesIsAllowed(tmp_path: Path):
 		tmp_path,
 		f"""
 		import ctypes
-		import mmap
 
-		kept = []
 		for path in ({str(link)!r}, {str(other)!r}):
 			try:
 				ctypes.CDLL(path)
 			except OSError:
 				pass
-			with open(path, "rb") as f:
-				kept.append(mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ))
-		result = harness.soundReached(allowLinked=False)
 		""",
 		prepare="none",
 		env={harness.ESPEAK_LIBRARY_VARIABLE: str(link)},
 	)
-	assert done.audio == [f"loaded {other}", f"mapped {other}"]
-	assert done.value == [f"mapped {other}"]
+	assert done.audio == [f"loaded {other}"]
 	assert problemsBesides(done) == ["audio"]
-
-
-def test_codeCanSeeWhatTheLinkedAllowanceHides(tmp_path: Path):
-	# A test that plays compares the maps before and after, and must see a linked library that playing
-	# loads.
-	done = harness.runChild(
-		tmp_path,
-		"""
-		import mmap
-
-		before = harness.soundReached(allowLinked=False)
-		kept = []
-		for name in ("libwebkit2gtk-4.1.so.0", "libpulse-simple.so.0"):
-			with open(name, "wb") as f:
-				f.write(bytes(mmap.PAGESIZE))
-			with open(name, "rb") as f:
-				kept.append(mmap.mmap(f.fileno(), mmap.PAGESIZE, prot=mmap.PROT_READ))
-		result = {
-			"added": sorted(set(harness.soundReached(allowLinked=False)) - set(before)),
-			"allowed": harness.soundReached(),
-		}
-		""",
-		prepare="none",
-	)
-	done.assertClean()
-	assert [Path(what).name for what in done.value["added"]] == ["libpulse-simple.so.0"]
-	assert done.value["allowed"] == []
 
 
 def test_reachPastTheProcessIsRecordedButNotJudged(tmp_path: Path):

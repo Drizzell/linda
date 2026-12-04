@@ -69,7 +69,8 @@ CLEAN_CHECKS = {
 	"returnCode": "the process exited with status 0",
 	"writes": "nothing was written under source/ or tests/unit, by the run or any process it started, "
 	"and the run's Python code did not try to",
-	"audio": "no audio library was loaded and no sound device opened",
+	"audio": "no audio library was loaded through ctypes, no sound server's socket connected to and no "
+	"sound device opened",
 	"stderr": "standard error holds nothing outside ALLOWED_STANDARD_ERROR",
 	"freeze": "the watchdog never found the core frozen",
 }
@@ -128,8 +129,11 @@ ALLOWED_STANDARD_ERROR = (
 )
 
 #: Libraries that can reach a sound server or a sound card, by the start of their file name with any
-#: "lib" taken off. speech-dispatcher's client reaches one through speech-dispatcher, and mpg123's
-#: out123 through the output module it loads when it opens one.
+#: "lib" taken off, which code loading one through ctypes means to make sound with. speech-dispatcher's
+#: client reaches one through speech-dispatcher, and mpg123's out123 through the output module it loads
+#: when it opens one. What the dynamic linker maps for a library or an extension module is not counted:
+#: which libraries a dependency links is the choice of whoever built it, as Ubuntu's wxWidgets links
+#: SDL, ALSA and PulseAudio, and mapping one makes no sound.
 AUDIO_LIBRARIES = (
 	"asound",
 	"pulse",
@@ -147,21 +151,9 @@ AUDIO_LIBRARIES = (
 	"speechd",
 	"out123",
 )
-#: Audio libraries that a library linking them maps without anything loading them for sound, each by
-#: its exact file name, keyed by the start of the linking library's: gui.message imports wx.html2,
-#: whose extension links WebKitGTK, which links GStreamer's core libraries and libpulse. They are
-#: allowed only while that library is mapped; GStreamer's plugins, its sinks among them, and anything
-#: loaded through ctypes are still counted.
-LINKED_WITHOUT_SOUND = {
-	"libwebkit2gtk-4.1.so": re.compile(
-		r"lib(?:gst(?:reamer|allocators|app|audio|base|fft|gl|pbutils|tag|video)-1\.0"
-		r"|pulse|pulse-simple|pulsecommon-[\d.]+)\.so(?:\.[\d.]+)?",
-	),
-}
-#: Names the eSpeak NG library that NVDA's default synthesizer loads. That build has no audio output
-#: and links no sound library, which tests/linux/test_devShell.py checks, so that file alone of the
-#: libraries AUDIO_LIBRARIES matches is never counted; any other eSpeak, such as a stock one that links
-#: pcaudiolib, still is.
+#: Names the eSpeak NG library that NVDA's default synthesizer loads, which plays nothing itself: the
+#: driver takes its audio and plays it through NVDA's player. So that file alone of the libraries
+#: AUDIO_LIBRARIES matches is never counted as loaded; any other eSpeak still is.
 ESPEAK_LIBRARY_VARIABLE = "LINDA_ESPEAK_LIB"
 SOUND_DEVICES = "/dev/snd"
 #: Words in the path of a Unix socket that belongs to a sound server.
@@ -408,31 +400,9 @@ def isNamedEspeakLibrary(path: str | bytes) -> bool:
 	return bool(named) and os.path.realpath(os.fsdecode(path)) == os.path.realpath(named)
 
 
-def soundReached(*, allowLinked: bool = True) -> list[str]:
-	"""Audio libraries mapped into this process, but for the eSpeak NG library ESPEAK_LIBRARY_VARIABLE
-	names, and sound devices it holds open, now.
-
-	:param allowLinked: Leave out what LINKED_WITHOUT_SOUND allows. Code that compares what is mapped
-		before and after it plays passes False, so that one of those libraries loaded by playing shows.
-	"""
+def soundReached() -> list[str]:
+	"""The sound devices this process holds open, now."""
 	found = []
-	with open("/proc/self/maps", encoding="utf-8") as maps:
-		mapped = {fields[5].strip() for line in maps if len(fields := line.split(None, 5)) == 6}
-	names = {os.path.basename(path) for path in mapped if path.startswith("/")}
-	linked = [
-		allowed
-		for linker, allowed in LINKED_WITHOUT_SOUND.items()
-		if allowLinked and any(name.startswith(linker) for name in names)
-	]
-	for path in sorted(mapped):
-		name = os.path.basename(path)
-		if (
-			path.startswith("/")
-			and isAudioLibrary(name)
-			and not any(allowed.fullmatch(name) for allowed in linked)
-			and not isNamedEspeakLibrary(path)
-		):
-			found.append(f"mapped {path}")
 	for fd in os.listdir("/proc/self/fd"):
 		try:
 			target = os.readlink(f"/proc/self/fd/{fd}")

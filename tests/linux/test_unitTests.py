@@ -594,9 +594,10 @@ def test_writeThroughALinkIntoTheCheckoutIsRefused(tmp_path: Path):
 	assert (checkout / "same.txt").read_text() == "original"
 
 
-def test_audioLibraryLinkedThroughAnExtensionModuleIsRefused(tmp_path: Path):
-	"""The bootstrap's wx.html2 maps GStreamer and PulseAudio, which is allowed; wx.media links the
-	same GStreamer, already mapped, and is refused all the same."""
+def test_audioLibrariesAnExtensionModuleLinksAreNotJudged(tmp_path: Path):
+	"""wx.html2 and wx.media link GStreamer, and through WebKitGTK PulseAudio: which libraries an
+	extension module links is how its distribution built it, as Ubuntu's wxWidgets links SDL, ALSA and
+	PulseAudio, and importing it makes no sound (issue 99)."""
 	modules = {
 		"__init__.py": BOOTSTRAP + "\nimport wx.html2\n",
 		"test_media.py": """
@@ -609,40 +610,9 @@ def test_audioLibraryLinkedThroughAnExtensionModuleIsRefused(tmp_path: Path):
 	}
 	listPath = makeProbes(tmp_path, modules, "")
 	status, lines, output = runRunner(tmp_path, listPath)
-	assert status == 1, output
-	refusals = [line for line in lines if line.startswith("rununittests: refused ")]
-	assert refusals, output
-	assert all(
-		re.search(r"which links the audio library \S*libgst\S*, during probeUnit\.test_media", line)
-		for line in refusals
-	), refusals
-	assert any("/wx/_media." in line for line in refusals), refusals
-
-
-def test_audioLibraryTheBootstrapMapsIsRefusedUnlessAnAllowedModuleLinksIt(tmp_path: Path):
-	modules = {
-		"__init__.py": BOOTSTRAP + "\nimport wx.media\n",
-		"test_passes.py": """
-			import unittest
-
-			class TestPasses(unittest.TestCase):
-				def test_passes(self):
-					pass
-		""",
-	}
-	listPath = makeProbes(tmp_path, modules, "")
-	status, lines, output = runRunner(tmp_path, listPath)
-	assert status == 1, output
-	refusals = [line for line in lines if line.startswith("rununittests: refused ")]
-	assert refusals, output
-	assert all(
-		re.fullmatch(
-			r"rununittests: refused the audio library \S*libgst\S*, which the bootstrap mapped unlinked by "
-			r"AUDIO_LINKERS",
-			line,
-		)
-		for line in refusals
-	), refusals
+	assert status == 0, output
+	assert not [line for line in lines if line.startswith("rununittests: refused ")], output
+	assert any(line.startswith("rununittests: 1 tests ran: 1 passed") for line in lines), output
 
 
 def test_moduleEntryCannotLeaveItsTestsUnrun(tmp_path: Path):
