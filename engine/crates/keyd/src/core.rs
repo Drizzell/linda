@@ -51,9 +51,9 @@ use crate::device::{
 use crate::keys::{
     Assessment, CHORD, EV_ABS, EV_KEY, EV_SYN, KEY_CAPSLOCK, KEY_CNT, KEY_KP0, KEY_LEFTALT,
     KEY_RIGHTALT, KEY_SYSRQ, KeySet, LED_COMPOSE, LED_NUML, LEDS, MODIFIERS, READER_MODIFIERS,
-    SYN_DROPPED, SYN_REPORT, axis_deflection_pct, is_consumer_control, is_controller_axis,
-    is_controller_button, is_controller_hat, is_controller_unipolar_axis, is_virtual_key, modifies,
-    typeable,
+    SYN_DROPPED, SYN_REPORT, axis_deflection_pct, axis_release_pct, is_consumer_control,
+    is_controller_axis, is_controller_button, is_controller_hat, is_controller_unipolar_axis,
+    is_virtual_key, modifies, typeable,
 };
 use crate::protocol::*;
 
@@ -913,7 +913,7 @@ impl<D: Devices> Core<D> {
             .filter(|_| self.watching_controllers())
             .map(|c| (c.controller_mode, c.controller_deadzone.max(5)))
         {
-            let release_dz = dz.saturating_sub(5).min(dz * 3 / 4);
+            let release_dz = axis_release_pct(dz);
             let mut trigger_kind: Option<u8> = None;
             if let Some(ctrl) = self.controllers.get_mut(&n) {
                 for ev in events {
