@@ -29,6 +29,12 @@ from NVDAObjects.AtSpi.chromium import ChromiumObject, ChromiumRichTextEditor, W
 from NVDAObjects.AtSpi.deletion import DeletionEcho, JavaTypedOver
 from NVDAObjects.AtSpi.terminal import VteTerminal
 from NVDAObjects.AtSpi.textInfo import AtspiTextInfo
+from NVDAObjects.AtSpi.typeAhead import (
+	FirstLetterChildren,
+	FirstLetterIconView,
+	FirstLetterRows,
+	FirstLetterTable,
+)
 from NVDAObjects.AtSpi.words import EndOfWordMovement
 from NVDAObjects.behaviors import (
 	Dialog,
@@ -406,11 +412,29 @@ class AtSpi(NVDAObject):
 		elif role == Role.TERMINAL and "Text" in ifaces:
 			clsList.append(VteTerminal)
 		if role in (Role.LISTITEM, Role.TREEVIEWITEM) and self.atspiRole == "table cell":
+			if self._searchesByFirstLetterInGtk and not self._isETableCell:
+				clsList.append(FirstLetterRows)
 			clsList.append(TableRowItem)
 		elif role == Role.LISTITEM and self.atspiRole == "icon":
+			if self._searchesByFirstLetterInGtk:
+				clsList.append(FirstLetterChildren)
 			clsList.append(IconItem)
 		elif role == Role.LISTITEM and self.atspiRole == "list item" and _evolutionPreferencesPage(self.node):
 			clsList.append(EvolutionPreferencesSection)
+		elif (
+			role == Role.LISTITEM
+			and self.atspiRole == "list item"
+			and self.atspiParentRole == "list box"
+			and self._searchesByFirstLetterInGtk
+		):
+			# GTK 3's list box, which searches by nothing.
+			clsList.append(FirstLetterChildren)
+		elif role in (Role.LIST, Role.TREEVIEW) and self._searchesByFirstLetterInGtk:
+			# The list itself has the focus, and none of its items, as a folder's view in Caja as it opens.
+			if self.atspiRole in ("table", "tree table") and not handler.isETable(self.node):
+				clsList.append(FirstLetterTable)
+			elif self.atspiRole == "layered pane":
+				clsList.append(FirstLetterIconView)
 		elif role == Role.TABLECELL:
 			if self._isSpreadsheetCell:
 				clsList.append(SpreadsheetCell)
@@ -431,6 +455,18 @@ class AtSpi(NVDAObject):
 			clsList.append(TopLevelWindow)
 		clsList.append(AtSpi)
 		super().findOverlayClasses(clsList)
+
+	def _get__searchesByFirstLetterInGtk(self) -> bool:
+		"""Whether this item's list is GTK 3's, which NVDA searches by first letter itself
+		(NVDAObjects.AtSpi.typeAhead): NVDA's own windows' lists search by themselves, and asking NVDA's
+		own process through AT-SPI from its main thread would wait for that very thread."""
+		return self.toolkit == GTK3 and self.processID != os.getpid()
+
+	def _get__isETableCell(self) -> bool:
+		"""Whether this is a cell of Evolution's lists, which search by the characters typed their own
+		way."""
+		parent = self.atspiParentNode
+		return parent is not None and handler.isETable(parent)
 
 	def _get__isRichTextEditor(self) -> bool:
 		"""Whether this is an editable element of a page in Firefox, which keeps its text in the

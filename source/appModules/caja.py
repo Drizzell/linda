@@ -23,8 +23,14 @@ def _isIconOfFocusedView(obj) -> bool:
 		return False
 	if focus.node == obj.atspiParentNode:
 		return True
+	if not isinstance(focus, IconItem):
+		return False
 	# The file that had the focus went with the folder it was in.
-	return isinstance(focus, IconItem) and "defunct" in focus.atspiStates
+	if "defunct" in focus.atspiStates:
+		return True
+	# First-letter navigation (NVDAObjects.AtSpi.typeAhead) moves Caja's cursor from one file to another
+	# through AT-SPI, which Caja tells of by the new file's focused state alone.
+	return focus.atspiParentNode == obj.atspiParentNode and focus != obj
 
 
 class AppModule(appModuleHandler.AppModule):
@@ -36,7 +42,11 @@ class AppModule(appModuleHandler.AppModule):
 
 	def event_stateChange(self, obj, nextHandler):
 		# Caja never reports an icon selected, only focused, but sends no event for that.
-		if _isIconOfFocusedView(obj) and "focused" in obj.atspiStates:
+		if (
+			_isIconOfFocusedView(obj)
+			and "focused" in obj.atspiStates
+			and obj != eventHandler.lastQueuedFocusObject
+		):
 			eventHandler.queueEvent("gainFocus", obj)
 			return
 		nextHandler()

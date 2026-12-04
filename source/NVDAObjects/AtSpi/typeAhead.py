@@ -1,0 +1,487 @@
+"""First-letter navigation in the lists, trees and icon views of applications, as Windows has it.
+
+On Windows, a character typed on an item of a list view or a tree view moves the focus to the next item
+whose text it begins, and the same character typed again goes on to the next such item; characters
+typed in quick succession make a prefix that narrows the search. GTK 3 does otherwise: its tree view
+opens an editable search box on the first character, into which every character after it is typed, its
+icon view and list box do nothing at all, and Caja's icon view opens a search box as the tree view does.
+
+Linda searches those lists itself. linuxPlatform.inputHook captures the keys that type characters while
+the focus is on an item of one of them (list mode), so that the application never sees them, and the
+item's class here finds the next item the typed text begins and moves the focus to it through AT-SPI.
+A character typed where no item begins with the prefix is taken all the same, as a Windows list view
+takes it, and starts the next search afresh.
+
+Qt's, Java's and LibreOffice's lists search by first letter as Windows' do already, a page's lists are
+the browser's, and an Evolution list searches its own way; NVDA leaves their keys to them. GTK 4 is left
+to the application too: it moves no focus asked through AT-SPI, and its list views hold an accessible
+only for the items they show.
+"""
+
+import time
+from collections.abc import Callable
+from typing import Protocol
+
+import watchdog
+from linuxPlatform.atspi import batch
+from linuxPlatform.atspi import client as atspiClient
+from linuxPlatform.atspi.client import Node, NodeGone
+from logHandler import log
+
+from NVDAObjects import NVDAObject
+
+#: Seconds after a character within which the next one adds to the prefix rather than starting a new
+#: search, as Windows' list view and NVDA's own lists (gui.nvdaControls.ListCtrlTypeAheadMixin) have it.
+TIMEOUT = 1.0
+#: Seconds the text read of each item is kept for the searches after it: reading every item of a big
+#: list once is what takes the time, and the same few letters are often typed several times in a row.
+CACHE_SECONDS = 5.0
+#: Items read at most in one search, and the seconds it may take: Caja's big folders have thousands.
+SCAN_LIMIT = 20000
+SCAN_SECONDS = 3.0
+#: Items whose text is read together, linuxPlatform.atspi.batch sending the calls for all of them at
+#: once: few at first, as the item searched for is often near, and twice as many each time after, up to
+#: the most. NVDA tells the watchdog it is alive after each block, so that keys typed during a long search
+#: stay NVDA's rather than going to the application as if NVDA had frozen.
+FIRST_BLOCK = 16
+MOST_BLOCK = 512
+#: Children of an unnamed item whose names are read for its text, as Caja's list view keeps a file's name
+#: in a cell inside the cell of its name column.
+CHILDREN_READ = 8
+
+
+def _client() -> atspiClient.Client:
+	return atspiClient.client
+
+
+def _pattern(prefix: str) -> str:
+	"""What the items a prefix finds begin with: the character alone when it is one typed again and
+	again, which goes from one item it begins to the next."""
+	folded = prefix.casefold()
+	if len(folded) > 1 and len(set(folded)) == 1:
+		return folded[0]
+	return folded
+
+
+def nextMatch(
+	prefix: str,
+	count: int,
+	focused: int,
+	lastMatch: int | None,
+	textAt: Callable[[int], str],
+	deadline: float | None = None,
+) -> int | None:
+	"""The index of the item the search for prefix lands on, among count items, or None.
+
+	:param focused: The index of the item that has the focus, or -1 when none has.
+	:param lastMatch: Where the search's previous character landed, while the prefix grows; the focus
+		may not have reached it yet when the next character is typed.
+	:param textAt: The text of the item at an index, read only as the search reaches it.
+	:param deadline: time.monotonic() after which the search gives up.
+	"""
+	pattern = _pattern(prefix)
+	if not pattern or count <= 0:
+		return None
+	here = lastMatch if lastMatch is not None else focused
+	if len(prefix) > 1 and len(pattern) == 1:
+		# The same character typed again goes on to the next item it begins.
+		start = here + 1
+	elif len(prefix) > 1:
+		# A longer prefix narrows the search, and the item it is on stays while it begins with it.
+		start = max(here, 0)
+	else:
+		# A new search starts after the focused item, and comes back to it only when it is the only one.
+		start = focused + 1
+	for offset in range(min(count, SCAN_LIMIT)):
+		if deadline is not None and time.monotonic() > deadline:
+			log.debugWarning(f"First-letter navigation gave up after {offset} of {count} items")
+			return None
+		index = (start + offset) % count
+		if textAt(index).casefold().startswith(pattern):
+			return index
+	return None
+
+
+class Items(Protocol):
+	"""The items of one list, read through AT-SPI as a search needs them."""
+
+	#: What tells the list from another: its container's node key.
+	key: tuple
+
+	def count(self) -> int: ...
+
+	def focusedIndex(self) -> int:
+		"""The index of the item NVDA has the focus on."""
+
+	def text(self, index: int) -> str:
+		"""The text a search matches at the start of the item at index; "" for none."""
+
+	def texts(self, indices: list[int], timeout: float) -> dict[int, str]:
+		"""text for each of many items at once."""
+
+	def focus(self, index: int) -> bool:
+		"""Move the focus to the item at index, and select it as the arrow keys would."""
+
+
+def itemText(node: Node) -> str:
+	"""What an item says: its name, its text where GTK's icon view keeps it, or the text inside it, as in
+	Caja's list view, whose name column holds a cell for the icon and one for the name."""
+	c = _client()
+	name = c.name(node).strip()
+	if name:
+		return name
+	if "Text" in c.interfaces(node):
+		text = c.text(node).strip()
+		if text:
+			return text
+	if c.childCount(node):
+		from NVDAObjects.AtSpi import _descendantText
+
+		return _descendantText(node).strip()
+	return ""
+
+
+def batchedTexts(targets: list[tuple[str, str] | None], timeout: float) -> list[str]:
+	"""itemText for many items at once, by bus name and path, each step's calls for every item together;
+	"" for an item that is None or says nothing."""
+	deadline = time.monotonic() + timeout
+	result = [""] * len(targets)
+
+	def left() -> float:
+		return max(deadline - time.monotonic(), 0.0)
+
+	present = [index for index, target in enumerate(targets) if target is not None]
+	unnamed = []
+	for index, name in zip(present, batch.names([targets[index] for index in present], left())):
+		if name and name.strip():
+			result[index] = name.strip()
+		else:
+			unnamed.append(index)
+	if not unnamed:
+		return result
+	empty = []
+	for index, text in zip(unnamed, batch.texts([targets[index] for index in unnamed], left())):
+		if text and text.strip():
+			result[index] = text.strip()
+		else:
+			empty.append(index)
+	if not empty:
+		return result
+	inside = [
+		(index, child)
+		for index, found in zip(empty, batch.children([targets[index] for index in empty], left()))
+		for child in (found or [])[:CHILDREN_READ]
+	]
+	collected: dict[int, list[str]] = {}
+	for (index, _child), name in zip(inside, batch.names([child for _index, child in inside], left())):
+		name = (name or "").strip()
+		said = collected.setdefault(index, [])
+		# Caja's side pane repeats a place's name in two cells of its row.
+		if name and (not said or said[-1] != name):
+			said.append(name)
+	for index, said in collected.items():
+		result[index] = " ".join(said)
+	return result
+
+
+class TableRows:
+	"""The rows of a GTK 3 tree view: each searched by the text of the column the focus is in, or of the
+	first column with text where that one has none, as a column of check boxes has none."""
+
+	def __init__(self, table: Node, row: int, column: int, columns: int) -> None:
+		self.key = table.key
+		self._table = table
+		self._row = row
+		self._column = max(column, 0)
+		self._columns = columns
+
+	def count(self) -> int:
+		return _client().tableSize(self._table)[0]
+
+	def focusedIndex(self) -> int:
+		return self._row
+
+	def text(self, index: int) -> str:
+		c = _client()
+		cell = c.cellAt(self._table, index, self._column)
+		text = itemText(cell) if cell is not None else ""
+		if text:
+			return text
+		from NVDAObjects.AtSpi import ROW_COLUMN_LIMIT
+
+		for column in range(min(self._columns, ROW_COLUMN_LIMIT)):
+			if column == self._column:
+				continue
+			cell = c.cellAt(self._table, index, column)
+			text = itemText(cell) if cell is not None else ""
+			if text:
+				return text
+		return ""
+
+	def texts(self, indices: list[int], timeout: float) -> dict[int, str]:
+		if not batch.available():
+			return {index: self.text(index) for index in indices}
+		cells = batch.cells(self.key, [(index, self._column) for index in indices], timeout)
+		found = dict(zip(indices, batchedTexts(cells, timeout)))
+		for index, text in found.items():
+			if not text:
+				# A column of check boxes: the row's text is in another column.
+				found[index] = self.text(index)
+		return found
+
+	def focus(self, index: int) -> bool:
+		# GTK moves the cursor to the cell's row, selects it alone, and scrolls to it.
+		cell = _client().cellAt(self._table, index, self._column)
+		return cell is not None and _client().grabFocus(cell)
+
+
+class ChildItems:
+	"""The children of a container of one role, such as the icons of GTK's and Caja's icon views or the
+	rows of GTK 3's list box: each item is focused, and then selected alone, as GTK moves the keyboard's
+	cursor without selecting when an item is focused for it. Any child of another role, as the field
+	Caja leaves in its icon view after a file is renamed, is no item."""
+
+	def __init__(self, container: Node, role: str, index: int) -> None:
+		self.key = container.key
+		self._container = container
+		self._role = role
+		self._index = index
+		self._children: list[tuple[str, str]] | None = None
+
+	def count(self) -> int:
+		return _client().childCount(self._container)
+
+	def focusedIndex(self) -> int:
+		return self._index
+
+	def text(self, index: int) -> str:
+		c = _client()
+		child = c.childAt(self._container, index)
+		if child is None or c.role(child) != self._role:
+			return ""
+		return itemText(child)
+
+	def texts(self, indices: list[int], timeout: float) -> dict[int, str]:
+		if not batch.available():
+			return {index: self.text(index) for index in indices}
+		if self._children is None:
+			(self._children,) = batch.children([self.key], timeout)
+			self._children = self._children or []
+		children = self._children
+		targets = [children[index] if index < len(children) else None for index in indices]
+		wanted = _roleNumber(self._role)
+		roles = batch.roles([target for target in targets if target is not None], timeout)
+		roleOf = dict(zip([target for target in targets if target is not None], roles))
+		targets = [
+			target if target is not None and roleOf.get(target) == wanted else None for target in targets
+		]
+		return dict(zip(indices, batchedTexts(targets, timeout)))
+
+	def focus(self, index: int) -> bool:
+		c = _client()
+		child = c.childAt(self._container, index)
+		if child is None or not c.grabFocus(child):
+			return False
+		if "Selection" in c.interfaces(self._container):
+			# Enter acts on the selection: left on the item the focus came from, it would open that one.
+			c.clearSelection(self._container)
+			c.selectChild(self._container, index)
+		return True
+
+
+def _roleNumber(role: str) -> int | None:
+	"""AT-SPI's number for a role named as libatspi names it, "list item" for LIST_ITEM."""
+	from gi.repository import Atspi
+
+	found = getattr(Atspi.Role, role.upper().replace(" ", "_"), None)
+	return int(found) if found is not None else None
+
+
+class _Search:
+	"""The prefix typed so far, and what was read of the list it is typed in."""
+
+	def __init__(self) -> None:
+		self.key: tuple | None = None
+		self.prefix = ""
+		self.lastInput = 0.0
+		self.lastMatch: int | None = None
+		self.texts: dict[int, str] = {}
+		self.textsCount = -1
+		self.textsUsed = 0.0
+		self.block = FIRST_BLOCK
+		self.deadline = 0.0
+
+	def textAt(self, items: Items, index: int) -> str:
+		"""The item's text, read with the items the search goes on to after it, as many as the block."""
+		text = self.texts.get(index)
+		if text is not None:
+			return text
+		count = self.textsCount
+		block = [
+			following
+			for following in ((index + offset) % count for offset in range(min(self.block, count)))
+			if following not in self.texts
+		]
+		self.texts.update(items.texts(block, max(self.deadline - time.monotonic(), 0.0)))
+		self.block = min(self.block * 2, MOST_BLOCK)
+		watchdog.alive()
+		return self.texts.setdefault(index, "")
+
+	def isGoingOn(self, items: Items, now: float) -> bool:
+		"""Whether a character typed now adds to the search last typed in these items."""
+		return items.key == self.key and now - self.lastInput <= TIMEOUT
+
+	def find(self, items: Items, character: str, now: float) -> int | None:
+		if items.key != self.key or now - self.lastInput > TIMEOUT:
+			self.prefix = ""
+			self.lastMatch = None
+		count = items.count()
+		if items.key != self.key or count != self.textsCount or now - self.textsUsed > CACHE_SECONDS:
+			self.texts = {}
+		self.key = items.key
+		self.textsCount = count
+		self.textsUsed = now
+		self.prefix += character
+		self.lastInput = now
+		self.block = FIRST_BLOCK
+		deadline = self.deadline = time.monotonic() + SCAN_SECONDS
+		focused = items.focusedIndex()
+		match = nextMatch(
+			self.prefix,
+			count,
+			focused,
+			self.lastMatch,
+			lambda index: self.textAt(items, index),
+			deadline,
+		)
+		if match is not None and not items.text(match).casefold().startswith(_pattern(self.prefix)):
+			# The list changed under the texts kept of it, as a folder does when a file comes or goes:
+			# read again.
+			self.texts = {}
+			match = nextMatch(
+				self.prefix,
+				count,
+				focused,
+				self.lastMatch,
+				lambda index: self.textAt(items, index),
+				deadline,
+			)
+		if match is None:
+			# Nothing begins with the prefix: the next character starts a new search, as on Windows.
+			self.prefix = ""
+			self.lastMatch = None
+			return None
+		self.lastMatch = match
+		return match
+
+
+_search = _Search()
+
+
+def typedCharacter(gesture) -> str | None:
+	"""The character a key typed, when NVDA took the key from the application for first-letter
+	navigation: a captured press of a key that types a character with no Control, Alt, Super or NVDA key
+	held, and not Space. None for any other gesture, as one the application also had."""
+	event = getattr(gesture, "_linuxKeyEvent", None)
+	if event is None or event.isUp or not event.captured or event.reachedApplication:
+		return None
+	if not event.typing or event.nvdaKeyGrab:
+		return None
+	text = event.text
+	if not text or not text.isprintable() or text.isspace():
+		return None
+	return text
+
+
+class FirstLetterNavigation(NVDAObject):
+	"""An item of a list that NVDA searches by first letter, or such a list itself while none of its items
+	has the focus: see this module's documentation."""
+
+	#: Read by linuxPlatform.inputHook, off the main thread, to capture the keys that type characters
+	#: while the focus is on such an item.
+	searchesByFirstLetter = True
+
+	def _firstLetterItems(self) -> Items | None:
+		"""The list this item is one of; None when it cannot be read."""
+		raise NotImplementedError
+
+	def getScript(self, gesture):
+		script = super().getScript(gesture)
+		if script is None and typedCharacter(gesture) is not None:
+			return self.script_firstLetterNavigation
+		return script
+
+	def event_gainFocus(self) -> None:
+		# The keys that type characters are captured from the next one on, not from the watcher's next look.
+		from linuxPlatform import inputHook
+
+		inputHook.notifyCaptureChanged()
+		super().event_gainFocus()
+
+	def script_firstLetterNavigation(self, gesture) -> None:
+		character = typedCharacter(gesture)
+		if character is None:
+			return
+		now = time.monotonic()
+		try:
+			items = self._firstLetterItems()
+			if items is None:
+				gesture.send()
+				return
+			if not _search.isGoingOn(items, now) and "focused" not in _client().states(self.node):
+				# The keyboard has gone elsewhere before NVDA's focus followed: the key is for it. While
+				# characters come quickly, it is the item the last one moved to that has the keyboard.
+				gesture.send()
+				return
+			match = _search.find(items, character, now)
+			if match is None or match == items.focusedIndex():
+				return
+			if not items.focus(match):
+				log.debugWarning(f"First-letter navigation could not focus item {match}")
+		except NodeGone:
+			return
+
+
+class FirstLetterRows(FirstLetterNavigation):
+	"""A cell of a GTK 3 tree view that has the focus for its row: TableRowItem."""
+
+	def _firstLetterItems(self) -> Items | None:
+		rowTable = self._rowTable
+		if rowTable is None:
+			return None
+		table, _role, columns = rowTable
+		row, column = _client().cellPosition(self.node)
+		if row < 0:
+			return None
+		return TableRows(table, row, column, columns)
+
+
+class FirstLetterTable(FirstLetterNavigation):
+	"""A GTK 3 tree view that has the focus itself, no row having it, as Caja's list view has as a
+	folder opens: the search starts from the first row."""
+
+	def _firstLetterItems(self) -> Items | None:
+		_rows, columns = _client().tableSize(self.node)
+		return TableRows(self.node, -1, 0, columns)
+
+
+class FirstLetterIconView(FirstLetterNavigation):
+	"""GTK's or Caja's icon view that has the focus itself, no icon having it, as Caja's has as a folder
+	opens: the search starts from the first icon."""
+
+	def _firstLetterItems(self) -> Items | None:
+		return ChildItems(self.node, "icon", -1)
+
+
+class FirstLetterChildren(FirstLetterNavigation):
+	"""An icon of GTK's or Caja's icon view, or a row of GTK 3's list box."""
+
+	def _firstLetterItems(self) -> Items | None:
+		container = self.atspiParentNode
+		if container is None:
+			return None
+		c = _client()
+		index = c.indexInParent(self.node)
+		if index < 0:
+			return None
+		return ChildItems(container, c.role(self.node), index)

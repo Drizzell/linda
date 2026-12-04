@@ -31,6 +31,9 @@ BIG_FOLDER_FILES = 3000
 TERMINAL = "Terminal fixture"
 #: Seconds from Tab, Alt held, to the window marco's switcher chose being named; about 0.05 s.
 SWITCHER_BOUND = 0.3
+#: Seconds after which a letter starts a new first-letter search rather than adding to the prefix:
+#: NVDAObjects.AtSpi.typeAhead.TIMEOUT, and a little more.
+NEW_SEARCH = 1.2
 
 
 @pytest.fixture
@@ -194,6 +197,34 @@ def test_cajaFolderWindow(desktop: DesktopSession, tmp_path: Path):
 	assertQuitCleanly(desktop, nvda)
 
 
+def test_cajaFindsFilesByFirstLetter(desktop: DesktopSession, tmp_path: Path):
+	"""A letter typed in Caja's icon and list views moves to the next file it begins, as in Windows
+	Explorer, where Caja would open its search box (issue 130); the file found is selected, so that
+	Return opens it."""
+	folder = makeFolder(tmp_path / "docs", "sub/", "apple.txt", "banana.txt", "berry.txt", "cherry.txt")
+	(folder / "sub" / "inner.txt").write_text("x")
+	desktop.startApp(["caja", "--no-desktop", str(folder)], title="docs", timeout=WINDOW_TIMEOUT)
+	desktopSession.activate("docs")
+	nvda = startNVDA(desktop, "docs", "Icon View list")
+
+	# The view has the focus as the folder opens, and none of its files.
+	step(desktop, "b", "banana dot txt 3 of 5")
+	step(desktop, "b", "berry dot txt 4 of 5")
+	time.sleep(NEW_SEARCH)
+	step(desktop, "s", "sub 1 of 5")
+	step(desktop, "Return", "sub")
+	time.sleep(0.5)
+	step(desktop, "alt+Up", "docs", "sub 1 of 5")
+
+	step(desktop, "control+2", "List View list")
+	# Caja is still filling the new view when it says it has the focus.
+	time.sleep(0.5)
+	step(desktop, "c", "cherry dot txt; Size: …")
+	time.sleep(NEW_SEARCH)
+	step(desktop, "a", "apple dot txt; Size: …")
+	assertQuitCleanly(desktop, nvda)
+
+
 def test_cajaSelectsTheFolderLeftAfterASlowAnswer(desktop: DesktopSession, tmp_path: Path):
 	"""Caja answers one call late, as any program does now and then, and then goes up a folder: the
 	folder it selects in its view, whose focus stays on the view, is still spoken."""
@@ -247,12 +278,24 @@ def test_cajaBigFolder(desktop: DesktopSession, tmp_path: Path):
 	step(desktop, "Down", "file 0000 dot txt 1 of 3000")
 	step(desktop, "End", "file 2999 dot txt 3000 of 3000")
 	step(desktop, "Home", "file 0000 dot txt 1 of 3000")
+	# A letter no file begins with is looked for in every file's name, and NVDA answers the next key
+	# within a few seconds all the same.
+	desktop.press("x")
+	started = time.monotonic()
+	step(desktop, "End", "file 2999 dot txt 3000 of 3000")
+	firstLetterIcons = time.monotonic() - started
 	step(desktop, "control+2", "List View list", timeout=10)
 	# Caja is busy for a second building its list view, which it says has the focus before it holds
 	# the folder; End pressed meanwhile scrolls it with no word of the row it reaches.
 	waitForFocusedRows("big", BIG_FOLDER_FILES)
 	step(desktop, "End", "file 2999 dot txt; Size: 1 byte; …", timeout=10)
+	desktop.press("x")
+	started = time.monotonic()
 	step(desktop, "Up", "file 2998 dot txt; Size: 1 byte; …")
+	firstLetterRows = time.monotonic() - started
+	print(
+		f"first letter over {BIG_FOLDER_FILES} files: icons {firstLetterIcons:.2f} s, rows {firstLetterRows:.2f} s"
+	)
 	step(desktop, "Insert+t", "big")
 	assertQuitCleanly(desktop, nvda)
 

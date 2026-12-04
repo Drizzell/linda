@@ -92,7 +92,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 class Reader:
 	"""NVDA beside the applications of a desktop, given commands and listened to."""
 
-	def __init__(self, desktop: DesktopSession, directory: Path) -> None:
+	def __init__(self, desktop: DesktopSession, directory: Path, config: str = CONFIG) -> None:
 		self.desktop = desktop
 		hooks = directory / "hooks"
 		(hooks / "globalPlugins").mkdir(parents=True)
@@ -100,10 +100,10 @@ class Reader:
 		(hooks / "globalPlugins" / "objectsDriver.py").write_text(DRIVER_PLUGIN)
 		self.fifo = directory / "commands.fifo"
 		os.mkfifo(self.fifo)
-		config = directory / "nvda.ini"
-		config.write_text(CONFIG)
+		configPath = directory / "nvda.ini"
+		configPath.write_text(config)
 		self.launch = desktop.startNVDA(
-			config,
+			configPath,
 			env={
 				"LINDA_TEST_HOOKS_DIR": str(hooks),
 				"LINDA_OBJECTS_FIFO": str(self.fifo),

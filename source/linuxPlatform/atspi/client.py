@@ -568,6 +568,13 @@ class Client:
 	def selectedCount(self, node: Node) -> int:
 		return call(node, Atspi.Selection.get_n_selected_children)
 
+	def selectChild(self, node: Node, index: int) -> bool:
+		"""Add the child at index to the selection of a container that has the Selection interface."""
+		return call(node, Atspi.Selection.select_child, index)
+
+	def clearSelection(self, node: Node) -> bool:
+		return call(node, Atspi.Selection.clear_selection)
+
 	def tableSize(self, node: Node) -> tuple[int, int]:
 		return (call(node, Atspi.Table.get_n_rows), call(node, Atspi.Table.get_n_columns))
 
