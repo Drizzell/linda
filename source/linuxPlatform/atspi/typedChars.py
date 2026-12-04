@@ -26,6 +26,11 @@ from .textSource import toolkitOf, unitFor
 
 #: Seconds after a key goes down within which an insert counts as what it typed.
 TYPING_WINDOW = 0.5
+#: Seconds after a key that reached the application goes down within which an insert of the very
+#: character it types is still that key's, when nothing has spoken it yet. An application busy with
+#: what the key before did, as one that refilters a long list on each key is, inserts it well after
+#: TYPING_WINDOW, often after the next key, a Tab or a Backspace, has gone down.
+LATE_TYPING_WINDOW = 3.0
 #: Milliseconds to wait for AT-SPI object:text-changed:insert before falling back to keyboard echo
 #: on non-protected, non-terminal controls that never emit text-changed (issue #67).
 KEY_FALLBACK_MS = 80
@@ -79,6 +84,9 @@ _lastTypingKey = None
 _echoedKey = None
 #: Timestamps of keys already echoed via AT-SPI or fallback, to prevent double-echo across bursts.
 _echoedKeyTimes: deque[float] = deque(maxlen=64)
+#: The last keys that went down typing text into the application, oldest first, for pairing each
+#: insert with the key that typed it.
+_typingKeys: deque = deque(maxlen=32)
 #: Accessible node keys observed to emit object:text-changed:insert, so they need no keyboard fallback.
 _textChangeNodes: set[tuple[str, str]] = set()
 #: Whether an echo of typing is being spoken: a typed character, the word it ended or what a deletion
@@ -127,6 +135,8 @@ def _noteTypingKey(pressed: bool) -> bool:
 		event = inputHook.deliveringKey()
 		if event is not None and event.typing and event.text >= " ":
 			_lastTypingKey = event
+			if event.reachedApplication:
+				_typingKeys.append(event)
 			if event.reachedApplication and event.text not in NOT_ECHOED and not _isTerminalFocus():
 				_queueFallback(event)
 	return True
@@ -349,6 +359,32 @@ def _typedPart(text: str, key) -> str:
 	return typed if text[: -len(typed)].isspace() else text
 
 
+def _noteTextChangeNode(objNode, focusNode, inside: bool) -> None:
+	"""Note that typing into the focus is told by its inserts, so that the fallback leaves it alone."""
+	if len(_textChangeNodes) > _TEXT_CHANGE_NODES_LIMIT:
+		_textChangeNodes.clear()
+	_textChangeNodes.add(objNode.key)
+	if inside:
+		_textChangeNodes.add(focusNode.key)
+
+
+def _wasEchoed(key) -> bool:
+	"""Whether the character key typed has been spoken, by the insert it made or by the fallback."""
+	return key is _echoedKey or key.time in _echoedKeyTimes
+
+
+def _keyTyping(text: str):
+	"""The key that typed text into the application: the oldest of the last LATE_TYPING_WINDOW seconds'
+	keys whose character it is and has not been spoken. Typing fast, or into an application that is
+	busy, the insert a key made comes after the next key has gone down; and a Chromium editor's comes
+	after the fallback has spoken the first character typed into it, which is not to be spoken again."""
+	now = time.monotonic()
+	for key in list(_typingKeys):
+		if now - key.time <= LATE_TYPING_WINDOW and not _wasEchoed(key) and _typedPart(text, key) == key.text:
+			return key
+	return None
+
+
 def _typedInTerminal(removed: str | None, inserted: str, key) -> str | None:
 	"""What a key typed in a terminal, out of a change, or None. VTE reports everything from the first
 	to the last difference on its screen as one change, so a typed letter comes with a spinner or a
@@ -555,13 +591,21 @@ def handleTextChange(
 		_layoutCheck.compare(focus, text)
 	# Without a key source there is nothing to tell typing from an application's own inserts by.
 	afterTyping = False
-	if time.monotonic() < _syntheticUntil and not (
-		isRecent and key is not None and key.typing and key.text >= " "
-	):
+	typingNow = isRecent and key is not None and key.typing and key.text >= " "
+	if time.monotonic() < _syntheticUntil and not typingNow:
 		return
-	if key is not None and not (isRecent and key.typing and key.text >= " "):
+	terminal = getattr(focus, "role", None) == _terminalRole()
+	typedBy = None if text is None or focus.isProtected or terminal else _keyTyping(text)
+	if typedBy is not None:
+		key = typedBy
+	elif key is not None and (not typingNow or (not terminal and _wasEchoed(key))):
+		# The key going down now types this text when an input method or a dead key made its character
+		# another; once it has been spoken, the insert is its second report.
+		if typingNow and text is not None and not focus.isProtected:
+			# Its insert, after the fallback spoke it: the focus reports its inserts after all.
+			_noteTextChangeNode(objNode, node, inside)
 		key = _lastTypingKey
-		if key is None or key is _echoedKey or time.monotonic() - key.time > TYPING_WINDOW:
+		if key is None or _wasEchoed(key) or time.monotonic() - key.time > TYPING_WINDOW:
 			return
 		afterTyping = True
 	if text is None or focus.isProtected:
@@ -583,11 +627,7 @@ def handleTextChange(
 	if inside and not claimEcho(key.time):
 		return
 	if not focus.isProtected and text is not None:
-		if len(_textChangeNodes) > _TEXT_CHANGE_NODES_LIMIT:
-			_textChangeNodes.clear()
-		_textChangeNodes.add(objNode.key)
-		if inside:
-			_textChangeNodes.add(node.key)
+		_noteTextChangeNode(objNode, node, inside)
 	_echoedKey = key
 	if key is not None:
 		_echoedKeyTimes.append(key.time)
