@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Patterns | Authoring Practices</title></head>
+<body>
+<a href="#main">Skip to content</a>
+<header>
+	<a href="#"><img src="picture.png" alt="Web Accessibility Initiative" width="32" height="32"></a>
+	<nav aria-label="Site">
+		<button aria-expanded="false" aria-controls="sitemenu">Menu</button>
+		<ul id="sitemenu" hidden>
+			<li><a href="#">About</a></li>
+			<li><a href="#">Standards</a></li>
+			<li><a href="#">Tutorials</a></li>
+		</ul>
+	</nav>
+	<form role="search" action="#"><input type="search" aria-label="Search" name="q"><button>Search</button></form>
+</header>
+<nav aria-label="Breadcrumb"><ol><li><a href="#">Home</a></li><li><a href="#">Practices</a></li><li><a href="#" aria-current="page">Patterns</a></li></ol></nav>
+<div class="layout">
+	<nav aria-label="Authoring practices">
+		<ul>
+			<li><a href="#">Home</a></li>
+			<li><a href="#" aria-current="page">Patterns</a></li>
+			<li><a href="#">Practices</a></li>
+			<li><a href="#">About</a></li>
+		</ul>
+	</nav>
+	<main id="main">
+		<h1>Patterns</h1>
+		<p>Each pattern describes how a widget looks to assistive technology and how it behaves from the
+		keyboard, with examples that put it into practice.</p>
+		<ul class="cards">
+			<li><h2><a href="#">Accordion</a></h2><img src="picture.png" alt=""><p>Stacked headings that each show or hide a section of content.</p></li>
+			<li><h2><a href="#">Alert</a></h2><img src="picture.png" alt=""><p>A message that gets the user's attention without taking the focus.</p></li>
+			<li><h2><a href="#">Breadcrumb</a></h2><img src="picture.png" alt=""><p>Links to the pages above the current one.</p></li>
+			<li><h2><a href="#">Button</a></h2><img src="picture.png" alt=""><p>A control that does something when pressed.</p></li>
+			<!-- pause -->
+			<li><h2><a href="#">Checkbox</a></h2><img src="picture.png" alt=""><p>Two or three states, toggled with Space.</p></li>
+			<li><h2><a href="#">Combobox</a></h2><img src="picture.png" alt=""><p>A field with a popup of values to choose from.</p></li>
+			<li><h2><a href="#">Dialog</a></h2><img src="picture.png" alt=""><p>A window over the page that keeps the focus inside it.</p></li>
+			<li><h2><a href="#">Disclosure</a></h2><img src="picture.png" alt=""><p>A button that shows or hides content.</p></li>
+			<li><h2><a href="#">Grid</a></h2><img src="picture.png" alt=""><p>Cells moved through with the arrow keys.</p></li>
+			<li><h2><a href="#">Listbox</a></h2><img src="picture.png" alt=""><p>A list of options to choose one or more from.</p></li>
+			<li><h2><a href="#">Menu button</a></h2><img src="picture.png" alt=""><p>A button that opens a menu.</p></li>
+			<li><h2><a href="#">Radio group</a></h2><img src="picture.png" alt=""><p>Options of which only one is chosen.</p></li>
+			<li><h2><a href="#">Slider</a></h2><img src="picture.png" alt=""><p>A value chosen from a range.</p></li>
+			<li><h2><a href="#">Tabs</a></h2><img src="picture.png" alt=""><p>Panels shown one at a time by their tabs.</p></li>
+			<li><h2><a href="#">Tree view</a></h2><img src="picture.png" alt=""><p>A hierarchy whose branches expand and collapse.</p></li>
+		</ul>
+	</main>
+</div>
+<footer>
+	<h2>About this page</h2>
+	<p>Developed by an accessibility working group. <a href="#">Edit on the code host</a>.</p>
+</footer>
+</body></html>

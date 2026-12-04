@@ -1,27 +1,30 @@
-"""Browse mode on a few real websites, for the gross things only: the page is read from the top soon
-after it opens, quick navigation finds a heading, the log has no error and NVDA exits cleanly.
+"""Browse mode on pages laid out as the kinds of site people read, for the gross things only: the page
+is read from the top soon after it opens, quick navigation finds a heading, the log has no error and
+NVDA exits cleanly.
 
-LINDA_RIG_NET=1 nix develop . -c tests/linux/rig python3 -m pytest -q tests/linux/test_realWeb.py
+	nix develop . -c tests/linux/rig python3 -m pytest -q tests/linux/test_sitePages.py
 
-Each needs the internet, which the rig gives only when its caller asks; without it they skip as
-expected. A site is loaded once a run, with a fresh profile, and nothing is typed into it.
+The pages stand in for an encyclopedia's article, a page of widget patterns, a search engine's plain
+results and a reference's documentation, which these tests once loaded from the live sites (issue
+114): each has its site's skip links, menus, landmarks, search forms, tables and figures. They are
+served from the rig's loopback in parts, as a site sends a page, and each is loaded once a run, with
+a fresh profile, and nothing is typed into it.
 """
 
 import time
 from pathlib import Path
 
-import network
 import pytest
 import webSession
 from desktopSession import DesktopSession
 
-#: The sites: long articles, plain search results, documentation with landmarks, and a page of
-#: widget patterns.
+#: The pages, under fixtures/web: a long article, a page of widget patterns, plain search results and
+#: documentation with landmarks.
 SITES = {
-	"englishWikipedia": "https://en.wikipedia.org/wiki/Screen_reader",
-	"widgetPatterns": "https://www.w3.org/WAI/ARIA/apg/patterns/",
-	"plainSearchResults": "https://html.duckduckgo.com/html/?q=screen+reader",
-	"developerDocumentation": "https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA",
+	"article": "siteArticle.html",
+	"widgetPatterns": "siteWidgetPatterns.html",
+	"plainSearchResults": "siteSearchResults.html",
+	"developerDocumentation": "siteDocumentation.html",
 }
 #: Seconds from NVDA's start to its being ready, and from the window appearing to the page being read.
 STARTUP_BOUND = 60.0
@@ -35,12 +38,11 @@ SETTLE = 1.0
 
 @pytest.mark.parametrize("site", SITES.values(), ids=SITES.keys())
 def test_siteIsReadAndNavigated(tmp_path: Path, site: str):
-	network.requireNetwork()
 	webSession.requireBrowseLibraries()
-	with DesktopSession(tmp_path / "desktop") as desktop:
+	with DesktopSession(tmp_path / "desktop") as desktop, webSession.servePages() as pages:
 		nvda = desktop.startNVDA(webSession.BROWSE_CONFIG)
 		nvda.waitForLog("NVDA initialized", STARTUP_BOUND)
-		firefox = webSession.startFirefox(desktop, site, prefs={"network.dns.disabled": False})
+		firefox = webSession.startFirefox(desktop, pages.url(site))
 		nvda.waitForLog("Buffer rendered", READ_BOUND)
 		deadline = firefox.shown + READ_BOUND
 		while len(desktop.spokenSince(0)) < READ_RECORDS + 2 and time.monotonic() < deadline:

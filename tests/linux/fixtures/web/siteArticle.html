@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Screen reader - Encyclopedia</title>
+<style>
+.infobox { float: right; border: 1px solid #aaa; margin: 0 0 1em 1em; }
+.toc { border: 1px solid #aaa; display: inline-block; padding: 0.5em; }
+</style></head>
+<body>
+<a href="#content">Jump to content</a>
+<header>
+	<nav aria-label="Main menu">
+		<ul>
+			<li><a href="#">Main page</a></li>
+			<li><a href="#">Contents</a></li>
+			<li><a href="#">Current events</a></li>
+			<li><a href="#">Random article</a></li>
+			<li><a href="#">About</a></li>
+		</ul>
+	</nav>
+	<form role="search" action="#">
+		<label for="search">Search the encyclopedia</label>
+		<input id="search" type="search" name="q">
+		<button type="submit">Search</button>
+	</form>
+	<nav aria-label="Personal tools">
+		<ul><li><a href="#">Create account</a></li><li><a href="#">Log in</a></li></ul>
+	</nav>
+</header>
+<main id="content">
+	<h1>Screen reader</h1>
+	<div role="tablist" aria-label="Namespaces">
+		<a role="tab" aria-selected="true" href="#">Article</a>
+		<a role="tab" aria-selected="false" href="#">Talk</a>
+	</div>
+	<p><i>From the encyclopedia, which anyone may edit</i></p>
+	<table class="infobox">
+		<caption>Screen reader</caption>
+		<tr><th scope="row">Kind</th><td><a href="#">Assistive technology</a></td></tr>
+		<tr><th scope="row">Output</th><td>Speech, <a href="#">refreshable braille</a></td></tr>
+		<tr><th scope="row">Input</th><td>Keyboard, touch gestures, braille keys</td></tr>
+		<tr><th scope="row">Users</th><td>People who are blind or have low vision</td></tr>
+	</table>
+	<p>A <b>screen reader</b> is software that presents what a computer shows as speech or braille, for
+	people who cannot see the screen. It follows the <a href="#">keyboard focus</a>, reads text under a
+	review cursor, and lets its user move through a document by its structure: by
+	<a href="#">heading</a>, <a href="#">link</a>, <a href="#">table</a> or <a href="#">landmark</a>.<sup><a href="#ref1">[1]</a></sup></p>
+	<p>Screen readers rely on the <a href="#">accessibility interfaces</a> that operating systems and
+	toolkits provide, through which applications describe their controls: a name, a role, states and
+	the text they hold.<sup><a href="#ref2">[2]</a></sup></p>
+	<nav class="toc" aria-labelledby="toc-heading">
+		<h2 id="toc-heading">Contents</h2>
+		<ol>
+			<li><a href="#history">History</a>
+				<ol><li><a href="#text">Text mode</a></li><li><a href="#graphical">Graphical interfaces</a></li></ol>
+			</li>
+			<li><a href="#how">How screen readers work</a></li>
+			<li><a href="#web">On the web</a></li>
+			<li><a href="#braille">Braille output</a></li>
+			<li><a href="#seealso">See also</a></li>
+			<li><a href="#references">References</a></li>
+		</ol>
+	</nav>
+	<!-- pause -->
+	<h2 id="history">History</h2>
+	<h3 id="text">Text mode</h3>
+	<p>The first screen readers read the text a terminal or a text-mode operating system kept in its
+	screen buffer, character by character, which made every program on such a system readable as long
+	as it drew with text.<sup><a href="#ref3">[3]</a></sup> Users moved a review cursor over the
+	screen's rows and columns, and the reader spoke what changed as programs wrote to it.</p>
+	<p>Hardware speech synthesizers, connected by a serial port, did the speaking; the reader sent
+	them text and commands to stop, spell or change the voice.</p>
+	<h3 id="graphical">Graphical interfaces</h3>
+	<p>Graphical interfaces drew text as pictures, which a reader could no longer take from a buffer.
+	Early readers for them watched the calls programs made to draw text, and built an
+	<a href="#">off-screen model</a> of the screen from them.<sup><a href="#ref4">[4]</a></sup> The
+	accessibility interfaces that followed let applications say what their controls are, rather than
+	leaving readers to guess from what was drawn.</p>
+	<figure>
+		<img src="picture.png" alt="A braille display in front of a laptop keyboard" width="64" height="64">
+		<figcaption>A refreshable braille display, which shows a line of text in raised dots.</figcaption>
+	</figure>
+	<h2 id="how">How screen readers work</h2>
+	<p>A screen reader listens for events from the accessibility interfaces: the focus moving, a
+	window opening, text changing. For each it decides what to say, usually the name and role of the
+	control that gained the focus and the states that matter, such as whether a check box is checked.</p>
+	<ul>
+		<li>Focus tracking follows the control that takes the keyboard.</li>
+		<li>Review lets the user read anything on the screen without moving the focus.</li>
+		<li>Echo speaks characters and words as they are typed.</li>
+		<li>Navigation moves through the objects of an application by their hierarchy.</li>
+	</ul>
+	<table>
+		<caption>Common commands</caption>
+		<thead><tr><th scope="col">Command</th><th scope="col">What it does</th></tr></thead>
+		<tbody>
+			<tr><td>Say all</td><td>Reads from the cursor to the end of the document</td></tr>
+			<tr><td>Report focus</td><td>Says the control that has the focus</td></tr>
+			<tr><td>Report title</td><td>Says the title of the window in the foreground</td></tr>
+			<tr><td>Stop speech</td><td>Silences the synthesizer at once</td></tr>
+		</tbody>
+	</table>
+	<!-- pause -->
+	<h2 id="web">On the web</h2>
+	<p>Web pages are long and structured, so screen readers present them as a document the user moves
+	through with single keys: <kbd>h</kbd> for the next heading, <kbd>k</kbd> for the next link,
+	<kbd>t</kbd> for the next table. Forms are filled in a mode where keys go to the page.</p>
+	<p>Authors help by using headings in order, labelling form fields and images, and marking regions
+	with landmarks such as navigation and main. <a href="#">ARIA</a> lets them describe custom
+	widgets that HTML has no element for.<sup><a href="#ref5">[5]</a></sup></p>
+	<h2 id="braille">Braille output</h2>
+	<p>A refreshable braille display raises pins to form the cells of a line of braille. Readers send it
+	the line around the cursor, often in <a href="#">contracted braille</a>, which uses signs for
+	common words and groups of letters, and route the cursor when the user presses a routing key above
+	a cell.</p>
+	<h2 id="seealso">See also</h2>
+	<ul>
+		<li><a href="#">Assistive technology</a></li>
+		<li><a href="#">Speech synthesis</a></li>
+		<li><a href="#">Web accessibility</a></li>
+		<li><a href="#">Braille</a></li>
+	</ul>
+	<h2 id="references">References</h2>
+	<ol>
+		<li id="ref1">Introductions to assistive technology, chapter 3.</li>
+		<li id="ref2">A survey of desktop accessibility interfaces.</li>
+		<li id="ref3">Notes on early talking terminals.</li>
+		<li id="ref4">Off-screen models and their limits.</li>
+		<li id="ref5">Accessible Rich Internet Applications, an overview.</li>
+	</ol>
+</main>
+<footer>
+	<p>This page was last edited on a day like any other.</p>
+	<ul><li><a href="#">Privacy policy</a></li><li><a href="#">About the encyclopedia</a></li><li><a href="#">Disclaimers</a></li></ul>
+</footer>
+</body></html>

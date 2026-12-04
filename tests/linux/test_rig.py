@@ -201,8 +201,15 @@ def test_displayIsThePrivateOne():
 		probe.connect("\0/tmp/.X11-unix/X0")
 
 
-def test_publicAddressIsUnreachableWithoutTheVariable():
-	done = rig(sys.executable, "-c", CONNECT, "9.9.9.9", "443", env=withoutNetwork())
+#: An address beyond the sandbox: one of TEST-NET-1's, which RFC 5737 keeps for documentation and no
+#: network routes, so that no test reaches for the internet even where the rig would let it.
+OUTSIDE_ADDRESS = "192.0.2.1"
+#: The nameserver the rig names inside a networked sandbox, which pasta answers itself.
+RIG_NAMESERVER = "169.254.1.1"
+
+
+def test_addressOutsideIsUnreachableWithoutTheVariable():
+	done = rig(sys.executable, "-c", CONNECT, OUTSIDE_ADDRESS, "443", env=withoutNetwork())
 	assert done.returncode == 1
 	# At once, as with no route at all, rather than after a timeout somewhere on the way.
 	assert done.stderr.startswith(f"{errno.ENETUNREACH} "), done.stderr
@@ -404,21 +411,16 @@ def test_nothingIsLeftBehind(tmp_path: Path):
 	assert os.listdir(work) == []
 
 
-def test_httpsWorksWithTheVariable():
+def test_routeOutAndNameserverWithTheVariable():
+	"""The variable gives the sandbox a default route through pasta and names pasta's nameserver alone,
+	which is all the rig itself sets up; whether a site answers is the internet's business, not the
+	rig's, and no test asks."""
 	network.requireNetwork()
-	done = rig(
-		sys.executable,
-		"-c",
-		"import urllib.request; print(urllib.request.urlopen('https://example.com/', timeout=30).status)",
-	)
-	assert (done.returncode, done.stdout) == (0, "200\n"), done.stderr
-
-
-def test_namesResolveWithTheVariable():
-	network.requireNetwork()
-	done = rig(sys.executable, "-c", "import socket; print(socket.getaddrinfo('example.com', 443)[0][4][0])")
+	done = rig("sh", "-c", "ip -4 route show default && cat /etc/resolv.conf")
 	assert done.returncode == 0, done.stderr
-	assert done.stdout.strip(), done.stderr
+	route, *resolver = done.stdout.splitlines()
+	assert route.startswith("default via "), done.stdout
+	assert resolver == [f"nameserver {RIG_NAMESERVER}"], done.stdout
 
 
 def hostAddresses() -> list[str]:
@@ -496,9 +498,10 @@ def test_abstractSocketIsUnreachableWithTheVariable():
 
 
 #: Run in a rig with a shared directory, a name and whether the rig has the internet: holds a port
-#: that every rig run with it holds too, waits until all three hold it, then uses the network.
+#: that every rig run with it holds too, waits until all three hold it, then sees that it has a route
+#: out, or that it has none.
 SIDE_BY_SIDE = """
-import pathlib, socket, sys, time, urllib.request
+import pathlib, socket, sys, time
 shared, name, networked = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1"
 with socket.create_server(("127.0.0.1", 47031)):
 	(shared / name).touch()
@@ -507,15 +510,19 @@ with socket.create_server(("127.0.0.1", 47031)):
 		if time.monotonic() > deadline:
 			sys.exit("the other rigs never came")
 		time.sleep(0.1)
-	if networked:
-		assert urllib.request.urlopen("https://example.com/", timeout=30).status == 200
-	else:
+	with open("/proc/net/route") as routes:
+		routed = any(line.split()[1] == "00000000" for line in routes.readlines()[1:])
+	if networked and not routed:
+		sys.exit("a rig with the variable has no route out")
+	if not networked:
+		if routed:
+			sys.exit("a rig without the variable has a route out")
 		try:
-			socket.create_connection(("9.9.9.9", 443), timeout=5)
+			socket.create_connection((sys.argv[4], 443), timeout=5)
 		except OSError:
 			pass
 		else:
-			sys.exit("a rig without the variable reached the internet")
+			sys.exit("a rig without the variable reached beyond itself")
 """
 
 
@@ -533,6 +540,7 @@ def test_networkedRigsRunSideBySide(tmp_path: Path):
 				str(tmp_path),
 				name,
 				networked,
+				OUTSIDE_ADDRESS,
 			],
 			env=os.environ if networked == "1" else withoutNetwork(),
 			stderr=subprocess.PIPE,
