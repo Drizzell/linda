@@ -531,9 +531,7 @@ Without other options it speaks with the distribution's own eSpeak NG, which has
 `meson.options` lists every option.
 There are no distribution packages yet.
 
-Linda stays close to NVDA on purpose, so that NVDA's new releases can be merged in.
-NVDA's files are changed as little as possible, each change is listed with its reason in `tools/upstream-edits.txt`, and `tools/check-upstream-edits` fails when the list and the tree disagree.
-The Linux side lives in `source/linuxPlatform`, and `engine` holds the Rust parts.
+The Linux platform layer lives in `source/linuxPlatform`, and `engine` holds the native components.
 
 ## Licence and credit
 

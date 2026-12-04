@@ -22,7 +22,7 @@ Reports from real machines are worth a lot, from Wayland sessions above all: GNO
 
 * The project moves fast. Rebase on main just before you open a pull request, and check that main does not already fix what you are fixing.
 * For something large, open an issue first, so that two people do not build the same thing.
-* Linda is NVDA with as few changes to NVDA's own files as possible, so that NVDA's releases can still be merged. A change to one of NVDA's files goes inside an `if sys.platform != "win32":` branch and gets an entry in `tools/upstream-edits.txt`, which `tools/check-upstream-edits` checks. New Linux code goes under `source/linuxPlatform/`.
+* Keep shared NVDA files clean and focused, and put Linux platform code under `source/linuxPlatform/`.
 * Include a test where one is possible. Tests run inside a sandbox, so they cannot disturb your own desktop or screen reader:
 
   ```
