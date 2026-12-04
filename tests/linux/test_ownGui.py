@@ -580,6 +580,23 @@ def test_symbolsScrolledIntoViewAreReadWithTheirPlaceInTheWholeList(desktop: Des
 	assertExitedCleanly(nvda)
 
 
+def test_firstLetterNavigationIsTurnedOffInKeyboardSettings(desktop: DesktopSession, tmp_path: Path):
+	"""The Keyboard settings' check box for first-letter navigation in lists and trees (issue 130), on
+	by default, and saved as turned off."""
+	nvda = start(desktop, sessionConfig(tmp_path / "config"))
+	desktop.expect(*AT_START, since=0, timeout=STARTUP_BOUND)
+	step(desktop, "Insert+control+k", "Linda Settings: Keyboard (normal configuration) dialog…")
+	time.sleep(SETTLE)
+	# A check box's mnemonic toggles it, as on Windows: on by default, it is now off.
+	step(desktop, "alt+f", "First-letter navigation in lists and trees check box not checked Alt plus F")
+	step(desktop, "Return", *AT_START)
+	step(desktop, "Insert+control+c", "Configuration saved")
+	saved = savedConfig(nvda)
+	assert "firstLetterNavigation = False" in saved, saved
+	desktop.close()
+	assertExitedCleanly(nvda)
+
+
 def test_settingsDialogFromTheMenuChangesTheNvdaKeysAndLayout(desktop: DesktopSession, tmp_path: Path):
 	# Insert and numpad Insert only, upstream's default.
 	config = sessionConfig(tmp_path / "config", drop=("NVDAModifierKeys",))
