@@ -66,11 +66,7 @@ def test_theZeroWidthSpaceWasNeverSpoken(session: Session):
 	assert not [record for record in spoken if ZERO_WIDTH in record], spoken
 
 
-def test_inBrowseModeToo(session: Session, request: pytest.FixtureRequest):
-	if request.node.callspec.params["session"] == "chromium":
-		# Chromium gives the empty line's two runs, U+FEFF and the line break, an object each, which the
-		# buffer renders as fields of their own: "edit", the character, "edit".
-		request.applymarker(pytest.mark.xfail(strict=True, reason="Chromium's buffer says edit edit"))
+def test_inBrowseModeToo(session: Session):
 	step(session, "Escape", "Browse mode")
 	step(session, "ctrl+Home", "out of edit heading level 1 Chat with Ala")
 	step(session, "Down", f"{BOX} edit…")

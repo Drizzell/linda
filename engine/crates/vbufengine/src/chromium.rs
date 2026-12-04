@@ -48,6 +48,14 @@ pub(crate) fn is_text_leaf(o: &Obj) -> bool {
         && o.attr("tag") != Some("img")
 }
 
+/// Whether an object may be a text leaf, as far as what a GetTree gives of it tells, without its
+/// role: a run of text or a line break has no children and, being no element, no tag. Firefox gives
+/// every element's object its tag, and an object taken for a leaf wrongly costs only a call for its
+/// parent's text.
+pub(crate) fn may_be_text_leaf(o: &Obj) -> bool {
+    o.children.is_empty() && o.attr("tag").is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
