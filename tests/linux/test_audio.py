@@ -2138,6 +2138,115 @@ def test_theEnvironmentChoosesTheSink(tmp_path: Path):
 	]
 
 
+def test_theInstalledPipeWireSinkYieldsToPulseWhenSilent(tmp_path: Path):
+	"""A PipeWire sink named by the installation, and not by the environment, is probed, and a
+	desktop where it takes no audio to an output is heard through PulseAudio instead. When
+	PulseAudio cannot be used either, the PipeWire sink is kept with a warning. A sink that plays,
+	and one the environment named, are never given up. Stand-ins replace both sink modules, and a
+	stand-in sink only has to open a stream and say what it delivered, so nothing sounds."""
+	done = harness.runChild(
+		tmp_path,
+		"""
+		import os
+		import sys
+		import types
+
+		import logHandler
+		from linuxPlatform import audioOutput, installSettings
+
+		class Stream:
+			bufferFrames = 1000
+
+			def write(self, data):
+				pass
+
+			def start(self):
+				pass
+
+			def close(self):
+				pass
+
+		class Pipewire:
+			kind = "pipewire"
+
+			def __init__(self, delivers):
+				self.delivers = delivers
+				self.opened = 0
+
+			def openStream(self, deviceId, fmt, wake):
+				self.opened += 1
+				return Stream()
+
+			def deliveredFrames(self):
+				return self.delivers
+
+		pulsesMade = []
+
+		class Pulse:
+			kind = "pulse"
+			usable = True
+
+			def __init__(self):
+				pulsesMade.append(type(self).usable)
+				if not type(self).usable:
+					raise OSError(2, "PulseAudio refused the connection")
+
+		def standIns(delivers, usable):
+			wire = types.ModuleType("linuxPlatform.audioOutput.pipewireSink")
+			wire.PipewireSink = lambda: Pipewire(delivers)
+			pulse = types.ModuleType("linuxPlatform.audioOutput.pulseSink")
+			pulse.PulseSink = type("PulseStandIn", (Pulse,), {"usable": usable})
+			sys.modules[wire.__name__] = wire
+			sys.modules[pulse.__name__] = pulse
+
+		warnings = []
+		logHandler.log.warning = warnings.append
+
+		chosen = {}
+		for case, delivers, envName, usable in (
+			("installed silent", 0, None, True),
+			("installed silent, no pulse", 0, None, False),
+			("installed playing", 11025, None, True),
+			("environment silent", 0, "pipewire", True),
+		):
+			standIns(delivers, usable)
+			installSettings._installed = {"LINDA_AUDIO_SINK": "pipewire"}
+			if envName is None:
+				os.environ.pop("LINDA_AUDIO_SINK", None)
+			else:
+				os.environ["LINDA_AUDIO_SINK"] = envName
+			audioOutput._sink = None
+			pulsesMade.clear()
+			warnings.clear()
+			sink = audioOutput.getSink()
+			outcome = [sink.kind]
+			if isinstance(sink, Pipewire):
+				outcome += [sink.delivers, sink.opened]
+			chosen[case] = [outcome, list(pulsesMade), list(warnings)]
+		result = chosen
+		""",
+		prepare="bootstrap",
+		env={"LINDA_AUDIO_SINK": None, "LINDA_AUDIO_CAPTURE_DIR": None},
+	)
+	done.assertClean()
+	assert done.value == {
+		"installed silent": [["pulse"], [True], ["PipeWire took no audio to an output; trying PulseAudio"]],
+		"installed silent, no pulse": [
+			["pipewire", 0, 1],
+			[False],
+			[
+				"PipeWire took no audio to an output; trying PulseAudio",
+				(
+					"PulseAudio could not be used either, [Errno 2] PulseAudio refused the connection; "
+					"keeping the PipeWire sink"
+				),
+			],
+		],
+		"installed playing": [["pipewire", 11025, 1], [], []],
+		"environment silent": [["pipewire", 0, 0], [], []],
+	}
+
+
 def test_captureSinkKeepsAudioAtTheProcessGain(tmp_path: Path):
 	"""Sink.setGain on the capture sink: 0.5 is -6.0 dB on 16- and 24-bit audio, full scale stays
 	in range, audio heard before a change keeps the gain it was heard at, and a gain outside 0 to 1
