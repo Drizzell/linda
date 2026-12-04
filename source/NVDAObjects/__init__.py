@@ -285,6 +285,9 @@ class NVDAObject(
 		import NVDAObjects.AtSpi
 
 		yield NVDAObjects.AtSpi.AtSpi
+		import NVDAObjects.X11
+
+		yield NVDAObjects.X11.X11Window
 
 	@classmethod
 	def kwargsFromSuper(cls, kwargs, relation=None):

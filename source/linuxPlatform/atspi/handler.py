@@ -174,6 +174,12 @@ _foregroundActive = False
 #: True once _focusDesktop explicitly gave focus to the desktop after confirming no window is active,
 #: so doPreGainFocus does not immediately re-scan every application on the bus.
 _desktopForeground = False
+#: The X11 window given the focus itself, by its id, as the active window offered nothing through AT-SPI.
+_inaccessibleForeground: int | None = None
+#: What the X server has said changed, "active" or "title", that no pump has followed yet; and when it
+#: last said another window is active.
+_x11Changes: set[str] = set()
+_x11ActiveChangedAt = 0.0
 #: When the latest window activation or deactivation arrived, and the first of those still settling.
 _lastWindowEventAt = 0.0
 _settleStartedAt: float | None = None
@@ -574,15 +580,164 @@ def _isSwitcher(window: Node) -> bool:
 
 
 def _setForeground(window: Node | None, active: bool = True) -> None:
-	global _foreground, _foregroundActive, _desktopForeground
+	global _foreground, _foregroundActive, _desktopForeground, _inaccessibleForeground
 	_foreground = window
 	_foregroundActive = active and window is not None
 	_desktopForeground = False
+	_inaccessibleForeground = None
 
 
 def isDesktopForeground() -> bool:
 	"""Whether the desktop was explicitly focused because no application window is active."""
 	return _foreground is None and _desktopForeground
+
+
+#: Seconds after the X server said another window is active, or a window said it is no longer, before that
+#: window, of a process with no application on the bus, is given the focus itself: an accessible window
+#: says it is active within some tens of milliseconds, even one of a process in a sandbox, whose process
+#: ID the X server and the bus do not agree on.
+INACCESSIBLE_WINDOW_SECONDS = 0.2
+
+
+def _x11ActiveApplicationWindow() -> tuple[int, int | None] | None:
+	"""The window the X server says is active, and the process it says it belongs to, when it is an
+	application's own window, not the desktop's or a panel's, nor a Windows program's under Wine, which
+	is reached through Wine, nor Linda's own."""
+	from linuxPlatform import x11Windows
+	from linuxPlatform.wine import arbitrator as wineArbitrator
+
+	windowId = x11Windows.activeWindow()
+	if not windowId or not x11Windows.isApplicationWindow(windowId):
+		return None
+	pid = x11Windows.processID(windowId)
+	if (
+		pid == os.getpid()
+		or wineArbitrator.isWineLinuxPid(pid)
+		or wineArbitrator._isExeWmClass(x11Windows.windowClass(windowId))
+	):
+		return None
+	return windowId, pid
+
+
+def _mayHaveApplication(pid: int) -> bool:
+	"""Whether an application on the bus is of the process pid, or may be: one too busy to say which
+	process it is, as one is while NVDA starts, is taken to be, so that its window waits for it."""
+	c = client()
+	for app in applications():
+		known = processIDOf(app)
+		if known == pid or (not known and c.isHung(app.busName)):
+			return True
+	return False
+
+
+def inaccessibleActiveWindow() -> int | None:
+	"""The X11 window that has the focus itself, offering nothing through AT-SPI; or, while none has been
+	given it, the active window when its process has no application on the bus."""
+	if _inaccessibleForeground is not None:
+		return _inaccessibleForeground
+	found = _x11ActiveApplicationWindow()
+	if found is None or found[1] is None or _mayHaveApplication(found[1]):
+		return None
+	return found[0]
+
+
+def inaccessibleForeground() -> int | None:
+	"""The X11 window given the focus itself, by its id, while it is NVDA's foreground."""
+	return _inaccessibleForeground
+
+
+def _inaccessibleWindowNow(now: float, final: bool) -> int | None:
+	"""The active window, when no window on the bus says it is active and it offers nothing through
+	AT-SPI.
+
+	:param final: Whether this is the last look for an active window, after which the desktop would be
+		given the focus: then the window is taken whatever its process, unless NVDA's focus is in a window
+		of that process, or in one that still says it is active.
+	"""
+	found = _x11ActiveApplicationWindow()
+	if found is None:
+		return None
+	windowId, pid = found
+	if windowId == _inaccessibleForeground:
+		return windowId
+	if not final:
+		if now - max(_lastWindowEventAt, _x11ActiveChangedAt) < INACCESSIBLE_WINDOW_SECONDS:
+			return None
+		return windowId if pid is not None and not _mayHaveApplication(pid) else None
+	import api
+
+	node = getattr(api.getFocusObject(), "node", None)
+	if node is not None:
+		try:
+			top = _topLevelOf(node)
+			if top is not None and ("active" in client().states(top) or processIDOf(top) == pid):
+				return None
+		except NodeGone:
+			pass
+	return windowId
+
+
+def _focusInaccessibleWindow(windowId: int) -> None:
+	"""Give the focus to the active window itself, which offers nothing through AT-SPI, as NVDA does on
+	Windows to a window with nothing in it: its title is said."""
+	global _inaccessibleForeground
+	import api
+	import eventHandler
+	from NVDAObjects.X11 import X11Window
+
+	_setForeground(None)
+	_inaccessibleForeground = windowId
+	focus = eventHandler.lastQueuedFocusObject or api.getFocusObject()
+	if isinstance(focus, X11Window) and focus.windowId == windowId:
+		return
+	log.debug("AT-SPI focus: the active window offers nothing through AT-SPI; it has the focus itself")
+	eventHandler.queueEvent("gainFocus", X11Window(windowId=windowId))
+
+
+def _onX11Change(what: str) -> None:
+	"""From the X11 watcher's thread: another window is active, or the active window's title changed."""
+	global _x11ActiveChangedAt
+	import core
+
+	if what == "active":
+		_x11ActiveChangedAt = time.monotonic()
+	with _queueLock:
+		_x11Changes.add(what)
+	core.requestPump()
+
+
+def _followX11Changes(changes: set[str], now: float) -> None:
+	"""Look again for the active window once the X server has said another is active, which is all that
+	is heard of a change between windows that offer nothing through AT-SPI, or of the last such window
+	closing; and say the title of such a window with the focus as it changes."""
+	global _foregroundActive
+	import api
+	import core
+	import eventHandler
+	from NVDAObjects.X11 import X11Window
+
+	if "title" in changes and _inaccessibleForeground is not None:
+		focus = api.getFocusObject()
+		if isinstance(focus, X11Window) and focus.windowId == _inaccessibleForeground:
+			eventHandler.queueEvent("nameChange", focus)
+	if "active" not in changes or _keyboardWait:
+		return
+	found = _x11ActiveApplicationWindow()
+	if found is not None and found[0] == _inaccessibleForeground:
+		return
+	if _foregroundActive and _foreground is not None:
+		if found is None or found[1] is None:
+			return
+		try:
+			if processIDOf(_foreground) == found[1]:
+				return
+		except NodeGone:
+			pass
+		# A window of another process is active: the foreground says it is not as well, unless its
+		# toolkit does not say so.
+		_foregroundActive = False
+	_rescans[:] = [now + delay for delay in RESCAN_DELAYS_SECONDS]
+	core.requestPump()
 
 
 def activeWindow() -> Node | None:
@@ -1095,6 +1250,9 @@ def initialize() -> None:
 	client().listen(EVENT_TYPES, _onEvent)
 	_listening = True
 	core.postNvdaStartup.register(_onPostNvdaStartup)
+	from linuxPlatform import x11Windows
+
+	x11Windows.startWatching(_onX11Change)
 
 
 def terminate() -> None:
@@ -1107,9 +1265,13 @@ def terminate() -> None:
 	if _listening:
 		client().stopListening(EVENT_TYPES)
 	_listening = False
+	from linuxPlatform import x11Windows
+
+	x11Windows.stopWatching()
 	with _queueLock:
 		_queue.clear()
 		_shown.clear()
+		_x11Changes.clear()
 	_shownProbes.clear()
 	_probePumpAt = None
 	liveObjects.clear()
@@ -2304,6 +2466,11 @@ def pumpAll() -> None:
 		# order once they stop.
 		core.requestPump()
 		return
+	with _queueLock:
+		x11Changes = set(_x11Changes)
+		_x11Changes.clear()
+	if x11Changes:
+		_followX11Changes(x11Changes, now)
 	dueRetries = [event for at, event in _retries if at <= now]
 	_retries[:] = [(at, event) for at, event in _retries if at > now]
 	dueActivations: list[tuple] = []
@@ -2334,6 +2501,9 @@ def pumpAll() -> None:
 				# seconds, and the desktop would have been said before the switcher.
 				_rescansExtended = True
 				_rescans[:] = [now + delay for delay in SHELL_RESCAN_DELAYS_SECONDS]
+			elif (inaccessible := _inaccessibleWindowNow(now, final=not _rescans)) is not None:
+				_rescans.clear()
+				_focusInaccessibleWindow(inaccessible)
 			elif not _rescans:
 				_focusDesktop()
 	with _queueLock:

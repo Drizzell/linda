@@ -1850,8 +1850,13 @@ class Desktop(AtSpi):
 		return set()
 
 	def objectInForeground(self):
-		if handler.isDesktopForeground() and api.getFocusObject() is self:
+		focus = api.getFocusObject()
+		if handler.isDesktopForeground() and focus is self:
 			return self
+		windowId = handler.inaccessibleForeground()
+		if windowId is not None and getattr(focus, "windowId", None) == windowId:
+			# An X11 window with nothing in it on the bus is its own foreground, as no window there is.
+			return focus
 		return super().objectInForeground()
 
 	def _get_location(self):
