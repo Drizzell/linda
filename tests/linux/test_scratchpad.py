@@ -247,3 +247,62 @@ def test_scratchpadDefaultPathSynthDriverAndBrailleTable(tmp_path: Path):
 	assert data["tableSource"] == "scratchpad"
 	assert data["tableDisplayName"] == "Scratchpad test table"
 	assert data["cells"] == [1, 3]
+
+
+SCRATCHPAD_DISPLAY_CHILD = """\
+import importlib
+from pathlib import Path
+
+import braille.display
+import config
+import NVDAState
+from addonHandler.packaging import initializeModulePackagePaths
+from linuxPlatform import displayDrivers
+
+configDir = Path(config.getUserDefaultConfigPath())
+NVDAState.WritePaths.configDir = str(configDir)
+config.initConfigPath()
+config.initialize()
+config.conf["development"]["enableScratchpadDir"] = True
+scratchpadDir = Path(config.getScratchpadDir(ensureExists=True))
+(scratchpadDir / "brailleDisplayDrivers" / "scratchBraille.py").write_text(
+	"import braille\\n"
+	"class BrailleDisplayDriver(braille.BrailleDisplayDriver):\\n"
+	"\\tname = 'scratchBraille'\\n"
+	"\\tdescription = 'Scratchpad test display'\\n"
+	"\\t@classmethod\\n"
+	"\\tdef check(cls):\\n"
+	"\\t\\treturn True\\n",
+	encoding="utf-8",
+)
+initializeModulePackagePaths()
+found = [name for name, _description in braille.display.getDisplayList()]
+# one of Linda's own that needs a port of its own, imported so that where it comes from is known
+importlib.import_module("brailleDisplayDrivers.baum")
+result = {
+	"found": found,
+	"offered": [name for name in found if displayDrivers.isOffered(name)],
+	"baumOffered": displayDrivers.isOffered("baum"),
+}
+"""
+
+
+def test_scratchpadBrailleDisplayDriverIsOffered(tmp_path: Path):
+	"""A braille display driver in the scratchpad, or an add-on, is offered in the display dialog.
+
+	The dialog offered only BRLTTY and no braille, to leave out NVDA's own drivers, which open ports of
+	their own as Windows does; that left out every add-on's driver too, though it was found and its
+	check passed.
+	"""
+	res = harness.runChild(
+		tmp_path,
+		SCRATCHPAD_DISPLAY_CHILD,
+		prepare="appDir",
+		env={"XDG_CONFIG_HOME": str(tmp_path / "xdg-config")},
+	)
+	res.assertClean()
+	data = res.value
+	assert "scratchBraille" in data["found"]
+	assert "scratchBraille" in data["offered"]
+	assert set(data["offered"]) <= {"scratchBraille", "brltty", "noBraille"}
+	assert data["baumOffered"] is False
