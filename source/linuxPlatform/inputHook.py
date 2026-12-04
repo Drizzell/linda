@@ -148,6 +148,9 @@ def _stopSource() -> None:
 	if _watcher is not None:
 		_watcher.join(1)
 		_watcher = None
+	from . import controllerInterrupt
+
+	controllerInterrupt.stop()
 	source, _source = _source, None
 	source.stop()
 
@@ -221,6 +224,9 @@ def _watch(source: KeySource) -> None:
 				if (setRoute := getattr(source, "setRoute", None)) is not None:
 					setRoute(wantedRoute)
 				route = wantedRoute
+			from . import controllerInterrupt
+
+			controllerInterrupt.syncConfiguration(source)
 			manager = inputCore.manager
 			hold = (
 				bool(manager and manager.isInputHelpActive) or any(taker() for taker in keyboardTakers)

@@ -141,11 +141,19 @@ class RoutedKeySource:
 		self._lostReplaced = False
 		#: Source: (scan code, extended): the press NVDA had from it of each key whose release it has not.
 		self._keysDown: dict[KeySource, dict[tuple[int, bool], KeyEvent]] = {}
+		#: Speech interrupt mode and dead zone percentage forwarded to the kernel source.
+		self._controllerConfig: tuple[int, int] = (keydClient.CONTROLLER_OFF, 25)
 
 	@property
 	def isKernel(self) -> bool:
 		"""Whether the helper holds a keyboard for NVDA's kernel source."""
 		return self._isKernel
+
+	@property
+	def isWatchingControllers(self) -> bool:
+		"""Whether the connected kernel source is watching game controllers."""
+		kernel = self._kernel
+		return kernel is not None and getattr(kernel, "isWatchingControllers", False)
 
 	def start(
 		self,
@@ -258,6 +266,13 @@ class RoutedKeySource:
 			self._bound = keys
 			for source in self._both():
 				source.setBoundKeys(keys)
+
+	def setControllerInterrupt(self, mode: int, deadzone: int) -> None:
+		"""Forward controller speech-interrupt settings to the connected kernel source."""
+		with self._lock:
+			self._controllerConfig = (mode, deadzone)
+			if self._kernel is not None and hasattr(self._kernel, "setControllerInterrupt"):
+				self._kernel.setControllerInterrupt(mode, deadzone)
 
 	def holdKeyboard(self, hold: bool) -> None:
 		with self._lock:
@@ -415,7 +430,7 @@ class RoutedKeySource:
 
 		:raise keydClient.Refused: When the helper does not admit NVDA.
 		"""
-		features = keydClient.FEATURE_WAIT
+		features = keydClient.FEATURE_WAIT | keydClient.FEATURE_CONTROLLER
 		if self._gamescope:
 			features |= (
 				keydClient.FEATURE_TYPING | keydClient.FEATURE_LATE_PASS | keydClient.FEATURE_VIRTUAL_SEEN
@@ -440,6 +455,7 @@ class RoutedKeySource:
 
 	def _newKernel(self, connection, welcome) -> KeySource:
 		"""A kernel source on a connection the helper admitted, reporting to this route."""
+		from .. import controllerInterrupt
 		from . import kernel
 
 		# The kernel source sends a document's keys where the X source's grabs would, by the X source's
@@ -447,6 +463,7 @@ class RoutedKeySource:
 		x = self._x
 		source = kernel.KernelKeySource(connection, welcome, None, None, x, gamescope=self._gamescope)
 		source.setCallbacks(partial(self._onKernelLost, source), partial(self._onKernelHeld, source))
+		source.setControllerCallback(controllerInterrupt.onControllerInput)
 		return source
 
 	def _replay(self, source: KeySource) -> None:
@@ -461,6 +478,10 @@ class RoutedKeySource:
 				source.setCapture(*self._capture)
 			if self._hold:
 				source.holdKeyboard(True)
+			if self._controllerConfig[0] != keydClient.CONTROLLER_OFF and hasattr(
+				source, "setControllerInterrupt"
+			):
+				source.setControllerInterrupt(*self._controllerConfig)
 
 	def _startKernel(self, kernel: KeySource, why: str) -> bool:
 		"""Start a kernel source beside the X source, its keys NVDA's once the helper holds a keyboard."""

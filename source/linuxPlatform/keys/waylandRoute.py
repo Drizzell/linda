@@ -37,6 +37,7 @@ FEATURES = (
 	| keydClient.FEATURE_TYPING
 	| keydClient.FEATURE_LATE_PASS
 	| keydClient.FEATURE_VIRTUAL_SEEN
+	| keydClient.FEATURE_CONTROLLER
 )
 #: Losses of the helper within LOSS_SPAN seconds after which NVDA says the helper keeps stopping, and
 #: no more of them until the losses thin out again.
@@ -205,10 +206,12 @@ class WaylandRoute(RoutedKeySource):
 		return connection, welcome
 
 	def _newKernel(self, connection, welcome) -> KeySource:
+		from .. import controllerInterrupt
 		from . import kernel
 
 		source = kernel.KernelKeySource(connection, welcome, environment=self._environment)
 		source.setCallbacks(partial(self._onKernelLost, source), partial(self._onKernelHeld, source))
+		source.setControllerCallback(controllerInterrupt.onControllerInput)
 		return source
 
 	# What is said.

@@ -441,6 +441,9 @@ class KernelKeySource:
 		self._useHelperTyping = environment is not None or gamescope
 		self._virtualReady = False
 		self._canWait = bool(welcome.features & keydClient.FEATURE_WAIT)
+		self._canController = bool(welcome.features & keydClient.FEATURE_CONTROLLER)
+		self._controllerConfig: tuple[int, int] = (keydClient.CONTROLLER_OFF, 25)
+		self._onControllerInput: Callable[[], None] | None = None
 		self._answerWithin = {kind: welcome.verdictTimeout * share for kind, share in ANSWER_SHARES.items()}
 		self._wakeRead, self._wakeWrite = os.pipe()
 		self._commands: deque[Callable[[], None]] = deque()
@@ -599,6 +602,7 @@ class KernelKeySource:
 			self._switchBefore = sys.getswitchinterval()
 			sys.setswitchinterval(SWITCH_INTERVAL)
 		self._post(lambda: self._send(keydClient.start()))
+		self._postControllerConfig()
 
 	def _startAttached(self) -> None:
 		"""Start as start does, the layout and a document's keys the environment's: it has the layout
@@ -627,6 +631,14 @@ class KernelKeySource:
 			self._switchBefore = sys.getswitchinterval()
 			sys.setswitchinterval(SWITCH_INTERVAL)
 		self._post(lambda: self._send(keydClient.start()))
+		self._postControllerConfig()
+
+	def _postControllerConfig(self) -> None:
+		if self._canController and self._controllerConfig[0] != keydClient.CONTROLLER_OFF:
+			mode, deadzone = self._controllerConfig
+			self._post(
+				lambda mode=mode, deadzone=deadzone: self._send(keydClient.setController(mode, deadzone))
+			)
 
 	def _detach(self) -> None:
 		"""Have the environment stop telling this source anything, once."""
@@ -755,6 +767,25 @@ class KernelKeySource:
 	) -> None:
 		"""As the constructor's, for a caller that needs the source to make them."""
 		self._onLost, self._onHeld = onLost, onHeld
+
+	def setControllerCallback(self, callback: Callable[[], None] | None) -> None:
+		"""Called on this source's thread when linda-keyd reports qualifying controller input."""
+		self._onControllerInput = callback
+
+	@property
+	def isWatchingControllers(self) -> bool:
+		"""Whether linda-keyd granted FEATURE_CONTROLLER and this source is still active."""
+		return self._canController and not self._lost and not self._stopping
+
+	def setControllerInterrupt(self, mode: int, deadzone: int) -> None:
+		wanted = (mode, deadzone)
+		if wanted == self._controllerConfig:
+			return
+		self._controllerConfig = wanted
+		if self._thread is not None and self.isWatchingControllers:
+			self._post(
+				lambda mode=mode, deadzone=deadzone: self._send(keydClient.setController(mode, deadzone))
+			)
 
 	@property
 	def isHolding(self) -> bool:
@@ -1627,6 +1658,12 @@ class KernelKeySource:
 				)
 				if self._environment is not None:
 					self._tell(self._environment.noteVirtual, status)
+			case keydClient.ControllerInput():
+				if self._onControllerInput is not None:
+					try:
+						self._onControllerInput()
+					except Exception:
+						log.exception("Handling game controller speech interrupt")
 			case _:
 				# A message of a later version or feature, which this client did not ask for.
 				pass

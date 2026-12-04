@@ -579,6 +579,12 @@ confspec["addonStore"]["enabled"] = "boolean(default=false)"
 # Where keys come from: linda-keyd when it admits NVDA and the X display otherwise, or the X
 # display alone; see linuxPlatform.keys.route.
 confspec["keyboard"]["keyRoute"] = 'option("auto", "x11", default="auto")'
+# Whether game controller input interrupts speech, and the stick dead zone (%): see
+# linuxPlatform.controllerInterrupt.
+confspec["keyboard"]["controllerSpeechInterrupt"] = (
+	'option("off", "buttons", "buttonsAndSticks", default="off")'
+)
+confspec["keyboard"]["controllerDeadZone"] = "integer(5, 90, default=25)"
 # Swap line (Up/Down) and paragraph (Ctrl+Up/Down) navigation in browse mode / CursorManager.
 confspec["documentNavigation"]["swapLineAndParagraphNavigation"] = "boolean(default=false)"
 # Sound themes and per-sound overrides; see linuxPlatform.soundThemes.

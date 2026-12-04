@@ -33,7 +33,7 @@ import core
 import globalVars
 import keyboardHandler
 import languageHandler
-from linuxPlatform import keyRouteChoice, nvdaAddonStore
+from linuxPlatform import controllerSettings, keyRouteChoice, nvdaAddonStore
 from linuxPlatform.files import startfile
 from linuxPlatform.resourceMonitor import gui as resourceMonitorGui
 from linuxPlatform.soundThemes import gui as soundThemesGui
@@ -1915,6 +1915,7 @@ class KeyboardSettingsPanel(SettingsPanel):
 		)
 		self.speechInterruptForEnterCheckBox.SetValue(config.conf["keyboard"]["speechInterruptForEnter"])
 		self.bindHelpEvent("KeyboardSettingsSpeechInteruptForEnter", self.speechInterruptForEnterCheckBox)
+		self._controllerInterrupt = controllerSettings.ControllerInterruptControls(self, sHelper)
 
 		# Translators: This is the label for a checkbox in the
 		# keyboard settings panel.
@@ -1999,6 +2000,7 @@ class KeyboardSettingsPanel(SettingsPanel):
 			self.speechInterruptForCharsCheckBox.IsChecked()
 		)
 		config.conf["keyboard"]["speechInterruptForEnter"] = self.speechInterruptForEnterCheckBox.IsChecked()
+		self._controllerInterrupt.save()
 		config.conf["keyboard"]["allowSkimReadingInSayAll"] = self.skimReadingInSayAllCheckBox.IsChecked()
 		config.conf["keyboard"]["beepForLowercaseWithCapslock"] = self.beepLowercaseCheckBox.IsChecked()
 		config.conf["keyboard"]["speakCommandKeys"] = self.commandKeysCheckBox.IsChecked()
