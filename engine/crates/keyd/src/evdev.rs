@@ -8,6 +8,7 @@
 //! node's device number leads back to the kernel's own record of the device in sysfs, so that a
 //! node reused by another device between the scan and the open is noticed.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::mem::{ManuallyDrop, size_of};
@@ -24,12 +25,13 @@ use rustix::fs::inotify;
 use rustix::ioctl::{Direction, Opcode, opcode};
 
 use crate::device::{
-    Devices, Found, GrabError, Guard, InputEvent, Keyboard, Lights, ReadError, VirtualKeyboard,
+    Controller, Devices, Found, FoundController, GrabError, Guard, InputEvent, Keyboard, Lights,
+    ReadError, VirtualKeyboard,
 };
 use crate::keys::{
     self, ABS_VOLUME, Assessment, CONSUMER_ABS, CONSUMER_BUTTONS, CONSUMER_RELS, Description,
     EV_ABS, EV_KEY, EV_LED, EV_MAX, EV_REL, EV_REP, EV_SYN, KEY_CNT, KEY_MAX, KeySet, LEDS,
-    SYN_REPORT, VOLUME_MAX, is_virtual_key, rescale_volume,
+    SYN_REPORT, VOLUME_MAX, is_controller, is_controller_axis, is_virtual_key, rescale_volume,
 };
 
 const DEV_INPUT: &str = "/dev/input";
@@ -477,8 +479,26 @@ fn describe_fd(
     })
 }
 
+fn verify_open_device(
+    file: &File,
+    node: &str,
+    expected_number: u32,
+    own: Option<u32>,
+) -> io::Result<Description> {
+    let rdev = file.metadata()?.rdev();
+    let (major, minor) = (libc::major(rdev), libc::minor(rdev));
+    let (dir, number) = input_dir(Path::new(&format!("/sys/dev/char/{major}:{minor}")))?;
+    if number != expected_number {
+        return Err(io::Error::other(format!(
+            "{node} is now input device {number}, not {expected_number}",
+        )));
+    }
+    describe_fd(file, &dir, udev_seat(major, minor), own, number)
+}
+
 impl Devices for Evdev {
     type Keyboard = EvKeyboard;
+    type Controller = EvController;
     type Virtual = EvVirtual;
 
     fn scan(&mut self) -> io::Result<Vec<Found>> {
@@ -513,16 +533,7 @@ impl Devices for Evdev {
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(&found.node)?;
-        let rdev = file.metadata()?.rdev();
-        let (major, minor) = (libc::major(rdev), libc::minor(rdev));
-        let (dir, number) = input_dir(Path::new(&format!("/sys/dev/char/{major}:{minor}")))?;
-        if number != found.number {
-            return Err(io::Error::other(format!(
-                "{} is now input device {number}, not {}",
-                found.node, found.number
-            )));
-        }
-        let d = describe_fd(&file, &dir, udev_seat(major, minor), self.own, number)?;
+        let d = verify_open_device(&file, &found.node, found.number, self.own)?;
         if keys::assess(&d) != Assessment::Keyboard {
             return Err(io::Error::other(format!(
                 "{} is not a keyboard to take",
@@ -546,6 +557,54 @@ impl Devices for Evdev {
             leds,
             volume,
         })
+    }
+
+    fn scan_controllers(&mut self) -> io::Result<Vec<FoundController>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(DEV_INPUT)? {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|n| n.starts_with("event")) else {
+                continue;
+            };
+            let Ok((number, d)) = describe_sysfs(&Path::new(SYS_CLASS_INPUT).join(name), self.own)
+            else {
+                continue;
+            };
+            if is_controller(&d) {
+                found.push(FoundController {
+                    number,
+                    node: format!("{DEV_INPUT}/{name}"),
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    fn open_controller(&mut self, found: &FoundController) -> io::Result<EvController> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&found.node)?;
+        let d = verify_open_device(&file, &found.node, found.number, self.own)?;
+        if !is_controller(&d) {
+            return Err(io::Error::other(format!(
+                "{} is not a game controller",
+                found.node
+            )));
+        }
+        let mut axes = BTreeMap::new();
+        if d.types & (1 << EV_ABS) != 0 {
+            for code in 0u16..64 {
+                if d.abs & (1 << code) != 0 && is_controller_axis(code) {
+                    let mut info = [0u8; size_of::<libc::input_absinfo>()];
+                    if ioctl_read(file.as_fd(), eviocgabs(code), &mut info).is_ok() {
+                        axes.insert(code, abs_range(&info));
+                    }
+                }
+            }
+        }
+        Ok(EvController { file, axes })
     }
 
     fn create_virtual(&mut self) -> io::Result<EvVirtual> {
@@ -862,6 +921,26 @@ impl Drop for EvKeyboard {
         if let Some(slot) = self.slot.take() {
             self.grabs.unregister(slot);
         }
+    }
+}
+
+/// A game controller watched read-only and never grabbed.
+pub struct EvController {
+    file: File,
+    axes: BTreeMap<u16, (i32, i32)>,
+}
+
+impl Controller for EvController {
+    fn fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+
+    fn read(&mut self, out: &mut Vec<InputEvent>) -> Result<(), ReadError> {
+        read_events(&self.file, out)
+    }
+
+    fn axis_range(&self, code: u16) -> Option<(i32, i32)> {
+        self.axes.get(&code).copied()
     }
 }
 

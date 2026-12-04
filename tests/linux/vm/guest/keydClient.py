@@ -46,11 +46,23 @@ DIRECTORY = "/tmp/ground/keyd"
 SOCKET_PATH = "/run/linda-keyd/socket"
 MAX_MESSAGE = 256
 
-HELLO, START, STOP, VERDICT, HEARTBEAT, TYPE, LATE_PASS = range(0x01, 0x08)
+HELLO, START, STOP, VERDICT, HEARTBEAT, TYPE, LATE_PASS, SET_CONTROLLER = range(0x01, 0x09)
 VERDICT_WAIT = 2
-FEATURE_TYPING, FEATURE_WAIT, FEATURE_LATE_PASS, FEATURE_VIRTUAL_SEEN = 1, 2, 4, 8
+FEATURE_TYPING, FEATURE_WAIT, FEATURE_LATE_PASS, FEATURE_VIRTUAL_SEEN, FEATURE_CONTROLLER = 1, 2, 4, 8, 16
 TYPE_MODES = {"decide": 0, "inject": 1}
-WELCOME, GOODBYE, KEY, EXPIRED, RELEASED, DEVICE, LOCKS, HEARTBEAT_ECHO, TYPED, VIRTUAL = range(0x81, 0x8B)
+(
+	WELCOME,
+	GOODBYE,
+	KEY,
+	EXPIRED,
+	RELEASED,
+	DEVICE,
+	LOCKS,
+	HEARTBEAT_ECHO,
+	TYPED,
+	VIRTUAL,
+	CONTROLLER_INPUT,
+) = range(0x81, 0x8C)
 KEY_ASK, KEY_SYNTHETIC, KEY_TYPED = 0x01, 0x02, 0x04
 RELEASED_REASONS = {
 	1: "STOPPED",
@@ -84,6 +96,9 @@ TYPED_OUTCOMES = {
 	7: "LOST",
 }
 VIRTUAL_STATUSES = {1: "SEEN", 2: "UNSEEN", 3: "OLD"}
+CONTROLLER_OFF, CONTROLLER_BUTTONS, CONTROLLER_BUTTONS_AND_STICKS = 0, 1, 2
+CONTROLLER_KIND_BUTTON, CONTROLLER_KIND_AXIS = 1, 2
+CONTROLLER_KINDS = {1: "BUTTON", 2: "AXIS"}
 
 
 def typeKey(tag: int, code: int, down: bool, mode: int) -> bytes:
@@ -92,6 +107,10 @@ def typeKey(tag: int, code: int, down: bool, mode: int) -> bytes:
 
 def latePass(kept: int, before: int) -> bytes:
 	return struct.pack("<BQQ", LATE_PASS, kept, before)
+
+
+def setController(mode: int, deadzone: int) -> bytes:
+	return struct.pack("<BBB", SET_CONTROLLER, mode, deadzone)
 
 
 def keyName(code: int) -> str:
@@ -159,6 +178,9 @@ def decode(message: bytes) -> dict:
 	if kind == VIRTUAL:
 		status = struct.unpack("<BB", message)[1]
 		return {"type": "VIRTUAL", "status": VIRTUAL_STATUSES.get(status, status)}
+	if kind == CONTROLLER_INPUT:
+		ctrlKind = struct.unpack("<BB", message)[1]
+		return {"type": "CONTROLLER_INPUT", "kind": CONTROLLER_KINDS.get(ctrlKind, ctrlKind)}
 	return {"type": "UNKNOWN", "hex": message.hex()}
 
 

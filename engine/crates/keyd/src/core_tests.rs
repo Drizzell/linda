@@ -2956,6 +2956,7 @@ struct FlushingKeyboard {
 
 impl Devices for FlushingDevices {
     type Keyboard = FlushingKeyboard;
+    type Controller = crate::mock::MockController;
     type Virtual = <MockDevices as Devices>::Virtual;
 
     fn scan(&mut self) -> std::io::Result<Vec<Found>> {
@@ -2967,6 +2968,17 @@ impl Devices for FlushingDevices {
             inner: self.inner.open(found)?,
             flushed: self.flushed.clone(),
         })
+    }
+
+    fn scan_controllers(&mut self) -> std::io::Result<Vec<crate::device::FoundController>> {
+        self.inner.scan_controllers()
+    }
+
+    fn open_controller(
+        &mut self,
+        found: &crate::device::FoundController,
+    ) -> std::io::Result<Self::Controller> {
+        self.inner.open_controller(found)
     }
 
     fn create_virtual(&mut self) -> std::io::Result<Self::Virtual> {
@@ -3218,6 +3230,7 @@ struct ProbeKeyboard {
 
 impl Devices for ProbeDevices {
     type Keyboard = ProbeKeyboard;
+    type Controller = crate::mock::MockController;
     type Virtual = <MockDevices as Devices>::Virtual;
 
     fn scan(&mut self) -> std::io::Result<Vec<Found>> {
@@ -3230,6 +3243,17 @@ impl Devices for ProbeDevices {
             world: self.world.clone(),
             at_ungrab: self.at_ungrab.clone(),
         })
+    }
+
+    fn scan_controllers(&mut self) -> std::io::Result<Vec<crate::device::FoundController>> {
+        self.inner.scan_controllers()
+    }
+
+    fn open_controller(
+        &mut self,
+        found: &crate::device::FoundController,
+    ) -> std::io::Result<Self::Controller> {
+        self.inner.open_controller(found)
     }
 
     fn create_virtual(&mut self) -> std::io::Result<Self::Virtual> {
@@ -6041,4 +6065,151 @@ fn the_wheel_goes_out_under_a_modifier_held_back() {
     assert_eq!(t.w.frames(), vec![PAN.to_vec()]);
     t.release(k, KEY_LEFTCTRL);
     assert!(t.w.virtual_down().is_empty());
+}
+
+#[test]
+fn controllers_are_watched_non_exclusively_with_dead_zone_hysteresis() {
+    let mut t = T::new();
+    let pad =
+        t.w.plug_device(crate::keys::tests::gamepad("Xbox Controller"));
+    let _imu = t.w.plug_device(description(
+        "Controller IMU",
+        &[EV_SYN, EV_ABS],
+        KeySet::new(),
+    ));
+    let kbd = t.w.plug("AT Translated Set 2 keyboard");
+
+    assert_eq!(
+        t.admit_asking(CLIENT, FEATURE_WAIT | FEATURE_CONTROLLER),
+        FEATURE_WAIT | FEATURE_CONTROLLER
+    );
+    t.out.clear();
+
+    // Even without START on keyboards, enabling controller watching opens the pad read-only (never grabbed).
+    t.send(FromClient::SetController {
+        mode: ControllerMode::Buttons,
+        deadzone: 25,
+    });
+    assert!(t.w.is_open(pad));
+    assert!(!t.w.grabbed(pad));
+    assert_eq!(t.w.grabs(pad), 0);
+    assert!(!t.w.is_open(kbd));
+    assert!(
+        t.core
+            .poll_set()
+            .iter()
+            .any(|(s, _)| *s == Source::Controller(pad))
+    );
+
+    // Button press triggers; release does not.
+    t.w.report(pad, &[(EV_KEY, BTN_GAMEPAD, 1)]);
+    t.core.controller_ready(pad, t.now);
+    t.take();
+    t.w.report(pad, &[(EV_KEY, BTN_GAMEPAD, 0)]);
+    t.core.controller_ready(pad, t.now);
+    t.take();
+    assert_eq!(
+        t.sent(),
+        vec![ToClient::ControllerInput {
+            kind: CONTROLLER_KIND_BUTTON
+        }]
+    );
+
+    // D-pad hat press (-1) triggers, releasing to 0 does not, opposite direction (+1) triggers.
+    t.out.clear();
+    t.w.report(pad, &[(EV_ABS, ABS_HAT0X, -1)]);
+    t.core.controller_ready(pad, t.now);
+    t.w.report(pad, &[(EV_ABS, ABS_HAT0X, 0)]);
+    t.core.controller_ready(pad, t.now);
+    t.w.report(pad, &[(EV_ABS, ABS_HAT0X, 1)]);
+    t.core.controller_ready(pad, t.now);
+    t.take();
+    assert_eq!(
+        t.sent(),
+        vec![
+            ToClient::ControllerInput {
+                kind: CONTROLLER_KIND_BUTTON
+            },
+            ToClient::ControllerInput {
+                kind: CONTROLLER_KIND_BUTTON
+            }
+        ]
+    );
+
+    // Sticks are ignored while in Buttons mode.
+    t.out.clear();
+    t.w.report(pad, &[(EV_ABS, ABS_X, 32767)]);
+    t.core.controller_ready(pad, t.now);
+    t.take();
+    assert!(t.sent().is_empty());
+
+    // Switch to ButtonsAndSticks (25% deadzone): drift at 15% ignored, crossing >25% triggers once,
+    // staying past or jittering in hysteresis band (20%) does not re-trigger, returning <= 18% resets.
+    t.send(FromClient::SetController {
+        mode: ControllerMode::ButtonsAndSticks,
+        deadzone: 25,
+    });
+    t.w.report(pad, &[(EV_ABS, ABS_X, 4900)]); // ~14% <= 18% -> resets active state cleanly
+    t.core.controller_ready(pad, t.now);
+    t.take();
+    assert!(t.sent().is_empty());
+
+    t.w.report(pad, &[(EV_ABS, ABS_X, 12000)]); // ~36% -> triggers
+    t.core.controller_ready(pad, t.now);
+    t.w.report(pad, &[(EV_ABS, ABS_X, 7000)]); // ~21% -> inside hysteresis band (>18%), stays active
+    t.core.controller_ready(pad, t.now);
+    t.w.report(pad, &[(EV_ABS, ABS_X, 20000)]); // ~61% -> still active, no spam
+    t.core.controller_ready(pad, t.now);
+    t.take();
+    assert_eq!(
+        t.sent(),
+        vec![ToClient::ControllerInput {
+            kind: CONTROLLER_KIND_AXIS
+        }]
+    );
+
+    t.out.clear();
+    t.w.report(pad, &[(EV_ABS, ABS_X, 0)]); // back to center (<= 18%) -> resets
+    t.core.controller_ready(pad, t.now);
+    t.w.report(pad, &[(EV_ABS, ABS_Z, 128)]); // trigger ~50% > 25% -> triggers
+    t.core.controller_ready(pad, t.now);
+    t.take();
+    assert_eq!(
+        t.sent(),
+        vec![ToClient::ControllerInput {
+            kind: CONTROLLER_KIND_AXIS
+        }]
+    );
+
+    // Custom axis range (-512..=512): deflection scales to that range.
+    t.out.clear();
+    t.w.set_axis_range(pad, ABS_RY, -512, 512);
+    t.w.report(pad, &[(EV_ABS, ABS_RY, 100)]); // ~19% <= 25%
+    t.core.controller_ready(pad, t.now);
+    t.w.report(pad, &[(EV_ABS, ABS_RY, 256)]); // 50% > 25% -> triggers
+    t.core.controller_ready(pad, t.now);
+    t.take();
+    assert_eq!(
+        t.sent(),
+        vec![ToClient::ControllerInput {
+            kind: CONTROLLER_KIND_AXIS
+        }]
+    );
+
+    // Hot-plug while watching opens the new controller, and leaving the front session closes all controllers.
+    let pad2 =
+        t.w.plug_device(crate::keys::tests::gamepad("Steam Deck Pad"));
+    t.core.watch_ready(t.now);
+    assert!(t.w.is_open(pad2) && t.w.grabs(pad2) == 0);
+
+    t.logind(Front::Nobody);
+    assert!(!t.w.is_open(pad) && !t.w.is_open(pad2));
+    t.logind(front(SESSION, 1000));
+    assert!(t.w.is_open(pad) && t.w.is_open(pad2));
+
+    t.send(FromClient::SetController {
+        mode: ControllerMode::Off,
+        deadzone: 25,
+    });
+    assert!(!t.w.is_open(pad) && !t.w.is_open(pad2));
 }

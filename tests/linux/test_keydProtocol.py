@@ -38,6 +38,7 @@ SHARED_NAMES = (
 	"HEARTBEAT",
 	"TYPE",
 	"LATE_PASS",
+	"SET_CONTROLLER",
 	"WELCOME",
 	"GOODBYE",
 	"KEY",
@@ -48,10 +49,17 @@ SHARED_NAMES = (
 	"HEARTBEAT_ECHO",
 	"TYPED",
 	"VIRTUAL",
+	"CONTROLLER_INPUT",
 	"FEATURE_TYPING",
 	"FEATURE_WAIT",
 	"FEATURE_LATE_PASS",
 	"FEATURE_VIRTUAL_SEEN",
+	"FEATURE_CONTROLLER",
+	"CONTROLLER_OFF",
+	"CONTROLLER_BUTTONS",
+	"CONTROLLER_BUTTONS_AND_STICKS",
+	"CONTROLLER_KIND_BUTTON",
+	"CONTROLLER_KIND_AXIS",
 	"VERDICT_WAIT",
 	"KEY_ASK",
 	"KEY_SYNTHETIC",
@@ -132,6 +140,7 @@ def test_everyMessageHasItsDocumentedLayout(client: types.ModuleType):
 		"HEARTBEAT": client._HEARTBEAT,
 		"TYPE": client._TYPE,
 		"LATE_PASS": client._LATE_PASS,
+		"SET_CONTROLLER": client._SET_CONTROLLER,
 		"WELCOME": client._WELCOME,
 		"GOODBYE": client._GOODBYE,
 		"KEY": client._KEY,
@@ -142,6 +151,7 @@ def test_everyMessageHasItsDocumentedLayout(client: types.ModuleType):
 		"HEARTBEAT_ECHO": client._HEARTBEAT,
 		"TYPED": client._TYPED,
 		"VIRTUAL": client._VIRTUAL,
+		"CONTROLLER_INPUT": client._CONTROLLER_INPUT,
 	}
 	assert set(layouts) == set(structs) | {"START", "STOP"}, layouts
 	for name, layout in structs.items():
@@ -149,6 +159,10 @@ def test_everyMessageHasItsDocumentedLayout(client: types.ModuleType):
 		assert layout.size == struct.calcsize(layouts[name]), name
 	assert (struct.calcsize(layouts["TYPE"]), struct.calcsize(layouts["LATE_PASS"])) == (9, 17)
 	assert (struct.calcsize(layouts["TYPED"]), struct.calcsize(layouts["VIRTUAL"])) == (14, 2)
+	assert (
+		struct.calcsize(layouts["SET_CONTROLLER"]),
+		struct.calcsize(layouts["CONTROLLER_INPUT"]),
+	) == (3, 2)
 	built = {
 		"HELLO": client.hello(),
 		"START": client.start(),
@@ -157,6 +171,7 @@ def test_everyMessageHasItsDocumentedLayout(client: types.ModuleType):
 		"HEARTBEAT": client.heartbeat(1),
 		"TYPE": client.typeKey(1, 30, True, client.TYPE_DECIDE),
 		"LATE_PASS": client.latePass(1, 2),
+		"SET_CONTROLLER": client.setController(client.CONTROLLER_BUTTONS, 25),
 	}
 	for name, message in built.items():
 		assert len(message) == struct.calcsize(layouts[name]), name
@@ -179,9 +194,11 @@ def test_bothClientsNumberThingsAsTheHelperDoes(client: types.ModuleType, guest:
 	statuses = {name: value for name, value in rust.items() if name.startswith("VIRTUAL_") and value < 4}
 	assert {f"VIRTUAL_{name}": value for value, name in guest.VIRTUAL_STATUSES.items()} == statuses
 	assert set(client.TYPED_NAMES) == set(outcomes.values())
-	# The helper grants FEATURE_WAIT, FEATURE_TYPING, FEATURE_LATE_PASS and FEATURE_VIRTUAL_SEEN.
+	# The helper grants FEATURE_WAIT, FEATURE_TYPING, FEATURE_LATE_PASS, FEATURE_VIRTUAL_SEEN,
+	# and FEATURE_CONTROLLER.
 	assert re.search(
-		r"^pub const FEATURES_KNOWN: u32 =\s+FEATURE_WAIT \| FEATURE_TYPING \| FEATURE_LATE_PASS \| FEATURE_VIRTUAL_SEEN;$",
+		r"^pub const FEATURES_KNOWN: u32 =\s+"
+		r"FEATURE_WAIT \| FEATURE_TYPING \| FEATURE_LATE_PASS \| FEATURE_VIRTUAL_SEEN \| FEATURE_CONTROLLER;$",
 		PROTOCOL.read_text(),
 		re.MULTILINE,
 	)
@@ -194,17 +211,27 @@ def test_theNewMessagesAreBuiltAndReadByBothClients(client: types.ModuleType, gu
 	assert client.typeKey(-1, 30, False, client.TYPE_DECIDE) == bytes([0x06, 255, 255, 255, 255, 30, 0, 0, 0])
 	late = bytes([0x07, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0])
 	assert client.latePass(1, 2) == guest.latePass(1, 2) == late
+	ctrl = bytes([0x08, 1, 25])
+	assert client.setController(client.CONTROLLER_BUTTONS, 25) == guest.setController(1, 25) == ctrl
 
 	answer = struct.pack("<BIQB", 0x89, 7, 12, 6)
 	assert client.decode(answer) == client.Typed(tag=7, seq=12, outcome=client.TYPED_NOT_DOWN)
 	assert guest.decode(answer) == {"type": "TYPED", "tag": 7, "seq": 12, "outcome": "NOT_DOWN"}
 	assert client.decode(bytes([0x8A, 1])) == client.Virtual(client.VIRTUAL_SEEN)
 	assert guest.decode(bytes([0x8A, 3])) == {"type": "VIRTUAL", "status": "OLD"}
-	for broken in (answer[:-1], bytes([0x8A]), bytes([0x8A, 1, 0])):
+	assert client.decode(bytes([0x8B, 1])) == client.ControllerInput(client.CONTROLLER_KIND_BUTTON)
+	assert guest.decode(bytes([0x8B, 2])) == {"type": "CONTROLLER_INPUT", "kind": "AXIS"}
+	for broken in (
+		answer[:-1],
+		bytes([0x8A]),
+		bytes([0x8A, 1, 0]),
+		bytes([0x8B]),
+		bytes([0x8B, 1, 0]),
+	):
 		with pytest.raises(client.Malformed):
 			client.decode(broken)
 	# A type of a later feature is still ignored.
-	assert client.decode(bytes([0x8B, 1])) is None
+	assert client.decode(bytes([0x8C, 1])) is None
 	key = struct.pack("<BQIHBB", 0x83, 1, 0xFFFFFFFF, 30, 1, 0x05)
 	assert guest.decode(key)["typed"] and guest.decode(key)["ask"]
 

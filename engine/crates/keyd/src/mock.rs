@@ -10,11 +10,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::device::{
-    Devices, Found, GrabError, Guard, InputEvent, Keyboard, Lights, ReadError, VirtualKeyboard,
+    Controller, Devices, Found, FoundController, GrabError, Guard, InputEvent, Keyboard, Lights,
+    ReadError, VirtualKeyboard,
 };
 use crate::keys::{
-    self, ABS_VOLUME, Assessment, Description, EV_ABS, EV_KEY, EV_SYN, KeySet, LEDS, SYN_DROPPED,
-    SYN_REPORT, rescale_volume,
+    self, ABS_BRAKE, ABS_GAS, ABS_RZ, ABS_VOLUME, ABS_Z, Assessment, Description, EV_ABS, EV_KEY,
+    EV_SYN, KeySet, LEDS, SYN_DROPPED, SYN_REPORT, is_controller, is_controller_axis,
+    rescale_volume,
 };
 
 struct Wake {
@@ -58,6 +60,8 @@ struct Dev {
     grabs: usize,
     /// The range of its ABS_VOLUME, when it has one.
     volume: Option<(i32, i32)>,
+    /// Controller analog axis ranges.
+    axes: BTreeMap<u16, (i32, i32)>,
     wake: Arc<Wake>,
 }
 
@@ -149,6 +153,17 @@ impl World {
         s.next_number += 1;
         // The range hid-input gives a 16-bit consumer control array of usages 0 to 0xFFF.
         let volume = (description.abs & 1 << ABS_VOLUME != 0).then_some((0, 4095));
+        let mut axes = BTreeMap::new();
+        for code in 0u16..64 {
+            if description.abs & 1 << code != 0 && is_controller_axis(code) {
+                let range = if matches!(code, ABS_Z | ABS_RZ | ABS_GAS | ABS_BRAKE) {
+                    (0, 255)
+                } else {
+                    (-32768, 32767)
+                };
+                axes.insert(code, range);
+            }
+        }
         s.devices.insert(
             n,
             Dev {
@@ -164,6 +179,7 @@ impl World {
                 ungrab_fails: false,
                 grabs: 0,
                 volume,
+                axes,
                 wake: Arc::new(Wake::new()),
             },
         );
@@ -239,6 +255,15 @@ impl World {
     /// The range of the device's ABS_VOLUME, as the kernel has it.
     pub fn set_volume_range(&self, n: u32, min: i32, max: i32) {
         self.lock().devices.get_mut(&n).unwrap().volume = Some((min, max));
+    }
+
+    pub fn set_axis_range(&self, n: u32, code: u16, min: i32, max: i32) {
+        self.lock()
+            .devices
+            .get_mut(&n)
+            .unwrap()
+            .axes
+            .insert(code, (min, max));
     }
 
     /// The kernel's buffer overflowed: what was in it is lost, and the key changes made meanwhile
@@ -408,6 +433,12 @@ pub struct MockKeyboard {
     wake: Arc<Wake>,
 }
 
+pub struct MockController {
+    world: World,
+    n: u32,
+    wake: Arc<Wake>,
+}
+
 pub struct MockVirtual {
     world: World,
     wake: Arc<Wake>,
@@ -416,6 +447,7 @@ pub struct MockVirtual {
 
 impl Devices for MockDevices {
     type Keyboard = MockKeyboard;
+    type Controller = MockController;
     type Virtual = MockVirtual;
 
     fn scan(&mut self) -> io::Result<Vec<Found>> {
@@ -445,6 +477,34 @@ impl Devices for MockDevices {
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
         d.open += 1;
         Ok(MockKeyboard {
+            world: self.0.clone(),
+            n: found.number,
+            wake: d.wake.clone(),
+        })
+    }
+
+    fn scan_controllers(&mut self) -> io::Result<Vec<FoundController>> {
+        let mut s = self.0.lock();
+        s.changed = false;
+        Ok(s.devices
+            .iter()
+            .filter(|(_, d)| !d.gone && is_controller(&d.description))
+            .map(|(n, _)| FoundController {
+                number: *n,
+                node: format!("/dev/input/event{n}"),
+            })
+            .collect())
+    }
+
+    fn open_controller(&mut self, found: &FoundController) -> io::Result<MockController> {
+        let mut s = self.0.lock();
+        let d = s
+            .devices
+            .get_mut(&found.number)
+            .filter(|d| !d.gone && is_controller(&d.description))
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+        d.open += 1;
+        Ok(MockController {
             world: self.0.clone(),
             n: found.number,
             wake: d.wake.clone(),
@@ -578,6 +638,41 @@ impl Drop for MockKeyboard {
         d.open -= 1;
         d.grabbed = false;
         d.queue.clear();
+    }
+}
+
+impl Controller for MockController {
+    fn fd(&self) -> BorrowedFd<'_> {
+        self.wake.ours.as_fd()
+    }
+
+    fn read(&mut self, out: &mut Vec<InputEvent>) -> Result<(), ReadError> {
+        self.wake.drain();
+        let mut s = self.world.lock();
+        let d = s.devices.get_mut(&self.n).unwrap();
+        if d.gone {
+            return Err(ReadError::Gone);
+        }
+        out.extend(d.queue.drain(..));
+        Ok(())
+    }
+
+    fn axis_range(&self, code: u16) -> Option<(i32, i32)> {
+        self.world
+            .lock()
+            .devices
+            .get(&self.n)
+            .and_then(|d| d.axes.get(&code).copied())
+    }
+}
+
+impl Drop for MockController {
+    fn drop(&mut self) {
+        let mut s = self.world.lock();
+        if let Some(d) = s.devices.get_mut(&self.n) {
+            d.open -= 1;
+            d.queue.clear();
+        }
     }
 }
 

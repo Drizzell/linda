@@ -45,11 +45,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::os::fd::BorrowedFd;
 use std::time::{Duration, Instant};
 
-use crate::device::{Devices, Found, GrabError, InputEvent, Keyboard, ReadError, VirtualKeyboard};
+use crate::device::{
+    Controller, Devices, Found, GrabError, InputEvent, Keyboard, ReadError, VirtualKeyboard,
+};
 use crate::keys::{
-    Assessment, CHORD, EV_KEY, EV_SYN, KEY_CAPSLOCK, KEY_CNT, KEY_KP0, KEY_LEFTALT, KEY_RIGHTALT,
-    KEY_SYSRQ, KeySet, LED_COMPOSE, LED_NUML, LEDS, MODIFIERS, READER_MODIFIERS, SYN_DROPPED,
-    SYN_REPORT, is_consumer_control, is_virtual_key, modifies, typeable,
+    Assessment, CHORD, EV_ABS, EV_KEY, EV_SYN, KEY_CAPSLOCK, KEY_CNT, KEY_KP0, KEY_LEFTALT,
+    KEY_RIGHTALT, KEY_SYSRQ, KeySet, LED_COMPOSE, LED_NUML, LEDS, MODIFIERS, READER_MODIFIERS,
+    SYN_DROPPED, SYN_REPORT, axis_deflection_pct, is_consumer_control, is_controller_axis,
+    is_controller_button, is_controller_hat, is_controller_unipolar_axis, is_virtual_key, modifies,
+    typeable,
 };
 use crate::protocol::*;
 
@@ -98,6 +102,7 @@ pub enum Source {
     Watch,
     Virtual,
     Keyboard(u32),
+    Controller(u32),
 }
 
 enum Virt<V> {
@@ -177,6 +182,12 @@ struct Kbd<K> {
     frame: Vec<InputEvent>,
 }
 
+struct Ctrl<C> {
+    c: C,
+    hats: BTreeMap<u16, i32>,
+    axes_active: BTreeSet<u16>,
+}
+
 /// A press or release in line for the virtual keyboard.
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -234,6 +245,8 @@ struct Client {
     typing: Bucket,
     /// It was sent VIRTUAL, which comes once for each client.
     virtual_told: bool,
+    controller_mode: ControllerMode,
+    controller_deadzone: u8,
 }
 
 /// The bucket of TYPED_PER_SECOND and TYPED_BURST: how many typed keys it holds, and since when it
@@ -288,6 +301,11 @@ pub struct Core<D: Devices> {
     devices: D,
     virt: Virt<D::Virtual>,
     keyboards: BTreeMap<u32, Kbd<D::Keyboard>>,
+    /// Controllers opened read-only and never grabbed.
+    controllers: BTreeMap<u32, Ctrl<D::Controller>>,
+    controller_open_failed: BTreeSet<u32>,
+    watching_controllers_active: bool,
+    watching: bool,
     /// The devices a scan has dealt with while capturing: opened, or reported as ignored.
     known: BTreeSet<u32>,
     /// Those that could not be opened, said once in the log.
@@ -367,6 +385,10 @@ impl<D: Devices> Core<D> {
             devices,
             virt: Virt::Absent,
             keyboards: BTreeMap::new(),
+            controllers: BTreeMap::new(),
+            controller_open_failed: BTreeSet::new(),
+            watching_controllers_active: false,
+            watching: false,
             known: BTreeSet::new(),
             open_failed: BTreeSet::new(),
             capturing: false,
@@ -430,7 +452,7 @@ impl<D: Devices> Core<D> {
     /// What the loop should poll besides its sockets.
     pub fn poll_set(&self) -> Vec<(Source, BorrowedFd<'_>)> {
         let mut set = Vec::new();
-        if self.capturing
+        if (self.capturing || self.watching_controllers())
             && let Some(fd) = self.devices.watch_fd()
         {
             set.push((Source::Watch, fd));
@@ -440,6 +462,9 @@ impl<D: Devices> Core<D> {
         }
         for (n, k) in &self.keyboards {
             set.push((Source::Keyboard(*n), k.k.fd()));
+        }
+        for (n, c) in &self.controllers {
+            set.push((Source::Controller(*n), c.c.fd()));
         }
         set
     }
@@ -477,7 +502,7 @@ impl<D: Devices> Core<D> {
         if let Some(e) = self.line.front() {
             at(e.bound());
         }
-        if self.capturing
+        if (self.capturing || self.watching_controllers())
             && let Some(r) = self.rescan_at
         {
             at(r);
@@ -621,6 +646,8 @@ impl<D: Devices> Core<D> {
                     features: features & FEATURES_KNOWN,
                     typing: Bucket::full(now),
                     virtual_told: false,
+                    controller_mode: ControllerMode::Off,
+                    controller_deadzone: 25,
                 });
                 // Numbered afresh, so that the first key's number tells nothing of how many keys
                 // another client had. Nothing is in line: no client, no capture.
@@ -863,8 +890,74 @@ impl<D: Devices> Core<D> {
     }
 
     pub fn watch_ready(&mut self, now: Instant) {
-        if self.devices.watch_drain() && self.capturing {
-            self.rescan(now);
+        if self.devices.watch_drain() {
+            if self.capturing {
+                self.rescan(now);
+            }
+            if self.watching_controllers() {
+                self.rescan_controllers();
+            }
+        }
+        self.settle(now);
+    }
+
+    pub fn controller_ready(&mut self, n: u32, now: Instant) {
+        let mut events = Vec::new();
+        let result = match self.controllers.get_mut(&n) {
+            Some(ctrl) => ctrl.c.read(&mut events),
+            None => return,
+        };
+        if let Some((mode, dz)) = self
+            .client
+            .as_ref()
+            .filter(|_| self.watching_controllers())
+            .map(|c| (c.controller_mode, c.controller_deadzone.max(5)))
+        {
+            let release_dz = dz.saturating_sub(5).min(dz * 3 / 4);
+            let mut trigger_kind: Option<u8> = None;
+            if let Some(ctrl) = self.controllers.get_mut(&n) {
+                for ev in events {
+                    if ev.kind == EV_KEY && is_controller_button(ev.code) {
+                        if ev.value == 1 && mode != ControllerMode::Off {
+                            trigger_kind.get_or_insert(CONTROLLER_KIND_BUTTON);
+                        }
+                    } else if ev.kind == EV_ABS && is_controller_hat(ev.code) {
+                        let new_sig = ev.value.signum();
+                        let old_sig = ctrl.hats.insert(ev.code, new_sig).unwrap_or(0);
+                        if new_sig != 0 && new_sig != old_sig && mode != ControllerMode::Off {
+                            trigger_kind.get_or_insert(CONTROLLER_KIND_BUTTON);
+                        }
+                    } else if ev.kind == EV_ABS
+                        && is_controller_axis(ev.code)
+                        && let Some((min, max)) = ctrl.c.axis_range(ev.code)
+                    {
+                        let unipolar = is_controller_unipolar_axis(ev.code, min);
+                        let pct = axis_deflection_pct(ev.value, min, max, unipolar);
+                        if pct > dz {
+                            if ctrl.axes_active.insert(ev.code)
+                                && mode == ControllerMode::ButtonsAndSticks
+                            {
+                                trigger_kind.get_or_insert(CONTROLLER_KIND_AXIS);
+                            }
+                        } else if pct <= release_dz {
+                            ctrl.axes_active.remove(&ev.code);
+                        }
+                    }
+                }
+            }
+            if let Some(kind) = trigger_kind {
+                self.send_client(ToClient::ControllerInput { kind });
+            }
+        }
+        match result {
+            Ok(()) => {}
+            Err(ReadError::Gone) => {
+                self.controllers.remove(&n);
+            }
+            Err(ReadError::Io(e)) => {
+                log!("reading controller {n} failed, so it is dropped: {e}");
+                self.controllers.remove(&n);
+            }
         }
         self.settle(now);
     }
@@ -916,8 +1009,16 @@ impl<D: Devices> Core<D> {
         for n in due {
             self.try_grab(n, now);
         }
-        if self.capturing && self.rescan_at.is_some_and(|t| now >= t) {
-            self.rescan(now);
+        if (self.capturing || self.watching_controllers())
+            && self.rescan_at.is_some_and(|t| now >= t)
+        {
+            self.rescan_at = Some(now + RESCAN_INTERVAL);
+            if self.capturing {
+                self.rescan(now);
+            }
+            if self.watching_controllers() {
+                self.rescan_controllers();
+            }
         }
         self.advance(now);
         self.settle(now);
@@ -999,6 +1100,15 @@ impl<D: Devices> Core<D> {
                 "LATE_PASS without FEATURE_LATE_PASS".into(),
             ),
             FromClient::LatePass { kept, waiting } => self.late_pass(kept, waiting),
+            FromClient::SetController { .. } if c.features & FEATURE_CONTROLLER == 0 => self
+                .drop_later(
+                    Goodbye::Malformed,
+                    "SET_CONTROLLER without FEATURE_CONTROLLER".into(),
+                ),
+            FromClient::SetController { mode, deadzone } => {
+                c.controller_mode = mode;
+                c.controller_deadzone = deadzone;
+            }
         }
     }
 
@@ -1413,8 +1523,89 @@ impl<D: Devices> Core<D> {
                 self.break_virtual(now);
             }
             self.reconcile(now);
+            self.reconcile_controllers(now);
             if self.drop_pending.is_none() && !self.virtual_broken {
                 return;
+            }
+        }
+    }
+
+    fn watching_controllers(&self) -> bool {
+        !self.asleep
+            && self.client.as_ref().is_some_and(|c| {
+                c.controller_mode != ControllerMode::Off
+                    && self.session_in_front() == Some(c.session.as_str())
+            })
+    }
+
+    fn sync_watch(&mut self, now: Instant) {
+        let want = self.capturing || self.watching_controllers();
+        if want == self.watching {
+            return;
+        }
+        self.watching = want;
+        if want {
+            if let Err(e) = self.devices.watch(true) {
+                log!("cannot watch for input devices coming and going: {e}");
+            }
+            if self.rescan_at.is_none() {
+                self.rescan_at = Some(now + RESCAN_INTERVAL);
+            }
+        } else {
+            if let Err(e) = self.devices.watch(false) {
+                log!("cannot stop watching for input devices: {e}");
+            }
+            self.rescan_at = None;
+        }
+    }
+
+    fn reconcile_controllers(&mut self, now: Instant) {
+        let active = self.watching_controllers();
+        if !active {
+            if self.watching_controllers_active {
+                self.watching_controllers_active = false;
+                self.controllers.clear();
+                self.controller_open_failed.clear();
+            }
+        } else if !self.watching_controllers_active {
+            self.watching_controllers_active = true;
+            self.rescan_controllers();
+        }
+        self.sync_watch(now);
+    }
+
+    fn rescan_controllers(&mut self) {
+        let found = match self.devices.scan_controllers() {
+            Ok(f) => f,
+            Err(e) => {
+                log!("cannot list game controllers: {e}");
+                return;
+            }
+        };
+        let present: BTreeSet<u32> = found.iter().map(|f| f.number).collect();
+        self.controllers.retain(|n, _| present.contains(n));
+        self.controller_open_failed.retain(|n| present.contains(n));
+        for f in found {
+            if self.controllers.contains_key(&f.number) {
+                continue;
+            }
+            match self.devices.open_controller(&f) {
+                Ok(c) => {
+                    self.controller_open_failed.remove(&f.number);
+                    self.controllers.insert(
+                        f.number,
+                        Ctrl {
+                            c,
+                            hats: BTreeMap::new(),
+                            axes_active: BTreeSet::new(),
+                        },
+                    );
+                }
+                Err(e) => {
+                    if self.controller_open_failed.insert(f.number) {
+                        log!("cannot open controller {}: {e}", f.node);
+                    }
+                }
             }
         }
     }
@@ -1496,9 +1687,7 @@ impl<D: Devices> Core<D> {
             self.tell_virtual(VIRTUAL_OLD);
             // What changed while it was in the background was kept from it.
             self.tell_locks();
-            if let Err(e) = self.devices.watch(true) {
-                log!("cannot watch for keyboards coming and going: {e}");
-            }
+            self.sync_watch(now);
             self.rescan(now);
         }
     }
@@ -2419,11 +2608,8 @@ impl<D: Devices> Core<D> {
         self.open_failed.clear();
         if self.capturing {
             self.capturing = false;
-            if let Err(e) = self.devices.watch(false) {
-                log!("cannot stop watching for keyboards: {e}");
-            }
         }
-        self.rescan_at = None;
+        self.sync_watch(now);
         self.unanswered = None;
         log!(
             "let go of every keyboard: {}",
@@ -2546,6 +2732,7 @@ fn name(m: &FromClient) -> &'static str {
         FromClient::Heartbeat { .. } => "HEARTBEAT",
         FromClient::Type { .. } => "TYPE",
         FromClient::LatePass { .. } => "LATE_PASS",
+        FromClient::SetController { .. } => "SET_CONTROLLER",
     }
 }
 

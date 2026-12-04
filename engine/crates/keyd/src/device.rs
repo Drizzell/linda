@@ -28,6 +28,13 @@ pub struct Found {
     pub assessment: Assessment,
 }
 
+/// A game controller found by a scan, watched non-exclusively (never grabbed).
+#[derive(Debug, Clone)]
+pub struct FoundController {
+    pub number: u32,
+    pub node: String,
+}
+
 #[derive(Debug)]
 pub enum ReadError {
     /// The device is gone.
@@ -45,6 +52,7 @@ pub enum GrabError {
 
 pub trait Devices {
     type Keyboard: Keyboard;
+    type Controller: Controller;
     type Virtual: VirtualKeyboard;
 
     /// Every input device of interest there is now: the keyboards with their assessment, and the
@@ -53,6 +61,10 @@ pub trait Devices {
     /// Opens a keyboard a scan found, not grabbed. Fails if it is no longer that device, or no
     /// longer one to take.
     fn open(&mut self, found: &Found) -> io::Result<Self::Keyboard>;
+    /// Every game controller on the seat there is now.
+    fn scan_controllers(&mut self) -> io::Result<Vec<FoundController>>;
+    /// Opens a controller read-only and non-exclusively (never grabbed).
+    fn open_controller(&mut self, found: &FoundController) -> io::Result<Self::Controller>;
     /// Makes the virtual keyboard.
     fn create_virtual(&mut self) -> io::Result<Self::Virtual>;
     /// Starts or stops watching for keyboards that come and go.
@@ -80,6 +92,15 @@ pub trait Keyboard {
     /// The lock lights that are on, as bits of the LED codes.
     fn leds(&self) -> io::Result<u16>;
     fn set_leds(&mut self, leds: u16) -> io::Result<()>;
+}
+
+/// A game controller opened read-only and never grabbed.
+pub trait Controller {
+    fn fd(&self) -> BorrowedFd<'_>;
+    /// Appends every event waiting to `out`, without blocking.
+    fn read(&mut self, out: &mut Vec<InputEvent>) -> Result<(), ReadError>;
+    /// The `(minimum, maximum)` range of analog axis `code`, if queried at open.
+    fn axis_range(&self, code: u16) -> Option<(i32, i32)>;
 }
 
 pub trait VirtualKeyboard {

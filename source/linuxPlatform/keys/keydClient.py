@@ -15,8 +15,20 @@ PROTOCOL_VERSION = 1
 #: The largest message either side sends.
 MAX_MESSAGE = 256
 
-HELLO, START, STOP, VERDICT, HEARTBEAT, TYPE, LATE_PASS = range(0x01, 0x08)
-WELCOME, GOODBYE, KEY, EXPIRED, RELEASED, DEVICE, LOCKS, HEARTBEAT_ECHO, TYPED, VIRTUAL = range(0x81, 0x8B)
+HELLO, START, STOP, VERDICT, HEARTBEAT, TYPE, LATE_PASS, SET_CONTROLLER = range(0x01, 0x09)
+(
+	WELCOME,
+	GOODBYE,
+	KEY,
+	EXPIRED,
+	RELEASED,
+	DEVICE,
+	LOCKS,
+	HEARTBEAT_ECHO,
+	TYPED,
+	VIRTUAL,
+	CONTROLLER_INPUT,
+) = range(0x81, 0x8C)
 
 _HELLO = struct.Struct("<BHI")
 _VERDICT = struct.Struct("<BQB")
@@ -30,14 +42,18 @@ _DEVICE = struct.Struct("<BIBB")
 _LOCKS = struct.Struct("<BH")
 _TYPE = struct.Struct("<BIHBB")
 _LATE_PASS = struct.Struct("<BQQ")
+_SET_CONTROLLER = struct.Struct("<BBB")
 _TYPED = struct.Struct("<BIQB")
 _VIRTUAL = struct.Struct("<BB")
+_CONTROLLER_INPUT = struct.Struct("<BB")
 
 KEY_RELEASE, KEY_PRESS, KEY_REPEAT = 0, 1, 2
 #: HELLO's and WELCOME's features: TYPE and TYPED; VERDICT may hold a press for longer, up to
-#: VERDICT_WAIT_TIMEOUT; LATE_PASS; VIRTUAL. The helper grants all four, and each one's messages are
-#: malformed until WELCOME grants it.
-FEATURE_TYPING, FEATURE_WAIT, FEATURE_LATE_PASS, FEATURE_VIRTUAL_SEEN = 1, 2, 4, 8
+#: VERDICT_WAIT_TIMEOUT; LATE_PASS; VIRTUAL; SET_CONTROLLER and CONTROLLER_INPUT. The helper grants
+#: all five, and each one's messages are malformed until WELCOME grants it.
+FEATURE_TYPING, FEATURE_WAIT, FEATURE_LATE_PASS, FEATURE_VIRTUAL_SEEN, FEATURE_CONTROLLER = 1, 2, 4, 8, 16
+CONTROLLER_OFF, CONTROLLER_BUTTONS, CONTROLLER_BUTTONS_AND_STICKS = 0, 1, 2
+CONTROLLER_KIND_BUTTON, CONTROLLER_KIND_AXIS = 1, 2
 #: The value of VERDICT that holds a press longer, with FEATURE_WAIT.
 VERDICT_WAIT = 2
 #: Seconds from the helper's reading of a press held by VERDICT_WAIT after which it passes the key on;
@@ -197,7 +213,24 @@ class Virtual:
 	status: int
 
 
-Message = Welcome | Goodbye | Key | Expired | Released | Device | Locks | HeartbeatEcho | Typed | Virtual
+@dataclass(frozen=True)
+class ControllerInput:
+	kind: int
+
+
+Message = (
+	Welcome
+	| Goodbye
+	| Key
+	| Expired
+	| Released
+	| Device
+	| Locks
+	| HeartbeatEcho
+	| Typed
+	| Virtual
+	| ControllerInput
+)
 
 
 class Malformed(ValueError):
@@ -262,6 +295,8 @@ def decode(data: bytes) -> Message | None:
 		return Typed(tag, seq, outcome)
 	if kind == VIRTUAL:
 		return Virtual(_fixed(_VIRTUAL, data, "VIRTUAL")[1])
+	if kind == CONTROLLER_INPUT:
+		return ControllerInput(_fixed(_CONTROLLER_INPUT, data, "CONTROLLER_INPUT")[1])
 	return None
 
 
@@ -301,6 +336,12 @@ def latePass(kept: int, before: int) -> bytes:
 	"""LATE_PASS, once WELCOME has granted FEATURE_LATE_PASS: the kept press numbered kept goes out
 	just ahead of the waiting press numbered before."""
 	return _LATE_PASS.pack(LATE_PASS, kept, before)
+
+
+def setController(mode: int, deadzone: int = 25) -> bytes:
+	"""SET_CONTROLLER, once WELCOME has granted FEATURE_CONTROLLER: configure game controller
+	speech interruption mode (CONTROLLER_*) and analog stick dead zone percentage (0 to 95)."""
+	return _SET_CONTROLLER.pack(SET_CONTROLLER, mode, deadzone)
 
 
 def connect(path: str, timeout: float, features: int = FEATURE_WAIT) -> tuple[socket.socket, Welcome]:

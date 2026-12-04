@@ -347,6 +347,7 @@ impl<D: Devices> Server<D> {
             Ready::Core(Source::Watch) => self.core.watch_ready(now),
             Ready::Core(Source::Virtual) => self.core.virtual_ready(now),
             Ready::Core(Source::Keyboard(n)) => self.core.keyboard_ready(n, now),
+            Ready::Core(Source::Controller(n)) => self.core.controller_ready(n, now),
             Ready::Conn(id) => {
                 if flags.contains(PollFlags::OUT) {
                     self.flush(id, now);

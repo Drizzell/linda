@@ -26,6 +26,14 @@ pub const REL_HWHEEL_HI_RES: u16 = 0x0c;
 
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
+pub const ABS_Z: u16 = 0x02;
+pub const ABS_RX: u16 = 0x03;
+pub const ABS_RY: u16 = 0x04;
+pub const ABS_RZ: u16 = 0x05;
+pub const ABS_GAS: u16 = 0x09;
+pub const ABS_BRAKE: u16 = 0x0a;
+pub const ABS_HAT0X: u16 = 0x10;
+pub const ABS_HAT3Y: u16 = 0x17;
 pub const ABS_VOLUME: u16 = 0x20;
 pub const ABS_MT_POSITION_X: u16 = 0x35;
 pub const ABS_MT_POSITION_Y: u16 = 0x36;
@@ -53,7 +61,15 @@ pub const KEY_CNT: usize = KEY_MAX as usize + 1;
 pub const BTN_0: u16 = 0x100;
 pub const BTN_1: u16 = 0x101;
 pub const BTN_LEFT: u16 = 0x110;
+pub const BTN_JOYSTICK: u16 = 0x120;
+pub const BTN_DEAD: u16 = 0x12f;
+pub const BTN_GAMEPAD: u16 = 0x130;
+pub const BTN_THUMBR: u16 = 0x13e;
 pub const BTN_TOUCH: u16 = 0x14a;
+pub const BTN_DPAD_UP: u16 = 0x220;
+pub const BTN_DPAD_RIGHT: u16 = 0x223;
+pub const BTN_TRIGGER_HAPPY1: u16 = 0x2c0;
+pub const BTN_TRIGGER_HAPPY40: u16 = 0x2e7;
 
 pub const LED_NUML: u16 = 0;
 pub const LED_CAPSL: u16 = 1;
@@ -329,6 +345,65 @@ pub fn assess(d: &Description) -> Assessment {
         return Assessment::Ignored(Ignored::Buttons);
     }
     Assessment::Keyboard
+}
+
+/// Whether `code` is a gamepad, joystick, D-pad, or extra controller button.
+pub fn is_controller_button(code: u16) -> bool {
+    matches!(
+        code,
+        BTN_JOYSTICK..=BTN_DEAD
+            | BTN_GAMEPAD..=BTN_THUMBR
+            | BTN_DPAD_UP..=BTN_DPAD_RIGHT
+            | BTN_TRIGGER_HAPPY1..=BTN_TRIGGER_HAPPY40
+    )
+}
+
+/// Whether `code` is a D-pad hat absolute axis.
+pub fn is_controller_hat(code: u16) -> bool {
+    matches!(code, ABS_HAT0X..=ABS_HAT3Y)
+}
+
+/// Whether `code` is a controller analog stick or trigger axis.
+pub fn is_controller_axis(code: u16) -> bool {
+    matches!(
+        code,
+        ABS_X | ABS_Y | ABS_Z | ABS_RX | ABS_RY | ABS_RZ | ABS_GAS | ABS_BRAKE
+    )
+}
+
+/// Whether a device is a game controller on `seat0` to watch non-exclusively (never grabbed).
+/// Full keyboards, pointers without gamepad/joystick/dpad buttons, and IMU-only nodes without
+/// buttons are left out; virtual controllers such as Steam Input / handheld daemons are kept.
+pub fn is_controller(d: &Description) -> bool {
+    if d.ours || d.seat.as_deref().is_some_and(|s| s != "seat0") {
+        return false;
+    }
+    if d.types & (1 << EV_KEY) == 0 || KEYBOARD_KEYS.clone().all(|c| d.keys.contains(c)) {
+        return false;
+    }
+    (BTN_GAMEPAD..=BTN_THUMBR).any(|c| d.keys.contains(c))
+        || (BTN_JOYSTICK..=BTN_DEAD).any(|c| d.keys.contains(c))
+        || (BTN_DPAD_UP..=BTN_DPAD_RIGHT).any(|c| d.keys.contains(c))
+}
+
+/// Whether an analog axis rests at `min` rather than center (unipolar triggers).
+pub fn is_controller_unipolar_axis(code: u16, min: i32) -> bool {
+    min >= 0 && matches!(code, ABS_Z | ABS_RZ | ABS_GAS | ABS_BRAKE)
+}
+
+/// Percentage deflection `[0, 100]` of an analog axis value within `[min, max]`.
+pub fn axis_deflection_pct(value: i32, min: i32, max: i32, unipolar: bool) -> u8 {
+    if max <= min {
+        return 0;
+    }
+    let (v, lo, hi) = (i64::from(value), i64::from(min), i64::from(max));
+    let v = v.clamp(lo, hi);
+    if unipolar {
+        return (((v - lo) * 100) / (hi - lo)).min(100) as u8;
+    }
+    let center = (lo + hi) / 2;
+    let half = ((hi - lo) / 2).max(1);
+    (((v - center).abs() * 100) / half).min(100) as u8
 }
 
 #[cfg(test)]
@@ -643,5 +718,56 @@ pub mod tests {
         assert!(!s.is_empty());
         s.remove(KEY_MAX);
         assert!(s.is_empty());
+    }
+
+    pub fn gamepad(name: &str) -> Description {
+        let mut d = description(
+            name,
+            &[EV_SYN, EV_KEY, EV_ABS],
+            (BTN_GAMEPAD..=BTN_THUMBR).collect(),
+        );
+        d.abs = 1 << ABS_X
+            | 1 << ABS_Y
+            | 1 << ABS_Z
+            | 1 << ABS_RX
+            | 1 << ABS_RY
+            | 1 << ABS_RZ
+            | 1 << ABS_HAT0X
+            | 1 << ABS_HAT0X + 1;
+        d
+    }
+
+    #[test]
+    fn controllers_are_distinguished_from_keyboards_mice_and_imu() {
+        let mut steam_pad = gamepad("Microsoft X-Box 360 pad");
+        steam_pad.parentless = true;
+        assert!(is_controller(&gamepad("Xbox Wireless Controller")));
+        assert!(is_controller(&steam_pad));
+        assert!(!is_controller(&keyboard("AT Translated Set 2 keyboard")));
+
+        let imu = description(
+            "Nintendo Switch Pro Controller IMU",
+            &[EV_SYN, EV_ABS],
+            KeySet::new(),
+        );
+        assert!(!is_controller(&imu));
+
+        let mouse = description(
+            "USB mouse",
+            &[EV_SYN, EV_KEY, EV_REL],
+            [BTN_LEFT].into_iter().collect(),
+        );
+        assert!(!is_controller(&mouse));
+
+        let mut other_seat = gamepad("Seat1 pad");
+        other_seat.seat = Some("seat1".into());
+        assert!(!is_controller(&other_seat));
+
+        assert_eq!(axis_deflection_pct(0, -32768, 32767, false), 0);
+        assert_eq!(axis_deflection_pct(16384, -32768, 32767, false), 50);
+        assert_eq!(axis_deflection_pct(-32768, -32768, 32767, false), 100);
+        assert_eq!(axis_deflection_pct(0, 0, 255, true), 0);
+        assert_eq!(axis_deflection_pct(128, 0, 255, true), 50);
+        assert_eq!(axis_deflection_pct(255, 0, 255, true), 100);
     }
 }

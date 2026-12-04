@@ -478,9 +478,12 @@ pub const FEATURE_WAIT: u32 = 2;
 pub const FEATURE_LATE_PASS: u32 = 4;
 /// VIRTUAL: whether the desktop wrote the lights of a new virtual keyboard.
 pub const FEATURE_VIRTUAL_SEEN: u32 = 8;
+/// SET_CONTROLLER and CONTROLLER_INPUT: the helper watches game controllers without grabbing them
+/// and tells the client when a button is pressed or a stick or trigger crosses the dead zone.
+pub const FEATURE_CONTROLLER: u32 = 16;
 /// The features this helper grants.
 pub const FEATURES_KNOWN: u32 =
-    FEATURE_WAIT | FEATURE_TYPING | FEATURE_LATE_PASS | FEATURE_VIRTUAL_SEEN;
+    FEATURE_WAIT | FEATURE_TYPING | FEATURE_LATE_PASS | FEATURE_VIRTUAL_SEEN | FEATURE_CONTROLLER;
 /// How many of the KEYs last sent the helper remembers, with [`FEATURE_LATE_PASS`], to judge a
 /// LATE_PASS by. A client names a press it has just been sent as the second, one still waiting
 /// for its verdict, and as the first a modifier the user is still holding; a thousand KEYs is some
@@ -547,6 +550,12 @@ pub const TYPE_INJECT: u8 = 1;
 /// `<BQQ`, with [`FEATURE_LATE_PASS`]: type, the sequence number of a press the client kept, then
 /// that of the press waiting for its verdict which the kept key goes out just before.
 pub const LATE_PASS: u8 = 0x07;
+/// `<BBB`, with [`FEATURE_CONTROLLER`]: type, mode ([`CONTROLLER_OFF`], [`CONTROLLER_BUTTONS`] or
+/// [`CONTROLLER_BUTTONS_AND_STICKS`]), and stick dead zone in percent (0 to 95).
+pub const SET_CONTROLLER: u8 = 0x08;
+pub const CONTROLLER_OFF: u8 = 0;
+pub const CONTROLLER_BUTTONS: u8 = 1;
+pub const CONTROLLER_BUTTONS_AND_STICKS: u8 = 2;
 
 // The helper's messages.
 /// `<BHIHHHH`: type, version, features granted, then in milliseconds VERDICT_TIMEOUT,
@@ -592,6 +601,11 @@ pub const VIRTUAL: u8 = 0x8A;
 pub const VIRTUAL_SEEN: u8 = 1;
 pub const VIRTUAL_UNSEEN: u8 = 2;
 pub const VIRTUAL_OLD: u8 = 3;
+/// `<BB`, with [`FEATURE_CONTROLLER`]: type, and [`CONTROLLER_KIND_BUTTON`] or
+/// [`CONTROLLER_KIND_AXIS`].
+pub const CONTROLLER_INPUT: u8 = 0x8B;
+pub const CONTROLLER_KIND_BUTTON: u8 = 1;
+pub const CONTROLLER_KIND_AXIS: u8 = 2;
 
 /// Why the helper let go of every keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -715,6 +729,23 @@ pub enum FromClient {
         kept: u64,
         waiting: u64,
     },
+    /// SET_CONTROLLER, once [`FEATURE_CONTROLLER`] is granted.
+    SetController {
+        mode: ControllerMode,
+        deadzone: u8,
+    },
+}
+
+/// SET_CONTROLLER's mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ControllerMode {
+    /// [`CONTROLLER_OFF`].
+    Off = CONTROLLER_OFF,
+    /// [`CONTROLLER_BUTTONS`].
+    Buttons = CONTROLLER_BUTTONS,
+    /// [`CONTROLLER_BUTTONS_AND_STICKS`].
+    ButtonsAndSticks = CONTROLLER_BUTTONS_AND_STICKS,
 }
 
 /// TYPE's mode.
@@ -779,6 +810,10 @@ pub enum ToClient {
     /// With [`FEATURE_VIRTUAL_SEEN`]: one of the VIRTUAL_ values.
     Virtual {
         status: u8,
+    },
+    /// With [`FEATURE_CONTROLLER`]: [`CONTROLLER_KIND_BUTTON`] or [`CONTROLLER_KIND_AXIS`].
+    ControllerInput {
+        kind: u8,
     },
 }
 
@@ -884,6 +919,10 @@ impl ToClient {
                 b.push(VIRTUAL);
                 b.push(*status);
             }
+            ToClient::ControllerInput { kind } => {
+                b.push(CONTROLLER_INPUT);
+                b.push(*kind);
+            }
         }
         b
     }
@@ -966,6 +1005,14 @@ impl ToClient {
                 }
                 ToClient::Virtual { status }
             }
+            CONTROLLER_INPUT => {
+                r.fixed("CONTROLLER_INPUT", 2)?;
+                let kind = r.u8();
+                if !matches!(kind, CONTROLLER_KIND_BUTTON | CONTROLLER_KIND_AXIS) {
+                    return Err(Malformed(format!("unknown CONTROLLER_INPUT kind {kind}")));
+                }
+                ToClient::ControllerInput { kind }
+            }
             t => return Err(Malformed(format!("unknown message type {t:#04x}"))),
         };
         Ok(message)
@@ -1017,6 +1064,11 @@ impl FromClient {
                 b.extend_from_slice(&kept.to_le_bytes());
                 b.extend_from_slice(&waiting.to_le_bytes());
             }
+            FromClient::SetController { mode, deadzone } => {
+                b.push(SET_CONTROLLER);
+                b.push(*mode as u8);
+                b.push(*deadzone);
+            }
         }
         b
     }
@@ -1034,8 +1086,33 @@ impl FromClient {
                     waiting: r.u64(),
                 })
             }
+            Some(&SET_CONTROLLER) if features & FEATURE_CONTROLLER != 0 => {
+                FromClient::decode_set_controller(m)
+            }
             _ => FromClient::decode(m),
         }
+    }
+
+    fn decode_set_controller(m: &[u8]) -> Result<FromClient, Malformed> {
+        let mut r = Reader::new(m)?;
+        r.fixed("SET_CONTROLLER", 3)?;
+        let mode = match r.u8() {
+            CONTROLLER_OFF => ControllerMode::Off,
+            CONTROLLER_BUTTONS => ControllerMode::Buttons,
+            CONTROLLER_BUTTONS_AND_STICKS => ControllerMode::ButtonsAndSticks,
+            m => {
+                return Err(Malformed(format!(
+                    "SET_CONTROLLER in mode {m}, not 0, 1 or 2"
+                )));
+            }
+        };
+        let deadzone = r.u8();
+        if deadzone > 95 {
+            return Err(Malformed(format!(
+                "SET_CONTROLLER dead zone {deadzone} > 95"
+            )));
+        }
+        Ok(FromClient::SetController { mode, deadzone })
     }
 
     fn decode_type(m: &[u8]) -> Result<FromClient, Malformed> {
@@ -1265,6 +1342,9 @@ mod tests {
             ToClient::Virtual {
                 status: VIRTUAL_UNSEEN,
             },
+            ToClient::ControllerInput {
+                kind: CONTROLLER_KIND_BUTTON,
+            },
         ]
     }
 
@@ -1309,6 +1389,10 @@ mod tests {
         assert_eq!(size(&all[6]), 3);
         assert_eq!(size(&all[7]), 5);
         assert_eq!(all[8].encode(), vec![VIRTUAL, VIRTUAL_UNSEEN]);
+        assert_eq!(
+            all[9].encode(),
+            vec![CONTROLLER_INPUT, CONTROLLER_KIND_BUTTON]
+        );
         let key = all[2].encode();
         assert_eq!(key[0], KEY);
         assert_eq!(&key[1..9], &[8, 7, 6, 5, 4, 3, 2, 1], "little-endian");
@@ -1395,11 +1479,21 @@ mod tests {
             FEATURE_WAIT,
             FEATURE_LATE_PASS,
             FEATURE_VIRTUAL_SEEN,
+            FEATURE_CONTROLLER,
         ];
         assert!(features.iter().all(|f| f.count_ones() == 1));
-        assert_eq!(features.iter().fold(0, |all, f| all | f), 0b1111);
-        assert_eq!(FEATURES_KNOWN, 0b1111);
-        let client = [HELLO, START, STOP, VERDICT, HEARTBEAT, TYPE, LATE_PASS];
+        assert_eq!(features.iter().fold(0, |all, f| all | f), 0b1_1111);
+        assert_eq!(FEATURES_KNOWN, 0b1_1111);
+        let client = [
+            HELLO,
+            START,
+            STOP,
+            VERDICT,
+            HEARTBEAT,
+            TYPE,
+            LATE_PASS,
+            SET_CONTROLLER,
+        ];
         let helper = [
             WELCOME,
             GOODBYE,
@@ -1411,6 +1505,7 @@ mod tests {
             HEARTBEAT_ECHO,
             TYPED,
             VIRTUAL,
+            CONTROLLER_INPUT,
         ];
         assert!(client.iter().all(|t| *t < 0x80) && helper.iter().all(|t| *t >= 0x80));
         let mut all: Vec<u8> = client.iter().chain(&helper).copied().collect();
@@ -1441,7 +1536,11 @@ mod tests {
             uid: 1000,
             gid: 100,
         };
-        let every = FEATURE_TYPING | FEATURE_WAIT | FEATURE_LATE_PASS | FEATURE_VIRTUAL_SEEN;
+        let every = FEATURE_TYPING
+            | FEATURE_WAIT
+            | FEATURE_LATE_PASS
+            | FEATURE_VIRTUAL_SEEN
+            | FEATURE_CONTROLLER;
         let [typed, late] = planned_client_messages();
         for (m, asked, dropped_for) in [
             (typed, every, None),
@@ -1619,5 +1718,47 @@ mod tests {
             panic!()
         };
         assert!(name.chars().all(|c| c == 'ą') && !name.is_empty());
+    }
+
+    #[test]
+    fn set_controller_and_controller_input_come_back_as_they_went() {
+        for (mode, deadzone) in [
+            (ControllerMode::Off, 0),
+            (ControllerMode::Buttons, 25),
+            (ControllerMode::ButtonsAndSticks, 95),
+        ] {
+            let m = FromClient::SetController { mode, deadzone };
+            let b = m.encode();
+            assert_eq!(b, vec![SET_CONTROLLER, mode as u8, deadzone]);
+            assert_eq!(FromClient::decode_granted(&b, FEATURE_CONTROLLER), Ok(m));
+            let e = FromClient::decode_granted(&b, FEATURE_WAIT).unwrap_err();
+            assert!(e.0.contains("unknown message type 0x08"), "{e}");
+        }
+        for broken in [
+            &[SET_CONTROLLER][..],
+            &[SET_CONTROLLER, 1],
+            &[SET_CONTROLLER, 1, 25, 0],
+            &[SET_CONTROLLER, 3, 25],
+            &[SET_CONTROLLER, 1, 96],
+        ] {
+            assert!(
+                FromClient::decode_granted(broken, FEATURE_CONTROLLER).is_err(),
+                "{broken:?}"
+            );
+        }
+        for kind in [CONTROLLER_KIND_BUTTON, CONTROLLER_KIND_AXIS] {
+            let m = ToClient::ControllerInput { kind };
+            let b = m.encode();
+            assert_eq!(b, vec![CONTROLLER_INPUT, kind]);
+            assert_eq!(ToClient::decode(&b), Ok(m));
+        }
+        for broken in [
+            &[CONTROLLER_INPUT][..],
+            &[CONTROLLER_INPUT, 0],
+            &[CONTROLLER_INPUT, 3],
+            &[CONTROLLER_INPUT, 1, 0],
+        ] {
+            assert!(ToClient::decode(broken).is_err(), "{broken:?}");
+        }
     }
 }
