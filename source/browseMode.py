@@ -40,6 +40,7 @@ import braille
 import vision
 import speech
 from speech import sayAll
+from speech.commands import _CancellableSpeechCommand
 import treeInterceptorHandler
 import api
 import gui.guiHelper
@@ -81,6 +82,24 @@ def _sayCannotClick() -> None:
 	# Translators: Said on Linux when activating an element in browse mode needs a click, which NVDA
 	# cannot make in this session, as in a Wayland session, where it has no pointer.
 	ui.message(_("NVDA cannot click here"))
+
+
+class _WhileFocusStaysCommand(_CancellableSpeechCommand):
+	"""Cancels the line a document reads as it takes the focus once the focus has moved on from the
+	object it came with. A page that takes away its focused element, as an in-page dialog does as it
+	closes, leaves the focus on the document for a moment before it focuses something else; the line
+	the reader was left on before the dialog opened would otherwise be heard after the page had moved
+	on, as speech for a focus that has moved on is not."""
+
+	def __init__(self, obj):
+		self._obj = obj
+		super().__init__()
+
+	def _checkIfValid(self) -> bool:
+		return api.getFocusObject() == self._obj
+
+	def _getDevInfo(self) -> str:
+		return f"focus still on {self._obj}: {self._checkIfValid()}"
 
 
 def mergeQuickNavItemIterators(iterators, direction="next"):
@@ -1952,7 +1971,12 @@ class BrowseModeDocumentTreeInterceptor(
 					speech.speakPreselectedText(info.text)
 				else:
 					info.expand(textInfos.UNIT_LINE)
-					speech.speakTextInfo(info, reason=OutputReason.CARET, unit=textInfos.UNIT_LINE)
+					speech.speakTextInfo(
+						info,
+						reason=OutputReason.CARET,
+						unit=textInfos.UNIT_LINE,
+						_prefixSpeechCommand=_WhileFocusStaysCommand(api.getFocusObject()),
+					)
 
 		reportPassThrough(self)
 		braille.handler.handleGainFocus(self)
