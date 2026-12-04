@@ -19,11 +19,12 @@ static const wchar_t *g_svc_explicit_ep = NULL;
  * SPI_GETSCREENREADER detect Linda while it is running (issue #107). */
 static const wchar_t k_sentinel_class[] = L"wxWindowClassNR";
 static const wchar_t k_sentinel_title[] = L"NVDA";
-static const wchar_t k_sentinel_mutex[] = L"Local\\LindaNvdaSentinelWindow";
+static const wchar_t k_sentinel_mutex_prefix[] = L"Local\\LindaNvdaSentinelWindow";
 
 #define WM_SENTINEL_SYNC (WM_APP + 1)
 #define WM_SENTINEL_STOP (WM_APP + 2)
 #define SENTINEL_POLL_MS 500u
+#define SENTINEL_MAX_HANDOFFS 5u
 
 typedef struct {
 	HWND hwnd;
@@ -54,9 +55,8 @@ static LRESULT CALLBACK sentinel_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 	return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static bool is_on_interactive_desktop(void) {
+static bool is_on_winsta0(void) {
 	wchar_t ws_name[128] = L"";
-	wchar_t desk_name[128] = L"";
 	DWORD needed = 0;
 	HWINSTA cur_ws = GetProcessWindowStation();
 	if (!cur_ws ||
@@ -64,7 +64,15 @@ static bool is_on_interactive_desktop(void) {
 	    _wcsicmp(ws_name, L"WinSta0") != 0) {
 		return false;
 	}
-	needed = 0;
+	return true;
+}
+
+static bool is_on_interactive_desktop(void) {
+	if (!is_on_winsta0()) {
+		return false;
+	}
+	wchar_t desk_name[128] = L"";
+	DWORD needed = 0;
 	HDESK cur_desk = GetThreadDesktop(GetCurrentThreadId());
 	if (!cur_desk ||
 	    !GetUserObjectInformationW(cur_desk, UOI_NAME, desk_name, sizeof(desk_name), &needed) ||
@@ -72,6 +80,78 @@ static bool is_on_interactive_desktop(void) {
 		return false;
 	}
 	return true;
+}
+
+/* Key the sentinel mutex by the current desktop's root HWND so two sentinels on the same desktop
+ * deduplicate cleanly while a sentinel launched on another desktop or Wine session (e.g. Proton's
+ * game desktop vs an earlier services.exe desktop) is never blocked from creating its own window. */
+static HANDLE acquire_desktop_sentinel_mutex(void) {
+	HWND desk_hwnd = GetDesktopWindow();
+	wchar_t desk_name[64] = L"Default";
+	DWORD needed = 0;
+	HDESK cur_desk = GetThreadDesktop(GetCurrentThreadId());
+	if (cur_desk) {
+		GetUserObjectInformationW(cur_desk, UOI_NAME, desk_name, sizeof(desk_name), &needed);
+		desk_name[63] = L'\0';
+	}
+	for (wchar_t *p = desk_name; *p; ++p) {
+		if (*p == L'\\' || *p == L'/') {
+			*p = L'_';
+		}
+	}
+	wchar_t mtx_name[160];
+	_snwprintf(
+		mtx_name,
+		160,
+		L"%ls.%ls.%llx",
+		k_sentinel_mutex_prefix,
+		desk_name,
+		(unsigned long long)(uintptr_t)desk_hwnd
+	);
+	mtx_name[159] = L'\0';
+	HANDLE mtx = CreateMutexW(NULL, FALSE, mtx_name);
+	if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
+		CloseHandle(mtx);
+		return NULL;
+	}
+	return mtx;
+}
+
+static BOOL CALLBACK enum_find_sentinel_cb(HWND hwnd, LPARAM lp) {
+	wchar_t cls[64] = L"";
+	wchar_t title[64] = L"";
+	if (GetClassNameW(hwnd, cls, 64) > 0 && wcscmp(cls, k_sentinel_class) == 0 &&
+	    GetWindowTextW(hwnd, title, 64) > 0 && wcscmp(title, k_sentinel_title) == 0) {
+		*(bool *)lp = true;
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static bool desktop_has_sentinel_window(HDESK desk) {
+	if (!desk) {
+		return false;
+	}
+	bool found = false;
+	EnumDesktopWindows(desk, enum_find_sentinel_cb, (LPARAM)&found);
+	return found;
+}
+
+/* True when WinSta0\Default currently has no visible wxWindowClassNR/"NVDA" sentinel window
+ * (for example, because explorer.exe exited and a new explorer.exe recreated Default's desktop
+ * window after our sentinel window was created). */
+static bool default_desktop_lacks_sentinel(void) {
+	HDESK own_desk = GetThreadDesktop(GetCurrentThreadId());
+	if (own_desk && !desktop_has_sentinel_window(own_desk)) {
+		return true;
+	}
+	HDESK cur_default = OpenDesktopW(L"Default", 0, FALSE, DESKTOP_ENUMERATE | DESKTOP_READOBJECTS);
+	if (!cur_default) {
+		return FindWindowW(k_sentinel_class, k_sentinel_title) == NULL;
+	}
+	bool has_sentinel = desktop_has_sentinel_window(cur_default);
+	CloseDesktop(cur_default);
+	return !has_sentinel;
 }
 
 static bool ensure_interactive_desktop(void) {
@@ -105,7 +185,7 @@ static bool ensure_interactive_desktop(void) {
 			L"Default",
 			0,
 			FALSE,
-			DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS | DESKTOP_READOBJECTS
+			DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS | DESKTOP_READOBJECTS | DESKTOP_ENUMERATE
 		);
 		if (!desk) {
 			desk = OpenDesktopW(L"Default", 0, FALSE, MAXIMUM_ALLOWED);
@@ -119,7 +199,12 @@ static bool ensure_interactive_desktop(void) {
 	return is_on_interactive_desktop();
 }
 
-static bool spawn_sentinel_child(DWORD parent_pid, HANDLE *out_proc, HANDLE *out_stop_evt) {
+static bool spawn_sentinel_child(
+	DWORD parent_pid,
+	unsigned int handoff,
+	HANDLE *out_proc,
+	HANDLE *out_stop_evt
+) {
 	if (out_proc) {
 		*out_proc = NULL;
 	}
@@ -131,18 +216,28 @@ static bool spawn_sentinel_child(DWORD parent_pid, HANDLE *out_proc, HANDLE *out
 	if (n == 0 || n >= MAX_PATH) {
 		return false;
 	}
-	wchar_t stop_name[128];
-	_snwprintf(stop_name, 128, L"Local\\LindaNvdaSentinelStop.%lu", (unsigned long)parent_pid);
-	stop_name[127] = L'\0';
-	HANDLE stop_evt = CreateEventW(NULL, TRUE, FALSE, stop_name);
-	if (!stop_evt) {
-		return false;
+	HANDLE stop_evt = NULL;
+	if (parent_pid != 0 && out_stop_evt != NULL) {
+		wchar_t stop_name[128];
+		_snwprintf(stop_name, 128, L"Local\\LindaNvdaSentinelStop.%lu", (unsigned long)parent_pid);
+		stop_name[127] = L'\0';
+		stop_evt = CreateEventW(NULL, TRUE, FALSE, stop_name);
+		if (!stop_evt) {
+			return false;
+		}
+		ResetEvent(stop_evt);
 	}
-	ResetEvent(stop_evt);
 
-	wchar_t cmd[MAX_PATH + 64];
-	_snwprintf(cmd, MAX_PATH + 64, L"\"%ls\" --sentinel --parent-pid %lu", exe_path, (unsigned long)parent_pid);
-	cmd[MAX_PATH + 63] = L'\0';
+	wchar_t cmd[MAX_PATH + 96];
+	_snwprintf(
+		cmd,
+		MAX_PATH + 96,
+		L"\"%ls\" --sentinel --parent-pid %lu --handoff %u",
+		exe_path,
+		(unsigned long)parent_pid,
+		handoff
+	);
+	cmd[MAX_PATH + 95] = L'\0';
 
 	wchar_t desktop[] = L"WinSta0\\Default";
 	STARTUPINFOW si;
@@ -152,7 +247,9 @@ static bool spawn_sentinel_child(DWORD parent_pid, HANDLE *out_proc, HANDLE *out
 	si.cb = sizeof(si);
 	si.lpDesktop = desktop;
 	if (!CreateProcessW(exe_path, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-		CloseHandle(stop_evt);
+		if (stop_evt) {
+			CloseHandle(stop_evt);
+		}
 		return false;
 	}
 	CloseHandle(pi.hThread);
@@ -163,15 +260,20 @@ static bool spawn_sentinel_child(DWORD parent_pid, HANDLE *out_proc, HANDLE *out
 	}
 	if (out_stop_evt) {
 		*out_stop_evt = stop_evt;
-	} else {
+	} else if (stop_evt) {
 		CloseHandle(stop_evt);
 	}
 	return true;
 }
 
 static void sentinel_apply(sentinel_state_t *st, bool host_alive) {
-	if (st->hwnd && !IsWindow(st->hwnd)) {
-		st->hwnd = NULL;
+	if (st->hwnd) {
+		HDESK cur_desk = GetThreadDesktop(GetCurrentThreadId());
+		if (!IsWindow(st->hwnd) || FindWindowW(k_sentinel_class, k_sentinel_title) == NULL ||
+		    (cur_desk && !desktop_has_sentinel_window(cur_desk))) {
+			DestroyWindow(st->hwnd);
+			st->hwnd = NULL;
+		}
 	}
 	if (host_alive) {
 		if (!st->hwnd && st->class_registered &&
@@ -235,19 +337,19 @@ static void sentinel_sync(sentinel_state_t *st) {
 }
 
 static DWORD WINAPI sentinel_thread_proc(LPVOID param) {
-	(void)param;
+	bool switch_to_default = (param != NULL);
 	/* Switch to WinSta0\Default BEFORE touching the thread's user32 message queue, because
-	 * SetThreadDesktop fails with ERROR_BUSY once PeekMessageW has created a queue. */
-	if (!ensure_interactive_desktop()) {
+	 * SetThreadDesktop fails with ERROR_BUSY once PeekMessageW has created a queue. In --system
+	 * mode (switch_to_default == false), stay on the inherited desktop if already on WinSta0. */
+	if ((switch_to_default || !is_on_winsta0()) && !ensure_interactive_desktop()) {
 		if (g_sentinel_ready_event) {
 			SetEvent(g_sentinel_ready_event);
 		}
 		return 0;
 	}
 
-	HANDLE sentinel_mtx = CreateMutexW(NULL, FALSE, k_sentinel_mutex);
-	if (sentinel_mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
-		CloseHandle(sentinel_mtx);
+	HANDLE sentinel_mtx = acquire_desktop_sentinel_mutex();
+	if (!sentinel_mtx) {
 		if (g_sentinel_ready_event) {
 			SetEvent(g_sentinel_ready_event);
 		}
@@ -303,7 +405,12 @@ static DWORD WINAPI sentinel_thread_proc(LPVOID param) {
 	return 0;
 }
 
-static int run_sentinel_process(DWORD parent_pid, HANDLE existing_sys_exit_event) {
+static int run_sentinel_process(
+	DWORD parent_pid,
+	HANDLE existing_sys_exit_event,
+	bool switch_to_default,
+	unsigned int handoff
+) {
 	FreeConsole();
 	HANDLE own_sys_exit = NULL;
 	HANDLE sys_exit_event = existing_sys_exit_event;
@@ -313,16 +420,18 @@ static int run_sentinel_process(DWORD parent_pid, HANDLE existing_sys_exit_event
 		sys_exit_event = own_sys_exit;
 	}
 
-	if (!ensure_interactive_desktop()) {
+	/* In --sentinel mode (spawned by --service) ensure we are on WinSta0\Default. In --system
+	 * mode (launched alongside the game via PROTON_REMOTE_DEBUG_CMD), stay on the inherited
+	 * desktop if already on WinSta0 so we match the game's exact desktop instance. */
+	if ((switch_to_default || !is_on_winsta0()) && !ensure_interactive_desktop()) {
 		if (own_sys_exit) {
 			CloseHandle(own_sys_exit);
 		}
 		return 1;
 	}
 
-	HANDLE sentinel_mtx = CreateMutexW(NULL, FALSE, k_sentinel_mutex);
-	if (sentinel_mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
-		CloseHandle(sentinel_mtx);
+	HANDLE sentinel_mtx = acquire_desktop_sentinel_mutex();
+	if (!sentinel_mtx) {
 		if (own_sys_exit) {
 			CloseHandle(own_sys_exit);
 		}
@@ -389,6 +498,21 @@ static int run_sentinel_process(DWORD parent_pid, HANDLE existing_sys_exit_event
 		}
 		if (wr == WAIT_TIMEOUT) {
 			sentinel_sync(&st);
+			if (st.spi_applied && handoff < SENTINEL_MAX_HANDOFFS &&
+			    default_desktop_lacks_sentinel()) {
+				/* explorer.exe replaced WinSta0\Default after this sentinel started:
+				 * release our desktop mutex first, then spawn a fresh replacement process
+				 * that connects to the new explorer.exe desktop instance. */
+				sentinel_apply(&st, false);
+				if (sentinel_mtx) {
+					CloseHandle(sentinel_mtx);
+					sentinel_mtx = NULL;
+				}
+				if (spawn_sentinel_child(parent_pid, handoff + 1, NULL, NULL)) {
+					break;
+				}
+				sentinel_mtx = acquire_desktop_sentinel_mutex();
+			}
 			continue;
 		}
 		if (wr == WAIT_OBJECT_0 + n_waits) {
@@ -440,14 +564,16 @@ static int run_sentinel_process(DWORD parent_pid, HANDLE existing_sys_exit_event
 	return 0;
 }
 
-static void sentinel_start(bool wait_initial, bool prefer_child) {
+static void sentinel_start(bool wait_initial, bool prefer_child, bool switch_to_default) {
 	InterlockedExchange(&g_sentinel_stopping, 0);
 	/* In --service mode (or whenever this process is not already on WinSta0\Default), spawn a
 	 * dedicated Wine system helper directly on WinSta0\Default via STARTUPINFOW.lpDesktop so
 	 * FindWindowW(L"wxWindowClassNR", L"NVDA") succeeds even under Proton's services.exe. */
-	if (prefer_child || !is_on_interactive_desktop()) {
+	bool need_child =
+		prefer_child || (switch_to_default ? !is_on_interactive_desktop() : !is_on_winsta0());
+	if (need_child) {
 		if (spawn_sentinel_child(
-				GetCurrentProcessId(), &g_sentinel_child_proc, &g_sentinel_child_stop
+				GetCurrentProcessId(), 0, &g_sentinel_child_proc, &g_sentinel_child_stop
 			)) {
 			return;
 		}
@@ -455,7 +581,14 @@ static void sentinel_start(bool wait_initial, bool prefer_child) {
 
 	g_sentinel_ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
 	DWORD tid = 0;
-	g_sentinel_thread = CreateThread(NULL, 0, sentinel_thread_proc, NULL, 0, &tid);
+	g_sentinel_thread = CreateThread(
+		NULL,
+		0,
+		sentinel_thread_proc,
+		switch_to_default ? (LPVOID)1 : NULL,
+		0,
+		&tid
+	);
 	if (!g_sentinel_thread) {
 		if (g_sentinel_ready_event) {
 			CloseHandle(g_sentinel_ready_event);
@@ -551,7 +684,7 @@ static void WINAPI ncalrpc_service_main(DWORD argc, LPWSTR *argv) {
 		return;
 	}
 	report_service_state(SERVICE_RUNNING, 0, 0);
-	sentinel_start(false, true);
+	sentinel_start(false, true, true);
 	WaitForSingleObject(g_stop_event, INFINITE);
 	sentinel_stop();
 	linda_ctlr_srv_stop(true);
@@ -578,6 +711,7 @@ int wmain(int argc, wchar_t **argv) {
 	bool system_mode = false;
 	bool sentinel_mode = false;
 	DWORD parent_pid = 0;
+	unsigned int handoff = 0;
 	for (int i = 1; i < argc; ++i) {
 		if (wcscmp(argv[i], L"--endpoint") == 0 && i + 1 < argc) {
 			explicit_ep = argv[++i];
@@ -591,11 +725,13 @@ int wmain(int argc, wchar_t **argv) {
 			sentinel_mode = true;
 		} else if (wcscmp(argv[i], L"--parent-pid") == 0 && i + 1 < argc) {
 			parent_pid = (DWORD)wcstoul(argv[++i], NULL, 10);
+		} else if (wcscmp(argv[i], L"--handoff") == 0 && i + 1 < argc) {
+			handoff = (unsigned int)wcstoul(argv[++i], NULL, 10);
 		}
 	}
 
 	if (sentinel_mode) {
-		return run_sentinel_process(parent_pid, NULL);
+		return run_sentinel_process(parent_pid, NULL, true, handoff);
 	}
 
 	if (service_mode) {
@@ -643,9 +779,10 @@ int wmain(int argc, wchar_t **argv) {
 		g_stop_event = NULL;
 		if (system_mode) {
 			/* Another instance (such as a prefix --service process) already holds the
-			 * ncalrpc endpoint. If no interactive-desktop sentinel is running yet, host
-			 * it here on WinSta0\Default as a Wine system process. */
-			int sret = run_sentinel_process(0, sys_exit_event);
+			 * ncalrpc endpoint. Host a sentinel on our inherited desktop (such as Proton's
+			 * game desktop via PROTON_REMOTE_DEBUG_CMD) so games on another desktop or
+			 * Wine session still find wxWindowClassNR/"NVDA". */
+			int sret = run_sentinel_process(0, sys_exit_event, false, 0);
 			if (sys_exit_event) {
 				CloseHandle(sys_exit_event);
 			}
@@ -666,7 +803,7 @@ int wmain(int argc, wchar_t **argv) {
 	}
 
 	/* Start sentinel thread and pre-register with Linda's Wine bridge server before READY. */
-	sentinel_start(true, false);
+	sentinel_start(true, false, !system_mode);
 
 	char *ep_utf8 = NULL;
 	if (!linda_utf16_to_utf8(ep, &ep_utf8, NULL) || !ep_utf8) {

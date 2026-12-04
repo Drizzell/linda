@@ -3113,3 +3113,136 @@ def test_serviceModeExposesSentinelWindowOnInteractiveDesktop(
 			_killWineserver(prefix)
 			desktop.close()
 			nvda.assertClean()
+
+
+def test_sentinelWindowSurvivesExplorerRestartAndSystemHostLaunch(
+	tmp_path: Path,
+	seamlessApps: SeamlessApps,
+) -> None:
+	"""Reproduce Proton's explorer.exe reload sequence (issue #107): when explorer.exe exits and
+	restarts after LindaNcalrpcHost --sentinel created its window, a surviving --sentinel must
+	notice that the new WinSta0\\Default lacks wxWindowClassNR/'NVDA', hand off cleanly to a fresh
+	sentinel on the new explorer.exe desktop, and coexist with linda_ncalrpc_host --system."""
+	prefix = tmp_path / "explorer-restart-pfx"
+	d = tmp_path / "explorer-restart-run"
+	d.mkdir()
+	statusPath = d / "status.json"
+	hooks = _prepareHooksDir(d / "hooks")
+
+	rSetup = _runCli(["--setup-wine", str(prefix), "--json"], env=WINE_ENV_DEFAULTS)
+	assert rSetup.returncode == 0, rSetup.stderr
+
+	wineEnv = {**os.environ, **WINE_ENV_DEFAULTS, "WINEPREFIX": str(prefix)}
+	host64 = prefix / "drive_c" / "Program Files" / "Linda" / "linda_ncalrpc_host64.exe"
+	assert host64.is_file(), host64
+
+	firstProbeOut = d / "first-probe.txt"
+	restartProbeOut = d / "restart-probe.txt"
+	with _desktopSession(d) as desktop:
+		nvda = desktop.startNVDA(
+			SESSION_CONFIG,
+			env={
+				"LINDA_WINE_DISABLE_DISCOVERY": "1",
+				"LINDA_TEST_HOOKS_DIR": str(hooks),
+				"LINDA_SEAMLESS_STATUS": str(statusPath),
+			},
+		)
+		uiProc: subprocess.Popen | None = None
+		gameSentinelProc: subprocess.Popen | None = None
+		try:
+			_waitForBridgeSession(statusPath, minCount=0, timeout=15.0)
+			# 1. Start an interactive app so LindaNcalrpcHost --service exposes wxWindowClassNR/"NVDA".
+			uiProc = subprocess.Popen(
+				["wine", str(seamlessApps.win32_64)],
+				env=wineEnv,
+				stdin=subprocess.DEVNULL,
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.DEVNULL,
+			)
+			deadline = time.monotonic() + 30.0
+			firstSeen = ""
+			while time.monotonic() < deadline:
+				firstProbeOut.unlink(missing_ok=True)
+				subprocess.run(
+					["wine", str(seamlessApps.sentinel_32), str(firstProbeOut)],
+					env=wineEnv,
+					stdin=subprocess.DEVNULL,
+					stdout=subprocess.DEVNULL,
+					stderr=subprocess.DEVNULL,
+					timeout=20.0,
+					check=False,
+				)
+				if firstProbeOut.is_file():
+					firstSeen = firstProbeOut.read_text(encoding="utf-8", errors="replace").strip()
+					if firstSeen == "hwnd=1 sr=1":
+						break
+				time.sleep(0.3)
+			assert firstSeen == "hwnd=1 sr=1", f"Initial sentinel probe saw {firstSeen!r}"
+
+			# 2. Simulate Proton replacing explorer.exe mid-startup while launching --system alongside.
+			_stopProc(uiProc)
+			uiProc = None
+			subprocess.run(
+				["wine", "taskkill", "/f", "/im", "explorer.exe"],
+				env=wineEnv,
+				stdin=subprocess.DEVNULL,
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.DEVNULL,
+				timeout=20.0,
+				check=False,
+			)
+			uiProc = subprocess.Popen(
+				["wine", str(seamlessApps.win32_64)],
+				env=wineEnv,
+				stdin=subprocess.DEVNULL,
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.DEVNULL,
+			)
+			gameSentinelProc = subprocess.Popen(
+				["wine", str(host64), "--system"],
+				env=wineEnv,
+				stdin=subprocess.DEVNULL,
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.DEVNULL,
+			)
+
+			deadline = time.monotonic() + 30.0
+			restartSeen = ""
+			while time.monotonic() < deadline:
+				restartProbeOut.unlink(missing_ok=True)
+				subprocess.run(
+					["wine", str(seamlessApps.sentinel_32), str(restartProbeOut)],
+					env=wineEnv,
+					stdin=subprocess.DEVNULL,
+					stdout=subprocess.DEVNULL,
+					stderr=subprocess.DEVNULL,
+					timeout=20.0,
+					check=False,
+				)
+				if restartProbeOut.is_file():
+					restartSeen = restartProbeOut.read_text(encoding="utf-8", errors="replace").strip()
+					if restartSeen == "hwnd=1 sr=1":
+						break
+				time.sleep(0.3)
+			assert restartSeen == "hwnd=1 sr=1", f"Post-explorer-restart probe saw {restartSeen!r}"
+
+			_stopProc(uiProc)
+			uiProc = None
+			_stopProc(gameSentinelProc)
+			gameSentinelProc = None
+			ws = subprocess.run(
+				["wineserver", "-w"],
+				env=wineEnv,
+				stdin=subprocess.DEVNULL,
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.DEVNULL,
+				timeout=20.0,
+				check=False,
+			)
+			assert ws.returncode == 0, f"wineserver -w hung or failed: rc={ws.returncode}"
+		finally:
+			_stopProc(gameSentinelProc)
+			_stopProc(uiProc)
+			_killWineserver(prefix)
+			desktop.close()
+			nvda.assertClean()
