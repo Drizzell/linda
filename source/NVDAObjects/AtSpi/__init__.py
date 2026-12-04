@@ -65,9 +65,10 @@ _DOCUMENT_RAW_ROLES = frozenset(
 )
 #: Ancestors walked at most when checking whether a table or cell sits inside a document.
 _DOCUMENT_ANCESTOR_LIMIT = 8
-#: Objects visited at most, and how deep, to name an object from the text inside it.
+#: Objects visited at most, and how deep, to name an object from the text inside it. A GTK 4 row that
+#: holds another row, as pwvucontrol's streams do, has its title five levels down.
 DESCENDANT_TEXT_LIMIT = 20
-DESCENDANT_TEXT_DEPTH = 4
+DESCENDANT_TEXT_DEPTH = 6
 #: Objects visited at most to read a desktop notification's text.
 NOTIFICATION_TEXT_LIMIT = 40
 #: Objects visited at most to find a status bar in a window that has no Collection interface.
