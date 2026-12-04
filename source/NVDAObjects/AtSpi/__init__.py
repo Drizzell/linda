@@ -1486,11 +1486,33 @@ class TableRowItem(AtSpi):
 		try:
 			if rowTable is None or rowTable[2] <= 1:
 				return self._cellText(self.node)
-			table, _tableRole, columns = rowTable
+			table, tableRole, columns = rowTable
 			row, column = _client().cellPosition(self.node)
+			if tableRole == "tree" and self.toolkit == QT and column > 0:
+				# A Qt tree that moves its current cell along the row, as TeamTalk's channel list does with
+				# the left and right arrows, focuses that cell: the row would read the same in every column.
+				return self._columnText(table, column)
 			return self._rowText(table, row, column, min(columns, ROW_COLUMN_LIMIT))
 		except NodeGone:
 			return ""
+
+	@staticmethod
+	def _reportColumnHeaders() -> bool:
+		import config
+		from config.configFlags import ReportTableHeaders
+
+		return config.conf["documentFormatting"]["reportTableHeaders"] in (
+			ReportTableHeaders.ROWS_AND_COLUMNS,
+			ReportTableHeaders.COLUMNS,
+		)
+
+	def _columnText(self, table: Node, column: int) -> str:
+		"""The focused cell's text, behind its column's header as _rowText gives it."""
+		text = self._cellText(self.node)
+		header = _client().columnHeader(table, column)
+		if text and header and self._reportColumnHeaders() and text != header:
+			return f"{header}: {text}"
+		return text
 
 	def _cellText(self, cell: Node) -> str:
 		c = _client()
@@ -1508,14 +1530,8 @@ class TableRowItem(AtSpi):
 		text stands in for its column's only when the table gives nothing there, and is added where no
 		column already holds it.
 		"""
-		import config
-		from config.configFlags import ReportTableHeaders
-
 		c = _client()
-		withHeaders = config.conf["documentFormatting"]["reportTableHeaders"] in (
-			ReportTableHeaders.ROWS_AND_COLUMNS,
-			ReportTableHeaders.COLUMNS,
-		)
+		withHeaders = self._reportColumnHeaders()
 		ownText = self._cellText(self.node)
 		cellTexts: list[str] = []
 		for column in range(columns):

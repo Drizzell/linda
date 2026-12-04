@@ -389,3 +389,69 @@ def test_aColumnThatOnlyNamesItselfIsNotRead(tmp_path: Path):
 	# Evolution's attachment and flag columns say their own names on every message.
 	assert v["withHeaders"] == "Seen; From: Lively <hi@lively.fm>; Subject: Get Lucky", v
 	assert v["withoutHeaders"] == "Seen; Lively <hi@lively.fm>; Get Lucky", v
+
+
+QT_TREE_COLUMNS = """
+import NVDAHelper  # noqa: F401
+import config
+import nvwave  # noqa: F401
+import speech  # noqa: F401
+from linuxPlatform.atspi.client import Node
+from NVDAObjects import AtSpi as atspiObjects
+
+TABLE = Node(":1.70", "/tree", None)
+HEADERS = ["1", "2", "3"]
+TEXTS = ["Lobby", "Voice transmission allowed: Yes", "3"]
+
+
+class FakeClient:
+	def cellAt(self, table, row, column):
+		return Node(":1.70", f"/cell{column}", None)
+
+	def cellPosition(self, cell):
+		return 0, int(cell.path.removeprefix("/cell"))
+
+	def columnHeader(self, table, column):
+		return HEADERS[column]
+
+	def name(self, node):
+		return TEXTS[int(node.path.removeprefix("/cell"))]
+
+	def childCount(self, node):
+		return 0
+
+
+atspiObjects._client = lambda: FakeClient()
+
+
+def readCell(column, tableRole, toolkit, reportHeaders):
+	config.conf["documentFormatting"]["reportTableHeaders"] = reportHeaders
+	row = atspiObjects.TableRowItem.__new__(atspiObjects.TableRowItem)
+	row.node = Node(":1.70", f"/cell{column}", None)
+	row._rowTable = (TABLE, tableRole, len(HEADERS))
+	row.toolkit = toolkit
+	return row.name
+
+
+COLS = config.configFlags.ReportTableHeaders.COLUMNS
+OFF = config.configFlags.ReportTableHeaders.OFF
+
+result = {
+	"qtCol0": readCell(0, "tree", atspiObjects.QT, COLS),
+	"qtCol1WithHeader": readCell(1, "tree", atspiObjects.QT, COLS),
+	"qtCol1NoHeader": readCell(1, "tree", atspiObjects.QT, OFF),
+	"qtColSelfNamed": readCell(2, "tree", atspiObjects.QT, COLS),
+	"gtkCol1": readCell(1, "tree table", "gtk", COLS),
+}
+"""
+
+
+def test_qtTreeWithCellNavigationSpeaksFocusedColumnAfterFirst(tmp_path: Path):
+	done = harness.runChild(tmp_path, QT_TREE_COLUMNS, timeout=30)
+	done.assertClean()
+	v = done.value
+	assert v["qtCol0"] == "Lobby; 2: Voice transmission allowed: Yes", v
+	assert v["qtCol1WithHeader"] == "2: Voice transmission allowed: Yes", v
+	assert v["qtCol1NoHeader"] == "Voice transmission allowed: Yes", v
+	assert v["qtColSelfNamed"] == "3", v
+	assert v["gtkCol1"] == "Lobby; 2: Voice transmission allowed: Yes", v
