@@ -46,7 +46,7 @@ from Xlib import X, display, error
 from Xlib.ext import xtest
 from Xlib.protocol import rq
 
-from . import CaptureMode, GestureKey, KeyEvent, keydClient, keyMap, x11
+from . import CAPTURE_MODES, CaptureMode, GestureKey, KeyEvent, keydClient, keyMap, x11
 from .keydClient import KEY_PRESS, KEY_RELEASE, KEY_REPEAT, LOCK_CAPS, LOCK_NUM, LOCK_SCROLL
 
 if TYPE_CHECKING:
@@ -516,7 +516,7 @@ class KernelKeySource:
 		self._consumed = (0, False)
 		self._held = False
 		self._gestureKeys: dict[str, frozenset[GestureKey]] = {"browse": frozenset(), "focus": frozenset()}
-		#: Mode: key code: the modifier masks it is captured with; both modes or none.
+		#: Mode: key code: the modifier masks it is captured with; every mode or none.
 		self._modeSets: dict[str, dict[int, set[int]]] = {}
 		#: The keys bound to NVDA's scripts in every program, and their key codes: the modifier masks they
 		#: are captured with, as x11.boundSet has them.
@@ -1251,8 +1251,8 @@ class KernelKeySource:
 			if self._query is None:
 				return
 			self._modeSets = {
-				mode: x11.captureSet(self._query, mode, self._gestureKeys[mode])
-				for mode in ("browse", "focus")
+				mode: x11.captureSet(self._query, mode, self._gestureKeys.get(mode, frozenset()))
+				for mode in CAPTURE_MODES
 			}
 			self._boundSet = x11.boundSet(self._query, self._boundKeys)
 
@@ -1975,7 +1975,8 @@ class KernelKeySource:
 		if not modeSets:
 			self._makeModeSets()
 			modeSets = self._modeSets
-		for masks in (modeSets.get("browse", {}).get(keycode), modeSets.get("focus", {}).get(keycode)):
+		for modeSet in modeSets.values():
+			masks = modeSet.get(keycode)
 			if masks is not None and effective & ~LOCK_MODS in masks:
 				return True
 		return False
@@ -2000,7 +2001,7 @@ class KernelKeySource:
 		Alt+Tab before the environment does, which then has no window for the document's keys, or the one
 		left behind."""
 		return (
-			capture.mode in ("browse", "focus")
+			capture.mode in CAPTURE_MODES
 			and not self._isBound(keycode, effective)
 			and bool(capture.processID)
 			and self._inCaptureSets(keycode, effective)

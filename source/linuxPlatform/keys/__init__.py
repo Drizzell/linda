@@ -36,8 +36,11 @@ TEST_VIRTUAL_KEYBOARD_VARIABLE = "LINDA_TEST_KEYD_VIRTUAL"
 #: The scan code Windows' hook gives the left Control it reports with AltGr, before right Alt.
 ALTGR_CONTROL_SCAN = 0x21D
 
-#: Which keys are captured: none beyond the NVDA keys, Escape alone for focus mode, or browse mode's.
-CaptureMode = Literal["off", "focus", "browse"]
+#: Which keys are captured: none beyond the NVDA keys, Escape alone for focus mode, browse mode's, or
+#: the keys that type characters, for first-letter navigation in a list or tree whose item has the focus.
+CaptureMode = Literal["off", "focus", "browse", "list"]
+#: The modes that capture keys, in the order their keys are grabbed in.
+CAPTURE_MODES: tuple[CaptureMode, ...] = ("browse", "focus", "list")
 
 
 @dataclass(frozen=True)

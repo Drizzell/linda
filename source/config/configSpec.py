@@ -585,6 +585,9 @@ confspec["keyboard"]["controllerSpeechInterrupt"] = (
 	'option("off", "buttons", "buttonsAndSticks", default="off")'
 )
 confspec["keyboard"]["controllerDeadZone"] = "integer(5, 90, default=25)"
+# Whether a letter typed on an item of a list or tree moves to the next item it begins, as in a Windows
+# list view, rather than reaching the application: see NVDAObjects.AtSpi.typeAhead.
+confspec["keyboard"]["firstLetterNavigation"] = "boolean(default=true)"
 # Swap line (Up/Down) and paragraph (Ctrl+Up/Down) navigation in browse mode / CursorManager.
 confspec["documentNavigation"]["swapLineAndParagraphNavigation"] = "boolean(default=false)"
 # Sound themes and per-sound overrides; see linuxPlatform.soundThemes.

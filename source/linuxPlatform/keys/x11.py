@@ -51,7 +51,7 @@ from Xlib import X, display, error
 from Xlib.ext import res, xinput, xtest
 from Xlib.protocol import rq
 
-from . import ALTGR_CONTROL_SCAN, CaptureMode, GestureKey, KeyEvent, keyMap
+from . import ALTGR_CONTROL_SCAN, CAPTURE_MODES, CaptureMode, GestureKey, KeyEvent, keyMap
 
 XKB_EXTENSION = "XKEYBOARD"
 #: XkbUseCoreKbd: the keyboard the core protocol uses, the master keyboard.
@@ -579,8 +579,12 @@ while True:
 def captureSet(
 	translator: keyMap.Translator, mode: CaptureMode, gestureKeys: frozenset[GestureKey]
 ) -> dict[int, set[int]]:
-	"""Key code: the modifier masks, without the locks, it is captured with in mode, browse or focus,
-	in the layout translator has: the mode's own keys, and gestureKeys, those bound in it."""
+	"""Key code: the modifier masks, without the locks, it is captured with in mode, browse, focus or
+	list, in the layout translator has: the mode's own keys, and gestureKeys, those bound in it.
+
+	List mode takes the keys that type characters alone, as a Windows list view searches by them: not
+	Space, which selects there, nor any key with Control or Alt, which are the application's shortcuts.
+	"""
 	masks = {"": 0, "shift": X.ShiftMask, "control": X.ControlMask, "alt": X.Mod1Mask}
 	levelThree = translator.levelThreeMask()
 	if levelThree:
@@ -595,7 +599,10 @@ def captureSet(
 		return found
 
 	wanted: dict[int, set[int]] = {}
-	keys = dict(FOCUS_KEYS) if mode == "focus" else dict(BROWSE_KEYS)
+	if mode == "list":
+		keys: dict[int, tuple[str, ...]] = dict.fromkeys(keyMap.LAYOUT, CHARACTER_COMBINATIONS)
+	else:
+		keys = dict(FOCUS_KEYS) if mode == "focus" else dict(BROWSE_KEYS)
 	if mode == "browse":
 		for evdev in (*keyMap.LAYOUT, SPACE_KEY):
 			keys[evdev] = tuple(dict.fromkeys(keys.get(evdev, ()) + CHARACTER_COMBINATIONS))
@@ -847,7 +854,7 @@ class X11KeySource:
 		#: The mode NVDA is in at the moment of a key, asked by the decider; None when it cannot say.
 		self._modeNow: Callable[[], CaptureMode | None] | None = None
 		#: (modifier names, virtual-key code, extended) of the gestures bound in browse mode and in
-		#: focus mode beyond the fixed lists, as NVDA's gesture maps have them.
+		#: focus mode beyond the fixed lists, as NVDA's gesture maps have them. List mode has none.
 		self._gestureKeys: dict[str, frozenset[GestureKey]] = {"browse": frozenset(), "focus": frozenset()}
 		#: Mode: its capture set, made once for each keyboard layout and set of gestures.
 		self._modeSets: dict[str, dict[int, set[int]]] = {}
@@ -2380,7 +2387,7 @@ class X11KeySource:
 			return {}
 		if mode in self._modeSets:
 			return self._modeSets[mode]
-		wanted = captureSet(self._translator, mode, self._gestureKeys[mode])
+		wanted = captureSet(self._translator, mode, self._gestureKeys.get(mode, frozenset()))
 		for keycode in self._grabbed:
 			# The NVDA keys' own grabs, on the same window, would be taken over.
 			wanted.pop(keycode, None)
@@ -2394,11 +2401,11 @@ class X11KeySource:
 		return wanted
 
 	def _grabSet(self) -> dict[int, set[int]]:
-		"""What is grabbed while the focus is in a document in either mode: the keys of both, as which
-		mode is in force is asked at the moment of each key, for the mode can change between a key and
-		the next sooner than a grab could follow."""
+		"""What is grabbed while the focus is in a document in either mode, or on an item of a list: the
+		keys of every mode, as which mode is in force is asked at the moment of each key, for the mode
+		can change between a key and the next sooner than a grab could follow."""
 		grabbed: dict[int, set[int]] = {}
-		for mode in ("browse", "focus"):
+		for mode in CAPTURE_MODES:
 			for keycode, masks in self._captureSet(mode).items():
 				grabbed.setdefault(keycode, set()).update(masks)
 		return grabbed

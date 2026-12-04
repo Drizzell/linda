@@ -980,6 +980,79 @@ def test_keySentBackKeepsItsModifiers(tmp_path: Path):
 	assert done.value == {"Shift_L first": [True], "Tab first": [True]}
 
 
+#: List mode, as on an item of a list NVDA searches by first letter: whether each key reaches the window
+#: while NVDA keeps every captured key, and whether NVDA had it as captured. Then NVDA's focus leaves
+#: the list, and a letter goes to the window at once, though its grab is still there.
+LIST_MODE_CHILD = r"""
+mode = ["list"]
+source._modeNow = lambda: mode[0]
+first = makeWindow()
+source.setCapture("list")
+time.sleep(0.5)
+captured = {}
+current = [None]
+
+MODIFIERS = {x11.keyMap.VK[name] for name in ("SHIFT", "LSHIFT", "RSHIFT", "CONTROL", "LCONTROL", "RCONTROL")}
+
+def keep(event):
+	if not event.isUp and current[0] is not None and event.vkCode not in MODIFIERS:
+		captured.setdefault(current[0], []).append(event.captured)
+	return not event.captured
+
+source._deliver = keep
+
+def tries(name, key, modifier=None, timeout=1.0):
+	current[0] = name
+	if modifier:
+		kb.down(modifier)
+	reached = reaches(key, timeout)
+	if modifier:
+		kb.up(modifier)
+	time.sleep(0.1)
+	current[0] = None
+	return reached
+
+result = {
+	"a": tries("a", "a"),
+	"shift+a": tries("shift+a", "a", "Shift_L"),
+	"1": tries("1", "1"),
+	"space": tries("space", "space"),
+	"Down": tries("Down", "Down"),
+	"control+a": tries("control+a", "a", "Control_L"),
+}
+mode[0] = "off"
+result["a after the list"] = tries("a after the list", "a")
+result["captured"] = captured
+source.stop()
+"""
+
+
+def test_listModeCapturesTheKeysThatTypeCharactersAlone(tmp_path: Path):
+	with DesktopSession(tmp_path / "desktop", windowManager=False):
+		done = harness.runChild(tmp_path, SOURCE_CHILD + LIST_MODE_CHILD, timeout=60)
+	assert done.error is None, done.error
+	result = done.value
+	captured = result.pop("captured")
+	assert result == {
+		"a": False,
+		"shift+a": False,
+		"1": False,
+		"space": True,
+		"Down": True,
+		"control+a": True,
+		"a after the list": True,
+	}
+	assert captured == {
+		"a": [True],
+		"shift+a": [True],
+		"1": [True],
+		"space": [False],
+		"Down": [False],
+		"control+a": [False],
+		"a after the list": [False],
+	}
+
+
 #: numpad Insert as the NVDA key, pressed after a modifier and with f, each key kept by NVDA: the
 #: key codes of the presses the window gets for each modifier, which should be that modifier's alone.
 NUMPAD_INSERT_CHILD = r"""

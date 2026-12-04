@@ -253,7 +253,9 @@ def _watch(source: KeySource) -> None:
 				setBound(wantedBound)
 				bound = wantedBound
 			capture = "off" if watchdog.isAttemptingRecovery else captureModeFor(focus)
-			if capture != "off":
+			# A list's item binds nothing beyond the keys that type characters: only a document has
+			# gestures of its own to capture.
+			if capture in ("browse", "focus"):
 				try:
 					interceptor = focus.treeInterceptor
 					extra = _bound[1] if setBound is not None else (_bound[1] | layerKeys)
@@ -300,10 +302,12 @@ def _watch(source: KeySource) -> None:
 
 def captureModeFor(focus) -> CaptureMode:
 	"""Which keys to capture with this focus: browse mode's while it is in a document in browse mode,
-	Escape alone while that document is in focus mode, and otherwise none.
+	Escape alone while that document is in focus mode, the keys that type characters while it is the
+	item of a list NVDA searches by first letter, and otherwise none.
 
 	Asked off the main thread: the focus's tree interceptor is the one api.setFocusObject set on it,
-	so asking for it calls nothing in the application.
+	so asking for it calls nothing in the application, and whether the focus is such an item is a fact
+	of its class.
 	"""
 	if os.environ.get(BROWSE_KEYS_VARIABLE, "") == "off" or focus is None:
 		return "off"
@@ -314,9 +318,26 @@ def captureModeFor(focus) -> CaptureMode:
 	# A focus that has just gone away raises whatever its kind of object raises; it has no document.
 	except Exception:  # noqa: BLE001
 		return "off"
+	if interceptor is None:
+		return "list" if searchesByFirstLetter(focus) else "off"
 	if not isinstance(interceptor, browseMode.BrowseModeTreeInterceptor) or not interceptor.isReady:
 		return "off"
 	return "focus" if interceptor.passThrough else "browse"
+
+
+def searchesByFirstLetter(focus) -> bool:
+	"""Whether NVDA takes the characters typed on this focus to move to the item they begin, as a Windows
+	list view does: an item whose class says it can (NVDAObjects.AtSpi.typeAhead), while the
+	configuration has first-letter navigation on. Asked off the main thread, as captureModeFor is."""
+	if not getattr(focus, "searchesByFirstLetter", False):
+		return False
+	import config
+
+	try:
+		return bool(config.conf["keyboard"]["firstLetterNavigation"])
+	# A configuration NVDA could not read, as during a reset, leaves the keys to the application.
+	except Exception:  # noqa: BLE001
+		return False
 
 
 def _processOf(focus) -> int | None:
