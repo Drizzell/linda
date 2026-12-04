@@ -355,6 +355,8 @@ def _repairingLabels(method):
 	"""method, followed by _repairLabels on the panel it was called on."""
 
 	def repairing(self, *args, **kwargs):
+		if _isGone(self) or not getattr(self, "settingsSizer", True):
+			return None
 		result = method(self, *args, **kwargs)
 		_repairLabels(self)
 		# wx pairs the labels of a panel again as GTK first shows it, which happens after this returns.
