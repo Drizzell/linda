@@ -526,7 +526,8 @@ The flake is how Linda is built and tested today.
 The package itself is built by a Meson build, which a distribution can use too.
 `meson setup`, `meson compile` and `meson install` install the `linda` and `linda-say` commands, NVDA's Python tree under `share/linda/source`, the three native libraries and linda-keyd under `lib/linda`, a desktop entry, the software centre's metadata, manual pages and the licence.
 With the option `keyd_service` it also installs what runs linda-keyd as a system service: its systemd unit, its system user, the loading of the uinput module and its polkit action.
-The build needs Python 3.13 with the modules Linda imports, cargo, a C++ compiler, PipeWire, AT-SPI, ICU and liblouis, and an option naming a copy of NV Access's nvda-cldr data.
+The build needs Python 3.13 with the modules Linda imports, cargo, a C++ compiler, PipeWire, AT-SPI, ICU and liblouis, and the Unicode CLDR's annotations, as Debian's unicode-cldr-core, Fedora's cldr-emoji-annotation or Arch's unicode-cldr installs them.
+It generates NVDA's CLDR symbol dictionaries from them, or, with the option `cldr_data` naming a copy of NV Access's nvda-cldr data, copies the ones NVDA ships.
 Without other options it speaks with the distribution's own eSpeak NG, which has not been tested yet; the flake uses the eSpeak NG that NVDA pins.
 `meson.options` lists every option.
 There are no distribution packages yet.

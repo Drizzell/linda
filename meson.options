@@ -7,7 +7,9 @@ option('keyd_service', type: 'boolean', value: false,
 option('cargo_vendor_dir', type: 'string', value: '',
   description: 'The crates engine/Cargo.lock names, as cargo vendor writes them; given, cargo builds offline')
 option('cldr_data', type: 'string', value: '',
-  description: 'A checkout of nvaccess/nvda-cldr at the revision NVDA pins, on its main-out branch, which holds locale/LANG/cldr.dic')
+  description: 'A checkout of nvaccess/nvda-cldr at the revision NVDA pins, on its main-out branch, which holds locale/LANG/cldr.dic; empty generates the dictionaries from cldr_annotations')
+option('cldr_annotations', type: 'string', value: '/usr/share/unicode/cldr/common',
+  description: 'The Unicode CLDR\'s common directory, holding annotations/ and annotationsDerived/, as Debian\'s unicode-cldr-core, Fedora\'s cldr-emoji-annotation or Arch\'s unicode-cldr installs it, which the CLDR dictionaries are generated from when cldr_data is empty')
 option('louis_tables', type: 'string', value: '',
   description: 'The liblouis tables directory; empty takes the tables of the liblouis pkg-config finds')
 option('icu_lib_dir', type: 'string', value: '',

@@ -217,9 +217,19 @@ print("; ".join(missing))
   louis = dependency('liblouis')
   find_program('msgfmt')
 
+  # NVDA's CLDR dictionaries: copied from nvda-cldr's generated tree, as NVDA ships them, or generated
+  # by tools/cldrDictionaries.py from the CLDR data the distribution packages.
   cldr = get_option('cldr_data')
-  if cldr == '' or not fs.is_dir(cldr / 'locale')
-    error('-Dcldr_data must name a checkout of nvaccess/nvda-cldr\'s main-out branch, which holds locale/LANG/cldr.dic')
+  cldr_annotations = get_option('cldr_annotations')
+  if cldr != ''
+    if not fs.is_dir(cldr / 'locale')
+      error('-Dcldr_data names @0@, which is not a checkout of nvaccess/nvda-cldr\'s main-out branch: it holds no locale/LANG/cldr.dic'.format(cldr))
+    endif
+    cldr_arguments = ['--cldr-dir', cldr]
+  elif fs.is_dir(cldr_annotations / 'annotations') and fs.is_dir(cldr_annotations / 'annotationsDerived')
+    cldr_arguments = ['--cldr-annotations', cldr_annotations]
+  else
+    error('@0@ holds no CLDR annotations to generate the symbol dictionaries from; install them (Debian\'s unicode-cldr-core, Fedora\'s cldr-emoji-annotation, Arch\'s unicode-cldr) and name their common directory with -Dcldr_annotations, or name a checkout of nvaccess/nvda-cldr\'s main-out branch with -Dcldr_data'.format(cldr_annotations))
   endif
   tables = get_option('louis_tables')
   if tables == ''
@@ -297,7 +307,7 @@ print("; ".join(missing))
       '--out', artefacts,
       '--docs-out', docs,
       '--doc-languages', get_option('doc_languages'),
-      '--cldr-dir', cldr,
+      cldr_arguments,
       '--louis-tables-dir', tables,
       '--stamp', '@OUTPUT@',
     ],

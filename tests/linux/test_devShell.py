@@ -129,6 +129,10 @@ def _cldrDir(value: str) -> None:
 	_holds(_directory(value), "locale/en/cldr.dic", "locale/pl/cldr.dic")
 
 
+def _cldrAnnotationsDir(value: str) -> None:
+	_holds(_directory(value), "annotations/en.xml", "annotationsDerived/en.xml", "annotations/pl.xml")
+
+
 def _espeakLib(value: str) -> None:
 	assert _elfFile(value).name == "libespeak-ng.so.1"
 
@@ -334,6 +338,7 @@ SHELL_VARIABLES: dict[str, Callable[[str], None]] = {
 	"LINDA_LOUIS_TABLES_DIR": _louisTablesDir,
 	"LINDA_LIBLOUIS_VERSION": _liblouisVersion,
 	"LINDA_NVDA_CLDR_DIR": _cldrDir,
+	"LINDA_CLDR_ANNOTATIONS_DIR": _cldrAnnotationsDir,
 	"LINDA_ESPEAK_LIB": _espeakLib,
 	"LINDA_ESPEAK_DATA_DIR": _espeakDataDir,
 	"LINDA_OPENEVV_DRIVER_DIR": _openevvDriverDir,

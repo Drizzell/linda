@@ -376,7 +376,11 @@ def test_systemEspeakIsTheLibraryBySonameAndItsOwnData(tmp_path: Path):
 @pytest.mark.parametrize(
 	("option", "value", "message"),
 	[
-		("cldr_data", "", "-Dcldr_data must name a checkout of nvaccess/nvda-cldr"),
+		(
+			"cldr_data",
+			"/nonexistent",
+			"-Dcldr_data names /nonexistent, which is not a checkout of nvaccess/nvda-cldr",
+		),
 		("espeak_library", "/nonexistent/libespeak-ng.so.1", "-Despeak_library names /nonexistent"),
 		("openevv_driver", "/nonexistent", "-Dopenevv_driver names /nonexistent, which holds no openevv.py"),
 		("icu_lib_dir", "/nonexistent", "/nonexistent holds no libicuuc.so."),
@@ -387,6 +391,58 @@ def test_configureNamesWhatIsMissing(tmp_path: Path, option: str, value: str, me
 	done = meson("setup", str(tmp_path / "build"), str(ROOT), *given, f"-D{option}={value}", timeout=300)
 	assert done.returncode != 0
 	assert message in done.stdout, done.stdout[-3000:]
+
+
+def test_noCldrDataNamesBothOptions(tmp_path: Path):
+	given = options(tmp_path, "cldr_data")
+	done = meson(
+		"setup", str(tmp_path / "build"), str(ROOT), *given, "-Dcldr_annotations=/nonexistent", timeout=300
+	)
+	assert done.returncode != 0
+	assert "/nonexistent holds no CLDR annotations" in done.stdout, done.stdout[-3000:]
+	assert "-Dcldr_annotations" in done.stdout and "-Dcldr_data" in done.stdout, done.stdout[-3000:]
+
+
+def test_dictionariesAreGeneratedFromTheDistributionsCldr(tmp_path: Path):
+	"""Without cldr_data the build generates the CLDR dictionaries from the CLDR annotations
+	cldr_annotations names, as tools/cldrDictionaries.py writes them, under the names of NVDA's own
+	locale directories (issue 88)."""
+	annotations = os.environ["LINDA_CLDR_ANNOTATIONS_DIR"]
+	build = tmp_path / "build"
+	steps = [
+		(
+			"setup",
+			str(build),
+			str(ROOT),
+			f"--prefix={PREFIX}",
+			*options(tmp_path, "cldr_data"),
+			f"-Dcldr_annotations={annotations}",
+			"-Ddoc_languages=en",
+		),
+		("compile", "-C", str(build)),
+	]
+	for step in steps:
+		done = meson(*step)
+		assert done.returncode == 0, f"meson {step[0]} failed:\n{done.stdout[-6000:]}\n{done.stderr[-6000:]}"
+	generated = tmp_path / "generated"
+	done = subprocess.run(
+		[
+			"python3",
+			str(ROOT / "tools" / "cldrDictionaries.py"),
+			"--cldr-common",
+			annotations,
+			"--out",
+			str(generated),
+		],
+		capture_output=True,
+		text=True,
+		check=False,
+	)
+	assert done.returncode == 0, done.stderr
+	locale = build / "artefacts" / "locale"
+	for built, made in (("en", "en"), ("pl", "pl"), ("pt_PT", "pt_pt"), ("zh_CN", "zh_cn")):
+		path = locale / built / "cldr.dic"
+		assert path.read_bytes() == (generated / made / "cldr.dic").read_bytes(), path
 
 
 def test_keydServiceInstallsTheHelpersUnitUserAndAction(tmp_path: Path):
