@@ -1719,9 +1719,9 @@ class VoiceSettingsPanel(AutoSettingsMixin, SettingsPanel):
 		)
 		self.bindHelpEvent("SpeechModesDisabling", self.speechModesList)
 		excludedModes = config.conf["speech"]["excludedSpeechModes"]
-		self.speechModesList.Checked = [
-			mIndex for mIndex in range(len(self._allSpeechModes)) if mIndex not in excludedModes
-		]
+		self.speechModesList.SetCheckedItems(
+			[mIndex for mIndex in range(len(self._allSpeechModes)) if mIndex not in excludedModes],
+		)
 		self.speechModesList.Bind(wx.EVT_CHECKLISTBOX, self._onSpeechModesListChange)
 		self.speechModesList.Select(0)
 
