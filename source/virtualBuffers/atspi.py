@@ -542,6 +542,11 @@ class AtSpiBufferTextInfo(VirtualBufferTextInfo):
 		raise LookupError
 
 
+#: focusEntered events a buffer holds back at most, against a page that keeps moving the focus in
+#: browse mode.
+MAX_HELD_FOCUS_ENTERED = 64
+
+
 class AtSpiBuffer(VirtualBuffer):
 	TextInfo = AtSpiBufferTextInfo
 
@@ -1062,9 +1067,40 @@ class AtSpiBuffer(VirtualBuffer):
 		obj.invalidateCache()
 		if self.isReady and obj != self.rootNVDAObject and not self._inVBuf(obj):
 			self._unplacedFocus = obj
-		return super().event_gainFocus(obj, nextHandler)
+		try:
+			return super().event_gainFocus(obj, nextHandler)
+		finally:
+			# What this focus change entered is now replayed or left unsaid for good.
+			self._heldFocusEntered = ()
 
 	event_gainFocus.ignoreIsReady = True
+
+	#: The objects whose focusEntered event browse mode held back, as it does every one that reaches
+	#: it, until a focus event in focus mode says them.
+	_heldFocusEntered: tuple = ()
+
+	def event_focusEntered(self, obj, nextHandler):
+		if len(self._heldFocusEntered) < MAX_HELD_FOCUS_ENTERED:
+			self._heldFocusEntered = (*self._heldFocusEntered, obj)
+		return super().event_focusEntered(obj, nextHandler)
+
+	def _replayFocusEnteredEvents(self):
+		"""Say the focus's new ancestors whose focusEntered this buffer held back, and no others.
+
+		Browse mode replays every new ancestor as a focus in focus mode comes. But only those inside a
+		ready buffer reach it: the browser's window, outside the page, has said itself already as it was
+		entered, and so has every ancestor entered while the buffer was still loading, as a web dialog
+		whose buffer is made as the focus goes into it. Each was said twice: "Friends - Discord" as
+		Discord's window came back with the focus in its page, and a dialog as the focus went into it.
+		"""
+		held, self._heldFocusEntered = self._heldFocusEntered, ()
+		for parent in api.getFocusAncestors()[api.getFocusDifferenceLevel() :]:
+			if parent not in held:
+				continue
+			try:
+				parent.event_focusEntered()
+			except Exception:
+				log.exception(f"Error executing focusEntered event: {parent}")
 
 	#: Where the browser put its caret while the focus was outside the page, as Firefox's find bar
 	#: selects each match it finds.

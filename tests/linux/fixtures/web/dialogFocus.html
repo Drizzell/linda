@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Dialog focus</title></head>
+<body>
+<h1>Dialog focus</h1>
+<p>Some text before.</p>
+<button id="open">Pick model</button>
+<div id="dlg" role="dialog" aria-label="Reasoning" hidden>
+	<input role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="lst" placeholder="Search models..." id="search">
+	<ul role="listbox" id="lst"><li role="option">One</li><li role="option">Two</li></ul>
+</div>
+<script>
+document.getElementById("open").addEventListener("click", () => {
+	const d = document.getElementById("dlg");
+	d.hidden = false;
+	document.getElementById("search").focus();
+});
+</script>
+</body></html>
