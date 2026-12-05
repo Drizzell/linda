@@ -23,6 +23,10 @@ from . import displayServer
 _NOT_APPLICATION_TYPES = frozenset({"_NET_WM_WINDOW_TYPE_DESKTOP", "_NET_WM_WINDOW_TYPE_DOCK"})
 #: Seconds the watcher's thread is waited for as it stops.
 STOP_TIMEOUT = 2.0
+#: Seconds the watcher waits, once the X server has sent it something, before it reads it: it is woken
+#: by the same change of the active window as the key thread, which has to move the NVDA keys' grabs at
+#: once. Linda looks for the active window 0.2 s after a change at the soonest.
+READ_AFTER_SECONDS = 0.1
 
 _lock = threading.RLock()
 _display = None
@@ -283,7 +287,13 @@ class ActiveWindowWatcher:
 					self._onChange("title")
 				if activeChanged or titleChanged:
 					continue
-				select.select([connection.fileno(), self._wakeRead], [], [])
+				readable, _w, _x = select.select([connection.fileno(), self._wakeRead], [], [])
+				if connection.fileno() in readable:
+					# The key thread hears the same change, and moves the NVDA keys' grabs to the window
+					# that has the focus within a few milliseconds of it, while a chord typed meanwhile
+					# reaches the application: python-xlib reads events in Python, and read at once
+					# here they would hold that thread up. Nothing waits on what is read here sooner.
+					select.select([self._wakeRead], [], [], READ_AFTER_SECONDS)
 		except (error.ConnectionClosedError, OSError):
 			if not self._stopping:
 				log.debugWarning("X11 windows: the X server closed the watcher's connection")
