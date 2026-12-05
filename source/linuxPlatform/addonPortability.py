@@ -590,7 +590,14 @@ def readStoreAddon(
 	if report is None:
 		report = _downloadAndAnalyse(model, isCancelled)
 		if report is not None:
-			_cache.put(model.sha256, report)
+			try:
+				_cache.put(model.sha256, report)
+			except OSError:
+				from logHandler import log
+
+				# put keeps the finding for this run before it writes the file, as on a full disk: the
+				# finding is still told, and the add-on listed by it.
+				log.debugWarning(f"Unable to keep the finding for {model.addonId} on disk", exc_info=True)
 	return report
 
 
@@ -711,8 +718,15 @@ def checkAndOfferInstall(storeVM: AddonStoreVM, listItemVM: AddonListItemVM[_Add
 
 	def work() -> None:
 		import wx
+		from logHandler import log
 
-		report = readStoreAddon(model)
+		try:
+			report = readStoreAddon(model)
+		except Exception:
+			# Told as a package that could not be read rather than not at all: the user, who asked, would
+			# otherwise hear nothing after "Checking".
+			log.exception(f"Unable to check {model.addonId} for Linux")
+			report = None
 		wx.CallAfter(_offerInstall, storeVM, listItemVM, report)
 
 	threading.Thread(target=work, name="addonPortabilityCheck", daemon=True).start()
