@@ -121,25 +121,57 @@ services.pipewire.pulse.enable = true;
 
 Keep the first of those lines on KDE Plasma too. NixOS's Plasma module turns the accessibility bus on only through Orca's option, `services.orca.enable`, which it sets by default, so with Orca turned off and without that line Linda has nothing to read.
 
-To have the `linda` command installed for good, add the flake as an input and its package to your system packages.
+To have the `linda` command installed for good, add Linda's flake to your system's configuration.
+For a Wayland session, also turn on linda-keyd, from the same flake. In an X11 session it is optional, and Linda takes its keys through it while it runs, unless "Take keys from" in the Advanced settings is set to the X display alone. Leave out the lines that name linda-keyd if you do not want it.
+How to add the flake depends on how your system is configured. Both ways need flakes turned on.
+
+If your system is configured by a flake, `/etc/nixos/flake.nix`, add Linda to its inputs, and to the modules of your system, here `myhost`:
 
 ```nix
-inputs.linda.url = "github:Mudb0y/linda";
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    linda.url = "github:Mudb0y/linda";
+  };
+
+  outputs = { nixpkgs, linda, ... }: {
+    nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
+      modules = [
+        ./configuration.nix
+        linda.nixosModules.linda-keyd
+        ({ pkgs, ... }: {
+          environment.systemPackages = [ linda.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+          services.linda-keyd.enable = true;
+        })
+      ];
+    };
+  };
+}
 ```
+
+Then `sudo nixos-rebuild switch` builds it, and `nix flake update linda` in `/etc/nixos`, followed by a rebuild, updates Linda later.
+
+If your system is configured by `/etc/nixos/configuration.nix` alone, put this in a file of its own, `/etc/nixos/linda.nix`:
 
 ```nix
-environment.systemPackages = [ inputs.linda.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+{ pkgs, ... }:
+let
+  linda = builtins.getFlake "github:Mudb0y/linda";
+in
+{
+  imports = [ linda.nixosModules.linda-keyd ];
+  environment.systemPackages = [ linda.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+  services.linda-keyd.enable = true;
+}
 ```
 
-For a Wayland session, add linda-keyd from the same flake: import its module and turn the service on. In an X11 session it is optional, and Linda takes its keys through it while it runs, unless "Take keys from" in the Advanced settings is set to the X display alone.
+and add it to the `imports` list near the top of `configuration.nix`, next to `./hardware-configuration.nix`:
 
 ```nix
-imports = [ inputs.linda.nixosModules.linda-keyd ];
+imports = [ ./hardware-configuration.nix ./linda.nix ];
 ```
 
-```nix
-services.linda-keyd.enable = true;
-```
+Then `sudo nixos-rebuild switch` builds it, and `sudo nixos-rebuild switch --refresh` updates Linda later.
 
 After the rebuild, this prints `active` when the helper runs.
 
