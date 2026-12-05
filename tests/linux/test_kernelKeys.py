@@ -212,6 +212,29 @@ def test_nvdaChordIsNVDAsAndTypingReachesTheApplication(tmp_path: Path):
 	assert all(latency < VERDICT_TIMEOUT for _seq, _keep, latency in value["verdicts"])
 
 
+#: A key past the X key codes, as Apple's Fn (KEY_FN, 0x1d0) on the keyboard's own node, then a letter.
+FAR_KEY_CHILD = r"""
+source = startSource()
+keyboard.down(0x1D0)
+time.sleep(0.05)
+keyboard.up(0x1D0)
+keyboard.press("a")
+time.sleep(0.3)
+result = {"window": windowKeys(), "verdicts": keyboard.verdicts}
+source.stop()
+keyboard.close()
+"""
+
+
+def test_aKeyPastTheXKeyCodesIsAnswered(tmp_path: Path):
+	"""A key whose code is past the X key codes, which linda-keyd passes on, is answered as any other,
+	and the keys after it reach the application at once."""
+	value = runKernelChild(tmp_path, FAR_KEY_CHILD)
+	assert len(value["verdicts"]) == 2, value
+	assert all(latency < VERDICT_TIMEOUT for _seq, _keep, latency in value["verdicts"]), value
+	assert value["window"] == [[30, True], [30, False]], value
+
+
 #: Ready, the child waits while the test presses a key NVDA does not take and an NVDA chord NVDA
 #: answers at once; then it makes NVDA take 300 ms over every key, with a thread of its own kept busy
 #: in Python all the while, as NVDA's main thread can be, as the test presses browse mode's h and the

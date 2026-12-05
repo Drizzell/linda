@@ -214,6 +214,10 @@ class _XKeyboard:
 		self._lock = threading.Lock()
 
 	def send(self, evdev: int, down: bool, virtual: bool) -> None:
+		if evdev + 8 > 255:
+			# A key past the X key codes, which the X server never has: the helper's virtual keyboard
+			# puts it out, and only programs reading evdev would see it.
+			return
 		with self._lock:
 			if not virtual:
 				xtest.fake_input(self._display, X.KeyPress if down else X.KeyRelease, evdev + 8)

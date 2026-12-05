@@ -234,7 +234,9 @@ class _Repeat:
 	perKey: bytes = b"\xff" * 32
 
 	def repeats(self, keycode: int) -> bool:
-		return self.enabled and bool(self.perKey[keycode >> 3] & 1 << (keycode & 7))
+		# A key past the X key codes, as Apple's Fn or Mic Mute, has no bit: the X server repeats none.
+		index = keycode >> 3
+		return self.enabled and index < len(self.perKey) and bool(self.perKey[index] & 1 << (keycode & 7))
 
 
 #: StateNotify after its first four bytes, which python-xlib gives as the data of an event it does not
