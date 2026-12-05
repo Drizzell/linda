@@ -630,10 +630,15 @@ static bool enrich_combobox(HWND hwnd, bridge_snapshot_t *snap) {
 	} else {
 		bridge_snapshot_add_state(snap, "COLLAPSED");
 	}
-	wchar_t val[BRIDGE_VALUE_MAX];
-	val[0] = L'\0';
+	wchar_t val[BRIDGE_VALUE_MAX] = {0};
+	/* An owner-drawn combobox without CBS_HASSTRINGS keeps item data, not text: CB_GETLBTEXT, and
+	 * WM_GETTEXT on a drop-down list, copy that data in its place, so only an edit's text is read. */
+	DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
+	bool ownerdraw = (style & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE)) != 0;
+	bool item_text = !ownerdraw || (style & CBS_HASSTRINGS) != 0;
+	bool has_edit = (style & 3u) != CBS_DROPDOWNLIST;
 	LRESULT cur = -1;
-	if (send_msg_timeout(hwnd, CB_GETCURSEL, 0, 0, &cur) && cur >= 0) {
+	if (item_text && send_msg_timeout(hwnd, CB_GETCURSEL, 0, 0, &cur) && cur >= 0) {
 		LRESULT clen = 0;
 		if (send_msg_timeout(hwnd, CB_GETLBTEXTLEN, (WPARAM)cur, 0, &clen) && clen >= 0 && clen <= 1048576) {
 			if (clen < BRIDGE_VALUE_MAX) {
@@ -651,7 +656,7 @@ static bool enrich_combobox(HWND hwnd, bridge_snapshot_t *snap) {
 			}
 		}
 	}
-	if (!val[0]) {
+	if (!val[0] && (item_text || has_edit)) {
 		get_window_text_safe(hwnd, val, BRIDGE_VALUE_MAX);
 	}
 	if (val[0]) {
