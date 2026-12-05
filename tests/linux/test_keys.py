@@ -815,6 +815,26 @@ def test_polishAltGrLettersAreTyping(desktop: DesktopSession, tmp_path: Path):
 		subprocess.run(["setxkbmap", "us"], check=True)
 
 
+def test_deadKeysAreTyping(desktop: DesktopSession, tmp_path: Path):
+	"""A dead key, as the apostrophe of us(intl), types nothing itself but puts its accent into the next
+	character, and is masked in the log as typing, as that character is."""
+	subprocess.run(["setxkbmap", "us", "-variant", "intl"], check=True)
+	try:
+		keys = KeySession(desktop, tmp_path, "desktop")
+		desktop.press("dead_acute", "e", "dead_circumflex", "o")
+		time.sleep(0.3)
+		assert entryState()[0] == "éô"
+		launch = keys.quit()
+		launch.assertClean(logNames=("nvda.log",))
+		inputs = [line for line in launch.text("nvda.log").splitlines() if "Input: kb(" in line]
+		# Tab, which the session presses to reach the field, is a command and is named.
+		typed = [line for line in inputs if line.endswith("Input: kb(desktop):(typing key)")]
+		named = [line for line in inputs if line not in typed and not line.endswith(":tab")]
+		assert named == [] and len(typed) >= 4, inputs
+	finally:
+		subprocess.run(["setxkbmap", "us"], check=True)
+
+
 #: The key map fed into NVDA's KeyboardInputGesture, as the recorded names were made.
 NAMES_CHILD = r"""
 import NVDAHelper  # noqa: F401

@@ -323,6 +323,15 @@ class Translator:
 		sym = syms[level] if level < len(syms) else 0
 		return (xkb.keysym_to_string(sym) or "") if sym else ""
 
+	def typesDeadKey(self, keycode: int) -> bool:
+		"""Whether the key is a dead key in the current state, as the apostrophe of us(intl): it types
+		nothing itself, but its accent goes into the character the next key types, so it is typing."""
+		try:
+			sym = self.state.key_get_one_sym(keycode)
+		except xkb.XKBError:
+			return False
+		return bool(sym) and xkb.keysym_get_name(sym).startswith("dead_")
+
 	def isLevelShift(self, keycode: int) -> bool:
 		"""Whether the key is AltGr or another key that picks a level instead of being Alt."""
 		syms = self._levelSyms(keycode, self._layout(keycode))

@@ -2436,6 +2436,7 @@ class KernelKeySource:
 		vk, scan, extended = translator.translate(keycode)
 		isUp = item.value == KEY_RELEASE
 		text = "" if isUp else state.key_get_string(keycode)
+		dead = not isUp and translator.typesDeadKey(keycode)
 		press = item.press
 		taken = press is not None and press.kind in (NVDA_KIND, CAPTURE_KIND)
 		if item.value == KEY_PRESS:
@@ -2455,7 +2456,8 @@ class KernelKeySource:
 			repeat=item.value == KEY_REPEAT,
 			reachedApplication=True,
 			text=text,
-			typing=bool(text) and text.isprintable() and not effective & x11.COMMAND_MODS,
+			# A dead key types its accent into the next character, and is masked in the log as it is.
+			typing=(bool(text) and text.isprintable() or dead) and not effective & x11.COMMAND_MODS,
 			time=item.time,
 			capsLockWasOn=bool(item.locked & X.LockMask),
 		)

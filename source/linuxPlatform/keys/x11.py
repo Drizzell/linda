@@ -1849,6 +1849,7 @@ class X11KeySource:
 			vk, scan, extended = translator.translate(keycode)
 			levelShift = translator.isLevelShift(keycode)
 			text = "" if isUp else state.key_get_string(keycode)
+			dead = not isUp and translator.typesDeadKey(keycode)
 			level = translator.level(keycode)
 			lockedBefore = state.serialize_mods(xkb.StateComponent.XKB_STATE_MODS_LOCKED)
 			capsLockWasOn = bool(lockedBefore & X.LockMask)
@@ -1928,7 +1929,8 @@ class X11KeySource:
 				repeat=repeat,
 				reachedApplication=not self._held and (not underGrab if isUp else ticket is None),
 				text=text,
-				typing=bool(text) and text.isprintable() and not effective & COMMAND_MODS,
+				# A dead key types its accent into the next character, and is masked in the log as it is.
+				typing=(bool(text) and text.isprintable() or dead) and not effective & COMMAND_MODS,
 				time=arrival,
 				captured=ticket is not None,
 				capsLockWasOn=capsLockWasOn,
