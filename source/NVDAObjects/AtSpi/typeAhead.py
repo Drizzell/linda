@@ -48,6 +48,8 @@ MOST_BLOCK = 512
 #: Children of an unnamed item whose names are read for its text, as Caja's list view keeps a file's name
 #: in a cell inside the cell of its name column.
 CHILDREN_READ = 8
+#: The role of GTK 3's list box rows, which its filter hides by unmapping them.
+HIDING_ROLE = "list item"
 
 
 def _client() -> atspiClient.Client:
@@ -216,11 +218,12 @@ class TableRows:
 	first column with text where that one has none, as a column of check boxes has none."""
 
 	def __init__(self, table: Node, row: int, column: int, columns: int) -> None:
-		self.key = table.key
 		self._table = table
 		self._row = row
 		self._column = max(column, 0)
 		self._columns = columns
+		# Per column, whose texts a search matches: those kept of another column would find nothing.
+		self.key = (*table.key, self._column)
 
 	def count(self) -> int:
 		return _client().tableSize(self._table)[0]
@@ -278,7 +281,8 @@ class ChildItems:
 	"""The children of a container of one role, such as the icons of GTK's and Caja's icon views or the
 	rows of GTK 3's list box: each item is focused, and then selected alone, as GTK moves the keyboard's
 	cursor without selecting when an item is focused for it. Any child of another role, as the field
-	Caja leaves in its icon view after a file is renamed, is no item."""
+	Caja leaves in its icon view after a file is renamed, is no item, nor is a list box's row that is
+	not showing, which its filter hides: GTK would put the keyboard's cursor on it all the same."""
 
 	def __init__(self, container: Node, role: str, index: int) -> None:
 		self.key = container.key
@@ -298,6 +302,8 @@ class ChildItems:
 		c = _client()
 		child = c.childAt(self._container, index)
 		if child is None or c.role(child) != self._role:
+			return ""
+		if self._role == HIDING_ROLE and "showing" not in c.states(child):
 			return ""
 		return itemText(child)
 
@@ -330,6 +336,20 @@ class ChildItems:
 			else None
 			for target in targets
 		]
+		if self._role == HIDING_ROLE:
+			asked = [target for target in targets if target is not None and target is not batch.UNANSWERED]
+			stateOf = dict(zip(asked, batch.states(asked, max(deadline - time.monotonic(), 0.0))))
+			showing = 1 << _stateNumber("showing")
+			targets = [
+				target
+				if target is None or target is batch.UNANSWERED
+				else batch.UNANSWERED
+				if stateOf.get(target) is batch.UNANSWERED
+				else target
+				if isinstance(stateOf.get(target), int) and stateOf[target] & showing
+				else None
+				for target in targets
+			]
 		return dict(zip(indices, batchedTexts(targets, max(deadline - time.monotonic(), 0.0))))
 
 	def focus(self, index: int) -> bool:
@@ -342,6 +362,13 @@ class ChildItems:
 			c.clearSelection(self._container)
 			c.selectChild(self._container, index)
 		return True
+
+
+def _stateNumber(state: str) -> int:
+	"""AT-SPI's number for a state named as libatspi names it, "showing" for SHOWING."""
+	from gi.repository import Atspi
+
+	return int(getattr(Atspi.StateType, state.upper().replace(" ", "_")))
 
 
 def _roleNumber(role: str) -> int | None:
@@ -365,6 +392,14 @@ class _Search:
 		self.textsUsed = 0.0
 		self.block = FIRST_BLOCK
 		self.deadline = 0.0
+		#: The item the search moved the keyboard to last, while it goes on: NVDA's focus follows it only
+		#: once the application has said so, which a quick character comes before. Trusted while NVDA's
+		#: focus is on one of passed, the items the search went from and through; anywhere else, the
+		#: keyboard was moved some other way, as by an arrow key, and NVDA's focus is where it is.
+		self.keyboard: int | None = None
+		self.passed: set[int] = set()
+		#: The item the last character's search started from, the one the keyboard was on.
+		self.origin = -1
 
 	def textAt(self, items: Items, index: int) -> str | None:
 		"""The item's text, read with the items the search goes on to after it, as many as the block; None
@@ -389,9 +424,15 @@ class _Search:
 		return items.key == self.key and now - self.lastInput <= TIMEOUT
 
 	def find(self, items: Items, character: str, now: float) -> int | None:
+		focused = items.focusedIndex()
 		if items.key != self.key or now - self.lastInput > TIMEOUT:
-			self.prefix = ""
-			self.lastMatch = None
+			self._restart()
+		elif self.keyboard is not None:
+			if focused in self.passed:
+				focused = self.keyboard
+			else:
+				# The keyboard was moved some other way, as by an arrow key: a new search goes on from there.
+				self._restart()
 		count = items.count()
 		if items.key != self.key or count != self.textsCount or now - self.textsUsed > CACHE_SECONDS:
 			self.texts = {}
@@ -402,7 +443,7 @@ class _Search:
 		self.lastInput = now
 		self.block = FIRST_BLOCK
 		deadline = self.deadline = time.monotonic() + SCAN_SECONDS
-		focused = items.focusedIndex()
+		self.origin = focused
 		match = nextMatch(
 			self.prefix,
 			count,
@@ -430,6 +471,17 @@ class _Search:
 			return None
 		self.lastMatch = match
 		return match
+
+	def _restart(self) -> None:
+		self.prefix = ""
+		self.lastMatch = None
+		self.keyboard = None
+		self.passed = set()
+
+	def movedTo(self, index: int) -> None:
+		"""The search has moved the keyboard to the item at index, from the one it started from."""
+		self.passed.update((self.origin, index))
+		self.keyboard = index
 
 
 _search = _Search()
@@ -493,9 +545,11 @@ class FirstLetterNavigation(NVDAObject):
 				gesture.send()
 				return
 			match = _search.find(items, character, now)
-			if match is None or match == items.focusedIndex():
+			if match is None or match == _search.origin:
 				return
-			if not items.focus(match):
+			if items.focus(match):
+				_search.movedTo(match)
+			else:
 				log.debugWarning(f"First-letter navigation could not focus item {match}")
 		except NodeGone:
 			return

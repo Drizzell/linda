@@ -122,3 +122,46 @@ def test_anItemThatWasNotReadInTimeIsReadAgainRatherThanPassedOver(tmp_path: Pat
 	result = [first, items.moves]
 	"""
 	assert _result(tmp_path, code) == [[], [1]]
+
+
+def test_aQuickCharacterGoesOnFromWhereTheSearchMovedTheKeyboard(tmp_path: Path):
+	"""NVDA's focus follows a move only once the application says so, and a quick character comes first
+	(#139, point 1). "s" again goes from "sea", where the keyboard is, back round to "sun", which NVDA's
+	focus is still on, and moves the keyboard there; after "b", a miss and "c", "c" goes on from
+	"banana" to "cup", not to "cow" before it."""
+	code = """
+	again = Items(["sun", "sea", "apple"])
+	press(again, "s", 10.0)
+	press(again, "s", 10.2)
+	missed = Items(["cat", "cow", "banana", "cup"])
+	press(missed, "b", 20.0)
+	press(missed, "x", 20.2)
+	press(missed, "c", 20.4)
+	result = [again.moves, missed.moves]
+	"""
+	assert _result(tmp_path, code) == [[1, 0], [2, 3]]
+
+
+def test_anArrowKeyBetweenCharactersIsFollowed(tmp_path: Path):
+	"""The keyboard moved by an arrow key to "cup" between two characters: NVDA's focus, on an item the
+	search neither started from nor went through, is where the next character goes on from."""
+	code = """
+	items = Items(["cat", "banana", "cow", "cup", "car"])
+	press(items, "b", 10.0)
+	items.focused = items.keyboard = 3
+	press(items, "c", 10.3)
+	result = items.moves
+	"""
+	assert _result(tmp_path, code) == [1, 4]
+
+
+def test_eachColumnOfATreeIsSearchedByItsOwnTexts(tmp_path: Path):
+	"""The texts kept of a tree view are its column's: moving to another column, a letter typed within
+	the texts' five seconds found nothing by the first column's (#139, point 5)."""
+	code = """
+	from linuxPlatform.atspi.client import Node
+
+	table = Node(":1.5", "/table", None)
+	result = typeAhead.TableRows(table, 0, 0, 2).key != typeAhead.TableRows(table, 0, 1, 2).key
+	"""
+	assert _result(tmp_path, code) is True

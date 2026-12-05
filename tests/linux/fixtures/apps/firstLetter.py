@@ -16,7 +16,9 @@ from gi.repository import GLib, Gtk
 
 TREE_ITEMS = ("Apples", "Avocados", "Bananas", "Blueberries", "Cherries", "Pears", "Plums")
 ICON_ITEMS = ("Ant", "Bee", "Bear", "Cat")
-ROW_ITEMS = ("Alpha", "Beta", "Gamma", "Delta")
+ROW_ITEMS = ("Alpha", "Gold", "Beta", "Gamma", "Delta")
+#: A row the list box's filter hides, which a letter must not land on.
+FILTERED = "Gold"
 
 
 def build() -> tuple[Gtk.Window, dict]:
@@ -49,6 +51,7 @@ def build() -> tuple[Gtk.Window, dict]:
 	listBox = Gtk.ListBox()
 	for item in ROW_ITEMS:
 		listBox.add(Gtk.Label(label=item))
+	listBox.set_filter_func(lambda row: row.get_child().get_label() != FILTERED)
 	box.pack_start(listBox, False, False, 0)
 
 	entry = Gtk.Entry()

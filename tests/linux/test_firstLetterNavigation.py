@@ -85,13 +85,14 @@ def test_gtkListsSearchByFirstLetter(desktop: DesktopSession, tmp_path: Path):
 	state = appState(app)
 	assert (state["icons"], state["iconsSelected"]) == (3, [3]), state
 
-	# GTK's list box, which searches by nothing either.
+	# GTK's list box, which searches by nothing either; its filter hides "Gold", which "g" passes over.
 	nvda.step(_press(desktop, "Tab"), "list", "Alpha")
 	nvda.step(_press(desktop, "g"), "Gamma")
+	assert appState(app)["rows"] == 3, appState(app)
 	time.sleep(NEW_SEARCH)
 	nvda.step(_press(desktop, "d"), "Delta")
 	state = appState(app)
-	assert (state["rows"], state["rowsSelected"]) == (3, [3]), state
+	assert (state["rows"], state["rowsSelected"]) == (4, [4]), state
 
 	# A text field after the lists gets every letter typed in it.
 	nvda.step(_press(desktop, "Tab"), "edit blank")

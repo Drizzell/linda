@@ -170,6 +170,19 @@ def roles(targets: Sequence[tuple[str, str]], timeout: float) -> list:
 	return [_first(reply) for reply in replies]
 
 
+def states(targets: Sequence[tuple[str, str]], timeout: float) -> list:
+	"""The states of each accessible, as one number of AT-SPI's state bits, StateType n being bit n."""
+	replies = run(
+		[(busName, path, ACCESSIBLE, "GetState", None, "(au)") for busName, path in targets], timeout
+	)
+	return [
+		sum(int(word) << (32 * index) for index, word in enumerate(reply[0]))
+		if isinstance(reply, tuple)
+		else reply
+		for reply in replies
+	]
+
+
 def texts(targets: Sequence[tuple[str, str]], timeout: float) -> list:
 	"""The whole text of each accessible that has the Text interface; None for one that has not."""
 	replies = run(
