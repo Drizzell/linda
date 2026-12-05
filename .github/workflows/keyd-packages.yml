@@ -30,7 +30,20 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    # Each machine builds its own packages: Nix builds natively, and the helper is linked for the
+    # machine that builds it.
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            deb: amd64
+            rpm: x86_64
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            deb: arm64
+            rpm: aarch64
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
     outputs:
       version: ${{ steps.build.outputs.version }}
     steps:
@@ -44,19 +57,19 @@ jobs:
           nix build --print-build-logs --out-link arch .#linda-keyd-arch
           mkdir dist
           # Names without the version, so that the release's addresses do not change.
-          cp deb/*.deb dist/linda-keyd_amd64.deb
-          cp rpm/*.rpm dist/linda-keyd.x86_64.rpm
-          cp arch/*.pkg.tar.zst dist/linda-keyd-x86_64.pkg.tar.zst
+          cp deb/*.deb dist/linda-keyd_${{ matrix.deb }}.deb
+          cp rpm/*.rpm dist/linda-keyd.${{ matrix.rpm }}.rpm
+          cp arch/*.pkg.tar.zst dist/linda-keyd-${{ matrix.arch }}.pkg.tar.zst
           echo "version=$(nix eval --raw .#linda-keyd-deb.version)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: packages
+          name: packages-${{ matrix.deb }}
           path: dist/
           if-no-files-found: error
 
   install:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     container: ${{ matrix.image }}
     # The Fedora package is meant to install on openSUSE too; until a run shows it does, a failure
     # there does not hold the others back.
@@ -66,16 +79,22 @@ jobs:
       matrix:
         include:
           - image: debian:13
+            runner: ubuntu-24.04
+            packages: packages-amd64
             file: linda-keyd_amd64.deb
             libdir: /usr/lib/x86_64-linux-gnu
             install: apt-get update && apt-get install --yes ./linda-keyd_amd64.deb
             remove: apt-get purge --yes linda-keyd
           - image: ubuntu:26.04
+            runner: ubuntu-24.04
+            packages: packages-amd64
             file: linda-keyd_amd64.deb
             libdir: /usr/lib/x86_64-linux-gnu
             install: apt-get update && apt-get install --yes ./linda-keyd_amd64.deb
             remove: apt-get purge --yes linda-keyd
           - image: fedora:latest
+            runner: ubuntu-24.04
+            packages: packages-amd64
             file: linda-keyd.x86_64.rpm
             libdir: /usr/lib64
             # Fedora 45 refuses a package without a signature unless told; the package is unsigned
@@ -83,19 +102,46 @@ jobs:
             install: dnf install --assumeyes --no-gpgchecks ./linda-keyd.x86_64.rpm
             remove: dnf remove --assumeyes linda-keyd
           - image: archlinux:latest
+            runner: ubuntu-24.04
+            packages: packages-amd64
             file: linda-keyd-x86_64.pkg.tar.zst
             libdir: /usr/lib
             install: pacman -Syu --noconfirm && pacman -U --noconfirm ./linda-keyd-x86_64.pkg.tar.zst
             remove: pacman -R --noconfirm linda-keyd
           - image: opensuse/tumbleweed
+            runner: ubuntu-24.04
+            packages: packages-amd64
             file: linda-keyd.x86_64.rpm
             libdir: /usr/lib64
             install: zypper --non-interactive install --allow-unsigned-rpm ./linda-keyd.x86_64.rpm
             remove: zypper --non-interactive remove linda-keyd
+          # The 64-bit ARM packages. Arch Linux publishes no image for ARM, so its ARM package is
+          # built but not installed here.
+          - image: debian:13
+            runner: ubuntu-24.04-arm
+            packages: packages-arm64
+            file: linda-keyd_arm64.deb
+            libdir: /usr/lib/aarch64-linux-gnu
+            install: apt-get update && apt-get install --yes ./linda-keyd_arm64.deb
+            remove: apt-get purge --yes linda-keyd
+          - image: ubuntu:26.04
+            runner: ubuntu-24.04-arm
+            packages: packages-arm64
+            file: linda-keyd_arm64.deb
+            libdir: /usr/lib/aarch64-linux-gnu
+            install: apt-get update && apt-get install --yes ./linda-keyd_arm64.deb
+            remove: apt-get purge --yes linda-keyd
+          - image: fedora:latest
+            runner: ubuntu-24.04-arm
+            packages: packages-arm64
+            file: linda-keyd.aarch64.rpm
+            libdir: /usr/lib64
+            install: dnf install --assumeyes --no-gpgchecks ./linda-keyd.aarch64.rpm
+            remove: dnf remove --assumeyes linda-keyd
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: packages
+          name: ${{ matrix.packages }}
       - name: Install
         run: ${{ matrix.install }}
       - name: Check the files, the user, the unit and the helper
@@ -152,7 +198,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: packages
+          pattern: packages-*
+          merge-multiple: true
           path: dist
       - name: Point the tag at this commit
         run: |

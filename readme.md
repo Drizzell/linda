@@ -38,11 +38,12 @@ What does not work yet:
 * A Chromium or Electron program that was started before any screen reader was running stays silent until you restart it. Linda tells you which one a few seconds after it starts.
 * Steam's gamescope session, which has not been tested.
 * Screen lockers other than MATE's, such as those of Xfce and Cinnamon, light-locker and xscreensaver, which have not been tested.
-* Anything but 64-bit Intel and AMD machines, and any Unix but Linux.
+* Anything but 64-bit Intel, AMD and ARM machines, and any Unix but Linux.
+* Windows programs under Wine on ARM machines: Linda's Wine bridge is built for Intel and AMD machines alone.
 
 ## What you need
 
-* A 64-bit Intel or AMD machine running Linux.
+* A 64-bit Intel, AMD or ARM (aarch64) machine running Linux.
 * An X11 session, or one of the Wayland sessions under "Wayland sessions" with linda-keyd installed. MATE, Xfce and Cinnamon are X11 desktops. KDE Plasma has an X11 session on distributions that still ship it. GNOME has had none since GNOME 49.
 * PipeWire as the sound server.
 * The accessibility bus, which is the package `at-spi2-core` nearly everywhere and is usually installed already.
@@ -127,7 +128,7 @@ inputs.linda.url = "github:Mudb0y/linda";
 ```
 
 ```nix
-environment.systemPackages = [ inputs.linda.packages.x86_64-linux.default ];
+environment.systemPackages = [ inputs.linda.packages.${pkgs.stdenv.hostPlatform.system}.default ];
 ```
 
 For a Wayland session, add linda-keyd from the same flake: import its module and turn the service on. In an X11 session it is optional, and Linda takes its keys through it while it runs, unless "Take keys from" in the Advanced settings is set to the X display alone.
@@ -238,9 +239,10 @@ Then make sure of the three things under "On every distribution", and start Lind
 
 ### linda-keyd on other distributions
 
-Nix cannot install a system service outside NixOS, so there linda-keyd comes as a package of your distribution's own kind, for Debian and Ubuntu, Fedora, and Arch Linux, on 64-bit Intel and AMD processors.
+Nix cannot install a system service outside NixOS, so there linda-keyd comes as a package of your distribution's own kind, for Debian and Ubuntu, Fedora, and Arch Linux, on 64-bit Intel and AMD processors and on 64-bit ARM processors.
+The commands below name the Intel and AMD packages. On an ARM machine, use `linda-keyd_arm64.deb`, `linda-keyd.aarch64.rpm` or `linda-keyd-aarch64.pkg.tar.zst` instead.
 The helper in it is linked statically, so it needs none of your distribution's libraries, and the service it installs is the one the NixOS module runs.
-Each package is installed and removed in a container of its distribution whenever it is built, but none has yet been tried on a real machine, so please say how it went.
+Each package but the ARM one for Arch Linux, for which Arch Linux publishes no image, is installed and removed in a container of its distribution whenever it is built, but none has yet been tried on a real machine, so please say how it went.
 
 On Debian and Ubuntu, this downloads the package into the folder you are in, since apt cannot install from a web address.
 
