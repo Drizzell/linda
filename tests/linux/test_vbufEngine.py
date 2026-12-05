@@ -2,7 +2,7 @@
 the first action after it is not dropped, each change to a page comes as an update that leaves the
 buffer as a fresh render would, following a link ends the old document, a large page comes top
 first without holding Firefox up, and a page nested deeper than a stack could follow is written
-flat below a limit.
+flat below a limit. In Chromium, a message box built as Discord's is, by Slate, is one edit field.
 
 LINDA_VBUF_LIB=ROOT/engine/target/vbuf/libnvdaVbuf.so \
 LINDA_VBUF_ENGINE=ROOT/engine/target/release/libbre_vbuf.so \
@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 
+import chromiumSession
 import desktopSession
 import harness
 import pytest
@@ -767,3 +768,63 @@ def test_aWebKitGTKDocumentIsRenderedOverTheBus(
 	assert all(ID != 0 for _, ID in identifiers), identifiers
 	assert engine.namedPath(root.identifier[1]) == path
 	assert engine.namedId(path) == root.identifier[1]
+
+
+#: The role the renderer gives an edit field, controlTypes.Role.EDITABLETEXT.
+EDIT_ROLE = "8"
+
+
+def _chromiumDocument(title: str):
+	"""The document web named title in Chromium, once it has stopped loading."""
+	Atspi = desktopSession._atspi()
+	deadline = time.monotonic() + LOAD_BOUND
+	while True:
+		desktop = Atspi.get_desktop(0)
+		desktop.clear_cache()
+		for index in range(desktop.get_child_count()):
+			app = desktop.get_child_at_index(index)
+			if app is None or app.get_toolkit_name() != "Chromium":
+				continue
+			for document in webSession._documents(app):
+				document.clear_cache()
+				busy = document.get_state_set().contains(Atspi.StateType.BUSY)
+				if document.get_name() == title and not busy:
+					return document
+		assert time.monotonic() < deadline, f"no Chromium document {title!r} done loading"
+		time.sleep(0.1)
+
+
+@pytest.mark.parametrize("page", ["emptyComposer.html", "slateBox.html"])
+def test_aSlateMessageBoxIsOneEditFieldInChromium(
+	desktop: DesktopSession, engine: ModuleType, vbufLib: ModuleType, tmp_path: Path, page: str
+):
+	"""Discord's message box read as more than one edit field in browse mode. Slate puts U+FEFF and a
+	line break in an empty line, and Chromium gives each a text leaf and puts both characters in the
+	line's text, which then has as many characters as children: the walk took them for embedded
+	objects and rendered the leaves, editable as everything in the box is, as edit fields."""
+	# Chromium builds a page's tree only for a client that shows a screen reader's interest.
+	chromiumSession._status("Set", "string:IsEnabled", "variant:boolean:true")
+	title = webSession._pageTitle(page)
+	chromiumSession._start(
+		desktop,
+		[
+			"chromium",
+			f"--user-data-dir={tmp_path / 'chromium'}",
+			*chromiumSession.CHROMIUM_SWITCHES,
+			*chromiumSession._platformSwitches(),
+			"--force-renderer-accessibility",
+			webSession.pageURL(page),
+		],
+		window=f"{title}{chromiumSession.CHROMIUM_TITLE_SUFFIX}",
+		logName="chromium.log",
+	)
+	document = _chromiumDocument(title)
+	rendered = engine.render(document.app.bus_name, document.path, DOC_HANDLE)
+	try:
+		assert rendered.info["complete"] is True, rendered.info
+		root = parseDocument(_units(rendered.stream))
+	finally:
+		rendered.stream.free()
+	fields = [f for f in root.walk() if f.attributes.get("role") == EDIT_ROLE]
+	assert len(fields) == 1, [f.attributes for f in fields]
+	assert fields[0].attributes.get("xml-roles") == "textbox", fields[0].attributes
