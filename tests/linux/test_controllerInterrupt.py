@@ -441,6 +441,50 @@ def test_syncConfigurationTriesAgainAfterAFailure(tmp_path: Path):
 	}, value
 
 
+def test_fallbackWatcherClosesWhatItReadsOnlyOnceItEnds(tmp_path: Path):
+	"""A watcher stopped while its thread is busy for longer than stop() waits leaves the devices and the
+	wake pipe open for the thread, which closes them as it ends, rather than its numbers being given to
+	other files under it."""
+	code = """
+	import os
+	import threading
+
+	from linuxPlatform import controllerInterrupt as ci
+	from linuxPlatform.keys import keydClient
+
+	def isOpen(fd):
+		try:
+			os.fstat(fd)
+		except OSError:
+			return False
+		return True
+
+	rfd, wfd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+	entered = threading.Event()
+	release = threading.Event()
+
+	def slowRescan():
+		entered.set()
+		release.wait(10)
+
+	watcher = ci._FallbackWatcher(keydClient.CONTROLLER_BUTTONS_AND_STICKS, 25)
+	watcher._rescan = slowRescan
+	watcher._devices["event99"] = ci._OpenController(fd=rfd, tracker=ci.ControllerTracker())
+	wakeRead, wakeWrite = watcher._wakeRead, watcher._wakeWrite
+	watcher.start()
+	thread = watcher._thread
+	entered.wait(5)
+	watcher.stop()
+	result = {"whileBusy": [isOpen(rfd), isOpen(wakeRead), isOpen(wakeWrite), thread.is_alive()]}
+	release.set()
+	thread.join(5)
+	result["once ended"] = [isOpen(rfd), isOpen(wakeRead), thread.is_alive()]
+	os.close(wfd)
+	"""
+	value = runControllerChild(tmp_path, code)
+	assert value == {"whileBusy": [True, True, False, True], "once ended": [False, False, False]}, value
+
+
 def test_fallbackWatcherThreadReadsPipeAndCancelsSpeech(tmp_path: Path):
 	code = """
 	import os

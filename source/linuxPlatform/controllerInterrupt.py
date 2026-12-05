@@ -218,20 +218,23 @@ class _FallbackWatcher:
 		self._wake()
 
 	def stop(self) -> None:
+		"""Stop the thread, which closes the devices and the wake pipe's read end as it ends: closed here
+		while it is still in a read, their numbers could be given to another file it would then read."""
 		with self._lock:
 			if self._stopping:
 				return
 			self._stopping = True
 		self._wake()
-		if self._thread is not None:
-			self._thread.join(1.0)
-			self._thread = None
-		self._closeAll()
-		for fd in (self._wakeRead, self._wakeWrite):
-			try:
-				os.close(fd)
-			except OSError:
-				pass
+		thread, self._thread = self._thread, None
+		if thread is None:
+			self._closeOwn()
+		else:
+			thread.join(1.0)
+		# Only this side writes to it, and the thread wakes at its closing as it does at a write.
+		try:
+			os.close(self._wakeWrite)
+		except OSError:
+			pass
 
 	def _wake(self) -> None:
 		try:
@@ -239,13 +242,18 @@ class _FallbackWatcher:
 		except OSError:
 			pass
 
-	def _closeAll(self) -> None:
+	def _closeOwn(self) -> None:
+		"""Close what the thread reads: the devices and the wake pipe's read end."""
 		for dev in self._devices.values():
 			try:
 				os.close(dev.fd)
 			except OSError:
 				pass
 		self._devices.clear()
+		try:
+			os.close(self._wakeRead)
+		except OSError:
+			pass
 
 	def _openDevice(self, nodeName: str) -> _OpenController | None:
 		path = f"{_DEV_INPUT}/{nodeName}"
@@ -329,6 +337,12 @@ class _FallbackWatcher:
 		return alive
 
 	def _run(self) -> None:
+		try:
+			self._watch()
+		finally:
+			self._closeOwn()
+
+	def _watch(self) -> None:
 		nextScan = 0.0
 		while True:
 			with self._lock:
