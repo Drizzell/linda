@@ -425,3 +425,98 @@ def test_hiddenDifficultiesAreHintedAndWindowsProgramsCount(tmp_path: Path):
 	assert found["named"]["portability"] == "windowsOnly"
 	assert found["named"]["windowsDependencies"] == ["UIAHandler"]
 	assert found["named"]["hints"] == []
+
+
+#: The context menu's "Check for Linux compatibility" on a store add-on whose package BUNDLE is served
+#: over HTTP, what PREPARE sets up done first: what it said, and what it offered once its thread ended.
+CHECK_IN_BACKGROUND = """
+import hashlib
+import json
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+
+import addonHandler
+import ui
+import wx
+from addonStore import dataManager
+from addonStore.models.addon import _createStoreModelFromData
+from linuxPlatform import addonPortability
+
+data = open(BUNDLE, "rb").read()
+
+
+class Handler(BaseHTTPRequestHandler):
+	def do_GET(self):
+		self.send_response(200)
+		self.send_header("Content-Length", str(len(data)))
+		self.end_headers()
+		self.wfile.write(data)
+
+	def log_message(self, *args):
+		pass
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+dataManager.initialize()
+addonHandler.initialize()
+entry = json.loads(json.dumps(ENTRY).replace("{id}", NAME).replace("{sha}", hashlib.sha256(data).hexdigest()))
+entry["URL"] = f"http://127.0.0.1:{server.server_address[1]}/{NAME}.nvda-addon"
+model = _createStoreModelFromData(entry)
+said = []
+offered = []
+ui.message = said.append
+# What the check shows, on the main thread: its finding, None for a package it could not read.
+wx.CallAfter = lambda show, storeVM, listItemVM, report: offered.append(
+	None if report is None else report.portability.value
+)
+PREPARE
+addonPortability.checkAndOfferInstall(None, SimpleNamespace(model=model))
+for thread in threading.enumerate():
+	if thread.name == "addonPortabilityCheck":
+		thread.join(30)
+server.shutdown()
+result = {"said": said, "offered": offered}
+"""
+
+
+def checkInBackground(tmp_path: Path, bundle: Path, name: str, prepare: str = "") -> harness.ChildResult:
+	return runStarted(
+		tmp_path,
+		f"BUNDLE = {str(bundle)!r}\nNAME = {name!r}\nENTRY = {STORE_ENTRY!r}\n"
+		+ CHECK_IN_BACKGROUND.replace("PREPARE", prepare),
+	)
+
+
+def test_aFindingThatCannotBeKeptOnDiskIsStillOffered(tmp_path: Path):
+	"""The file the findings are kept in cannot be written, as on a full disk: the check still offers
+	what it found, rather than saying nothing after "Checking"."""
+	bundle = tmp_path / "clock.nvda-addon"
+	makeBundle(
+		bundle,
+		"clock",
+		{
+			"globalPlugins/clock/__init__.py": PORTABLE_PLUGIN,
+			"globalPlugins/clock/helper.py": "import time\ndef now():\n\treturn time.ctime()\n",
+		},
+	)
+	# A directory where the file goes, which the file cannot replace.
+	cacheTaken = "os.makedirs(os.path.join(WritePaths.addonStoreDir, addonPortability.CACHE_FILE_NAME))"
+	done = checkInBackground(tmp_path, bundle, "clock", cacheTaken)
+	assert done.value == {"said": ["Checking clock for Linux compatibility..."], "offered": ["portable"]}
+	done.assertClean()
+
+
+def test_aPackageTheCheckFailsToReadIsToldAsUnread(tmp_path: Path):
+	"""Reading the package fails in a way the check does not foresee, here on a file whose thousand elif
+	branches nest deeper than Python's recursion limit lets the reader follow: the check says the package
+	could not be read, rather than saying nothing after "Checking"."""
+	branches = "x = 0\nif x == 0:\n\tpass\n" + "".join(f"elif x == {i}:\n\tpass\n" for i in range(1, 1000))
+	bundle = tmp_path / "deep.nvda-addon"
+	makeBundle(bundle, "deep", {"globalPlugins/deep.py": "import globalPluginHandler\n" + branches})
+	done = checkInBackground(tmp_path, bundle, "deep")
+	assert done.value == {"said": ["Checking deep for Linux compatibility..."], "offered": [None]}
+	assert [error for error in done.logErrors if "Unable to check deep for Linux" in error]
+	done.assertClean(ignoring=("logErrors",))
