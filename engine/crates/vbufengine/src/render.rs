@@ -682,6 +682,8 @@ impl<'a> Renderer<'a> {
         } else if let Some(d) = o.attr("display") {
             !matches!(d, "inline" | "inline-block" | "inline-flex")
         } else {
+            // A page of Atril's or Evince's document view, whose text is the page's: each page begins
+            // a line of its own.
             matches!(
                 role,
                 ROLE_TABLE
@@ -691,6 +693,7 @@ impl<'a> Renderer<'a> {
                     | ROLE_INTERNALFRAME
                     | ROLE_UNKNOWN
                     | ROLE_SEPARATOR
+                    | ROLE_PAGE
             )
         };
 

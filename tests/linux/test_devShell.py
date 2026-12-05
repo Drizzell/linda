@@ -129,6 +129,15 @@ def _cldrDir(value: str) -> None:
 	_holds(_directory(value), "locale/en/cldr.dic", "locale/pl/cldr.dic")
 
 
+def _atril(value: str) -> None:
+	_program(_directory(value) / "bin", "atril")
+	_holds(_directory(value), "libexec/atrild", "lib/atril/3/backends/pdfdocument.atril-backend")
+
+
+def _mimeData(value: str) -> None:
+	_holds(_directory(value), "mime/mime.cache", "mime/packages/freedesktop.org.xml")
+
+
 def _cldrAnnotationsDir(value: str) -> None:
 	_holds(_directory(value), "annotations/en.xml", "annotationsDerived/en.xml", "annotations/pl.xml")
 
@@ -339,6 +348,8 @@ SHELL_VARIABLES: dict[str, Callable[[str], None]] = {
 	"LINDA_LIBLOUIS_VERSION": _liblouisVersion,
 	"LINDA_NVDA_CLDR_DIR": _cldrDir,
 	"LINDA_CLDR_ANNOTATIONS_DIR": _cldrAnnotationsDir,
+	"LINDA_ATRIL": _atril,
+	"LINDA_MIME_DATA": _mimeData,
 	"LINDA_ESPEAK_LIB": _espeakLib,
 	"LINDA_ESPEAK_DATA_DIR": _espeakDataDir,
 	"LINDA_OPENEVV_DRIVER_DIR": _openevvDriverDir,

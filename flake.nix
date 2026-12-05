@@ -394,6 +394,10 @@
             # A JDK and the Java ATK wrapper, which nixpkgs does not have, for the Swing
             # fixture of tests/linux/test_javaMenus.py: Java programs reach AT-SPI
             # through the wrapper alone.
+            # Atril with its daemon, and a MIME database for it to know a PDF by, for
+            # tests/linux/test_atril.py.
+            LINDA_ATRIL = "${pkgs.mate.atril}";
+            LINDA_MIME_DATA = "${pkgs.shared-mime-info}/share";
             LINDA_JAVA = "${pkgs.jdk}/bin/java";
             LINDA_JAVA_ATK_WRAPPER = "${pkgs.callPackage ./nix/java-atk-wrapper.nix { }}";
 

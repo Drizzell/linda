@@ -1274,8 +1274,18 @@ class AtSpiBuffer(VirtualBuffer):
 		return nextHandler()
 
 
+def _holdsPages(node: Node) -> bool:
+	"""Whether a document frame holds pages, as the document view of Atril and Evince does."""
+	c = handler.client()
+	if c.childCount(node) < 1:
+		return False
+	first = c.childAt(node, 0)
+	return first is not None and c.role(first) == "page"
+
+
 def treeInterceptorClassFor(obj) -> type | None:
-	"""The buffer class for a web document, web ARIA application, or web dialog, or None: non-editable
+	"""The buffer class for a web document, web ARIA application, web dialog, or a document view of
+	pages, as Atril's and Evince's, or None: non-editable
 	web documents, non-editable ARIA role="application" regions (which stay out of browse mode until
 	NVDA+Space forces a buffer, as ia2Web.Application on Windows), and non-editable web dialogs (which
 	auto-create a buffer when their parent has one, as behaviors.WebDialog on Windows)."""
@@ -1290,6 +1300,10 @@ def treeInterceptorClassFor(obj) -> type | None:
 		attrs = obj.atspiAttributes
 		xmlRole = attrs.get("xml-roles", "").split(" ")[0]
 		if raw == "document web" and xmlRole != "article":
+			return AtSpiBuffer
+		if raw == "document frame" and _holdsPages(obj.node):
+			# Atril's and Evince's document view, each page a child with the page's text: read in browse
+			# mode, as NVDA reads a PDF on Windows.
 			return AtSpiBuffer
 		if raw == "embedded" and xmlRole == "application":
 			return AtSpiBuffer
