@@ -239,3 +239,74 @@ def test_secureCopyRefusesLinksAndAddons(tmp_path: Path):
 		"queued secure=True": [],
 		"pending in secure mode": [[], []],
 	}, done.value
+
+
+#: Two Remote Access links, the second coming while the first one's prompt is open, through the real
+#: RemoteClient.verifyAndConnect with a stand-in client and prompt. The prompt runs what the main loop
+#: was asked to meanwhile, as wx's modal loop does, and is answered no.
+LINKS_IN_TURN = """
+	import gui
+	import wx
+
+	import _remoteClient
+	from _remoteClient.client import RemoteClient
+	from linuxPlatform import controlSocket
+
+	later = []
+	wx.CallAfter = lambda func, *args, **kwargs: later.append((func, args, kwargs))
+
+
+	def runLater():
+		while later:
+			func, args, kwargs = later.pop(0)
+			func(*args, **kwargs)
+
+
+	happened = []
+
+
+	class Client:
+		verifyAndConnect = RemoteClient.verifyAndConnect
+		_connecting = False
+
+		def isConnected(self):
+			return False
+
+		@property
+		def isConnecting(self):
+			return self._connecting
+
+		def connect(self, conInfo):
+			happened.append(["connect", conInfo.hostname])
+
+
+	def messageBox(message, caption, *args, **kwargs):
+		host = "first" if "first.example" in message else "second" if "second.example" in message else None
+		happened.append(["asked", caption, host])
+		if host == "first":
+			controlSocket.queueRemoteUrl("nvdaremote://second.example?key=k&mode=slave")
+		runLater()
+		happened.append(["answered", caption, host])
+		return wx.NO
+
+
+	gui.messageBox = messageBox
+	_remoteClient._remoteClient = Client()
+	controlSocket.queueRemoteUrl("nvdaremote://first.example?key=k&mode=slave")
+	runLater()
+	result = happened
+"""
+
+
+def test_remoteLinksArePromptedInTurn(tmp_path: Path):
+	"""A Remote Access link that comes while another one's prompt is open waits for it to be answered,
+	and is then asked about itself, rather than being turned away as a session already in progress."""
+	done = harness.runChild(tmp_path, LINKS_IN_TURN, prepare="config", timeout=120)
+	done.assertClean()
+	request = "Remote Access Connection Request"
+	assert done.value == [
+		["asked", request, "first"],
+		["answered", request, "first"],
+		["asked", request, "second"],
+		["answered", request, "second"],
+	], done.value

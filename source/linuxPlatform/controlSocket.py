@@ -116,8 +116,13 @@ def _processNextRemoteUrl() -> None:
 				_("Remote Access is disabled. Enable it in settings before opening a Remote Access link."),
 			)
 			return
+		import inspect
+
 		conInfo = connectionInfo.ConnectionInfo.fromURL(url)
-		remoteClient.verifyAndConnect(conInfo)
+		# verifyAndConnect is wrapped to run later from the main loop, so called through the wrapper it
+		# would return before its prompt is answered, and the next link's would come up over it. This
+		# runs from the main loop already; the next link waits until the prompt is answered.
+		inspect.unwrap(type(remoteClient).verifyAndConnect)(remoteClient, conInfo)
 	except Exception:
 		from logHandler import log
 
