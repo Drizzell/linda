@@ -385,6 +385,62 @@ def test_syncConfigurationManagesFallbackWatcherLifecycle(tmp_path: Path):
 	]
 
 
+def test_syncConfigurationTriesAgainAfterAFailure(tmp_path: Path):
+	"""Settings whose fallback watcher could not be made, or whose thread could not start, are tried again
+	once controllerInterrupt._SYNC_RETRY_S has passed, and not before; a watcher whose start failed is stopped."""
+	code = """
+	import errno
+	from types import SimpleNamespace
+
+	import config
+	from linuxPlatform import controllerInterrupt as ci
+
+	clock = [1000.0]
+	ci.time = SimpleNamespace(monotonic=lambda: clock[0])
+	failures = ["init", "start"]
+	calls = []
+
+	class FakeWatcher:
+		def __init__(self, mode: int, deadZone: int) -> None:
+			calls.append("init")
+			if failures[:1] == ["init"]:
+				failures.pop(0)
+				raise OSError(errno.EMFILE, "Too many open files")
+
+		def start(self) -> None:
+			calls.append("start")
+			if failures[:1] == ["start"]:
+				failures.pop(0)
+				raise RuntimeError("can't start new thread")
+
+		def configure(self, mode: int, deadZone: int) -> None:
+			calls.append("configure")
+
+		def stop(self) -> None:
+			calls.append("stop")
+
+	origWatcher = ci._FallbackWatcher
+	ci._FallbackWatcher = FakeWatcher
+	states = []
+	try:
+		config.conf["keyboard"]["controllerSpeechInterrupt"] = "buttons"
+		config.conf["keyboard"]["controllerDeadZone"] = 25
+		for advance in (0.0, 1.0, ci._SYNC_RETRY_S, ci._SYNC_RETRY_S, 1.0):
+			clock[0] += advance
+			ci.syncConfiguration(None)
+			states.append(ci._fallback is not None)
+	finally:
+		ci.stop()
+		ci._FallbackWatcher = origWatcher
+	result = {"calls": calls, "states": states}
+	"""
+	value = runControllerChild(tmp_path, code)
+	assert value == {
+		"calls": ["init", "init", "start", "stop", "init", "start", "stop"],
+		"states": [False, False, False, True, True],
+	}, value
+
+
 def test_fallbackWatcherThreadReadsPipeAndCancelsSpeech(tmp_path: Path):
 	code = """
 	import os
