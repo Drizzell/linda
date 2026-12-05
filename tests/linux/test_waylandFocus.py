@@ -499,6 +499,7 @@ GUARDS = """
 	BUS = ":1.42"
 	application = Node(BUS, ROOT_PATH, None)
 	parents = {}
+	roles = {application.key: "application"}
 
 
 	class Client:
@@ -509,23 +510,28 @@ GUARDS = """
 			return frozenset({"active", "showing", "visible"})
 
 		def role(self, node):
-			return "frame"
+			return roles[node.key]
 
 
 	atspiClient._client = Client()
 
 
-	def node(path, parent):
+	def node(path, parent, role):
 		made = Node(BUS, path, None)
 		parents[made.key] = parent
+		roles[made.key] = role
 		return made
 
 
-	parent = node("/parent", application)
-	dialog = node("/dialog", application)
-	inDialog = node("/dialog/button", dialog)
-	inParent = node("/parent/button", parent)
-	other = node("/other", application)
+	parent = node("/parent", application, "frame")
+	dialog = node("/dialog", application, "dialog")
+	inDialog = node("/dialog/button", dialog, "push button")
+	inParent = node("/parent/button", parent, "push button")
+	other = node("/other", application, "frame")
+	# A native GTK dialog under an application object beside the root, as Electron keeps its own.
+	secondary = node("/secondary", None, "application")
+	nativeDialog = node("/nativeDialog", secondary, "dialog")
+	inNativeDialog = node("/nativeDialog/button", nativeDialog, "push button")
 	T = 1000.0
 
 
@@ -573,6 +579,11 @@ GUARDS = """
 	# The focus is already inside it, with no foreground known.
 	begin((parent, T), focus=inParent)
 	result["focusInside"] = {"taken": found(T + 0.1), "left": len(handler._shownProbes)}
+	# A native dialog is a top-level of its own, read as one, and left alone with the focus inside it.
+	begin((nativeDialog, T), foreground=other, activatedAt=T - 5, focus=other)
+	result["nativeDialog"] = {"taken": found(T + 0.1), "foreground": handler._foreground.path}
+	begin((nativeDialog, T), focus=inNativeDialog)
+	result["focusInNativeDialog"] = {"taken": found(T + 0.1), "left": len(handler._shownProbes)}
 """
 
 
@@ -584,6 +595,8 @@ def test_shownWindowsLeaveTheFocusWhereItBelongs(tmp_path: Path) -> None:
 		"announcedBefore": {"taken": ["/parent"], "foreground": "/parent"},
 		"foreground": {"taken": [], "left": 0},
 		"focusInside": {"taken": [], "left": 0},
+		"nativeDialog": {"taken": ["/nativeDialog"], "foreground": "/nativeDialog"},
+		"focusInNativeDialog": {"taken": [], "left": 0},
 	}, done.value
 
 
