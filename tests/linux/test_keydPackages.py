@@ -17,6 +17,7 @@ import gzip
 import io
 import lzma
 import os
+import platform
 import re
 import struct
 import subprocess
@@ -32,9 +33,12 @@ PACKAGES_VARIABLE = "LINDA_KEYD_PACKAGES"
 pytestmark = pytest.mark.needsVariable(PACKAGES_VARIABLE)
 HELPER = "linda-keyd"
 UNIT = "/usr/lib/systemd/system/linda-keyd.service"
+#: The machine the packages are built for, which is the one building them, by its ELF e_machine.
+ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
+MACHINE = platform.machine()
 #: Each format, by the name of its file, with the library directory Meson takes on its distributions.
 FORMATS = {
-	"deb": (".deb", "/usr/lib/x86_64-linux-gnu"),
+	"deb": (".deb", f"/usr/lib/{MACHINE}-linux-gnu"),
 	"rpm": (".rpm", "/usr/lib64"),
 	"archlinux": (".pkg.tar.zst", "/usr/lib"),
 }
@@ -270,10 +274,10 @@ def test_holdsWhatMesonInstallsWhereItInstallsIt(
 
 
 def _elfStatic(content: bytes) -> list[str]:
-	"""What keeps an x86_64 ELF executable from running without the distribution's loader and
-	libraries: a program interpreter, or a shared library it names."""
+	"""What keeps a 64-bit ELF executable for this machine from running without the distribution's
+	loader and libraries: a program interpreter, or a shared library it names."""
 	assert content[:4] == b"\x7fELF" and content[4] == 2, "not a 64-bit ELF file"
-	assert struct.unpack_from("<H", content, 0x12)[0] == 62, "not for x86_64"
+	assert struct.unpack_from("<H", content, 0x12)[0] == ELF_MACHINES[MACHINE], f"not for {MACHINE}"
 	phoff, phentsize, phnum = (
 		struct.unpack_from("<Q", content, 0x20)[0],
 		*struct.unpack_from("<HH", content, 0x36),
