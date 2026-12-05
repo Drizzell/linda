@@ -159,6 +159,14 @@ def test_installAddonInRunningCopyViaIpc(launches, tmp_path: Path):
 	assert nvda.process.poll() is None
 	nvda.waitForLog(f"Requesting installation of add-on from {bundle2.resolve()}", 10.0)
 
+	# A name that is not UTF-8, as a Latin-1 file system has them, goes as the bytes it has.
+	latin1 = tmp_path / os.fsdecode(b"caf\xe9.nvda-addon")
+	_makeAddonBundle(tmp_path, "probe3").rename(latin1)
+	doneLatin1 = _runLauncher(str(latin1))
+	assert doneLatin1.returncode == 0, doneLatin1.stderr
+	assert nvda.process.poll() is None
+	nvda.waitForLog(f"Requesting installation of add-on from {tmp_path.resolve()}/caf\\xe9.nvda-addon", 10.0)
+
 	_quit(nvda)
 
 

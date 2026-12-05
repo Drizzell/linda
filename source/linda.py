@@ -277,7 +277,9 @@ def main() -> NoReturn:
 				absPath = os.path.abspath(path)
 				outcome = controlSocket.UNREACHABLE
 				while time.monotonic() < deadline:
-					outcome = controlSocket.ask(socketPaths, request=f"install-addon {absPath}\n".encode())
+					# As the file system has the name, which need not be UTF-8.
+					request = b"install-addon " + os.fsencode(absPath) + b"\n"
+					outcome = controlSocket.ask(socketPaths, request=request)
 					if outcome != controlSocket.UNREACHABLE:
 						break
 					time.sleep(singleInstance._POLL_INTERVAL)

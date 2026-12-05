@@ -134,14 +134,19 @@ def _isValidRemoteUrl(url: str) -> bool:
 	return validateRemoteUrl(url) is None
 
 
+def _printable(path: str) -> str:
+	"""path as the log can write it, with the bytes of a file name that are not UTF-8 as escapes."""
+	return os.fsencode(path).decode("utf-8", "backslashreplace")
+
+
 def queueAddonInstall(path: str) -> None:
 	"""Queue an add-on installation sequentially to prevent modal dialog collisions."""
 	from logHandler import log
 
 	if _isSecureCopy():
-		log.warning("Installing add-ons is not allowed in secure mode; ignoring %s", path)
+		log.warning("Installing add-ons is not allowed in secure mode; ignoring %s", _printable(path))
 		return
-	log.info("Requesting installation of add-on from %s", path)
+	log.info("Requesting installation of add-on from %s", _printable(path))
 	_pendingAddons.append(path)
 	_processNextAddon()
 
@@ -159,7 +164,7 @@ def _processNextAddon() -> None:
 	except Exception:
 		from logHandler import log
 
-		log.exception("Error handling add-on installation for %s", path)
+		log.exception("Error handling add-on installation for %s", _printable(path))
 	finally:
 		_installingAddon = False
 		if _pendingAddons:
@@ -384,7 +389,7 @@ class _Connection:
 				or _isSecureCopy()
 				or not os.path.isfile(path)
 			):
-				log.debugWarning(f"Add-on installation rejected for {path}")
+				log.debugWarning(f"Add-on installation rejected for {_printable(path)}")
 				reply = FAILED_REPLY
 			else:
 				import wx
