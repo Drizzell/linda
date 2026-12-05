@@ -1165,15 +1165,23 @@ static bool enrich_statusbar(HWND hwnd, LONG child_id, bridge_snapshot_t *snap) 
 	HANDLE hproc = NULL;
 	(void)is_wow64_hwnd(hwnd, &hproc);
 	if (hproc) {
-		void *remote = VirtualAllocEx(hproc, NULL, 512 * sizeof(wchar_t), MEM_COMMIT, PAGE_READWRITE);
+		/* SB_GETTEXTW copies a part's whole text with no bound, so the buffer is sized for the longest part */
+		WORD part_len[16];
+		size_t max_len = 0;
+		for (int i = 0; i < (int)nparts; ++i) {
+			LRESULT len_res = 0;
+			part_len[i] = send_msg_timeout(hwnd, SB_GETTEXTLENGTHW, (WPARAM)i, 0, &len_res) ? LOWORD(len_res) : 0;
+			if (part_len[i] > max_len) {
+				max_len = part_len[i];
+			}
+		}
+		void *remote = (max_len > 0)
+			? VirtualAllocEx(hproc, NULL, (max_len + 1) * sizeof(wchar_t), MEM_COMMIT, PAGE_READWRITE)
+			: NULL;
 		if (remote) {
 			for (int i = 0; i < (int)nparts; ++i) {
-				LRESULT len_res = 0;
-				send_msg_timeout(hwnd, SB_GETTEXTLENGTHW, (WPARAM)i, 0, &len_res);
-				if (LOWORD(len_res) > 0) {
-					if (send_msg_timeout(hwnd, SB_GETTEXTW, (WPARAM)i, (LPARAM)remote, NULL)) {
-						win32_remote_read_wstr(hproc, remote, parts[i], 256);
-					}
+				if (part_len[i] > 0 && send_msg_timeout(hwnd, SB_GETTEXTW, (WPARAM)i, (LPARAM)remote, NULL)) {
+					win32_remote_read_wstr(hproc, remote, parts[i], 256);
 				}
 			}
 			VirtualFreeEx(hproc, remote, 0, MEM_RELEASE);
