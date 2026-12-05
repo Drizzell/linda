@@ -928,7 +928,7 @@ def test_hungApplicationIsNamedOnceItAnswers(tmp_path: Path) -> None:
 
 
 #: A Qt program's frame, which finds no focus in itself, and its field, with a client that answers for
-#: them.
+#: them and their application.
 FRAME_AND_FIELD = """
 	import types
 
@@ -969,7 +969,10 @@ FRAME_AND_FIELD = """
 			return False
 
 		def applications(self):
-			return []
+			return [application]
+
+		def name(self, node):
+			return "kate" if node == application else ""
 
 
 	atspiClient._client = Client()
@@ -1023,6 +1026,8 @@ KEEPS_FOCUS = (
 			handler._focusWhileHung[BUS][0][1].path,
 			activation[1].path if activation else None,
 		]
+		result[f"{session} switcher"] = handler._isSwitcher(frame)
+	result["program"] = handler._applicationName(BUS)
 """
 )
 
@@ -1058,6 +1063,9 @@ def test_activationKeepsAFocusStillInsideIt(tmp_path: Path) -> None:
 		"wayland waiting": ["/frame/field", "/frame"],
 		"x11 accepted": False,
 		"wayland accepted": True,
+		"x11 switcher": False,
+		"wayland switcher": False,
+		"program": "kate",
 	}, done.value
 
 
