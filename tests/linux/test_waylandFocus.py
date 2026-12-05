@@ -508,6 +508,9 @@ GUARDS = """
 		def states(self, node):
 			return frozenset({"active", "showing", "visible"})
 
+		def role(self, node):
+			return "frame"
+
 
 	atspiClient._client = Client()
 
@@ -600,6 +603,8 @@ SHELL_COMMON = """
 	core.requestPump = lambda *args, **kwargs: None
 	clock = [1000.0]
 	handler.time = types.SimpleNamespace(monotonic=lambda: clock[0])
+	# No key source here, whose key state would be asked for nothing: no key is held.
+	handler._keyboardTaken = lambda: False
 	DESKTOP = Node("org.a11y.atspi.Registry", ROOT_PATH, None)
 	names = {}
 	parents = {}
@@ -854,6 +859,9 @@ FRAME_AND_FIELD = """
 
 		def isHung(self, busName):
 			return False
+
+		def applications(self):
+			return []
 
 
 	atspiClient._client = Client()
