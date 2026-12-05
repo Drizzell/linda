@@ -422,7 +422,9 @@ class FirstLetterNavigation(NVDAObject):
 		character = typedCharacter(gesture)
 		if character is None:
 			return
-		now = time.monotonic()
+		# When the key went down rather than when NVDA came to it: the keys typed while a search took a
+		# second or more wait for it, and add to its prefix all the same.
+		now = gesture._linuxKeyEvent.time
 		try:
 			items = self._firstLetterItems()
 			if items is None:
