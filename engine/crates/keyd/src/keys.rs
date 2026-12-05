@@ -391,6 +391,14 @@ pub fn is_controller_unipolar_axis(code: u16, min: i32) -> bool {
     min >= 0 && matches!(code, ABS_Z | ABS_RZ | ABS_GAS | ABS_BRAKE)
 }
 
+/// The deflection, in percent, at or below which an axis that went past `dead_zone` counts as back
+/// at rest and may interrupt speech again: five points inside the dead zone, and no more than three
+/// quarters of it. Worked out in u16, as three times a dead zone above 85 does not fit in a u8.
+pub fn axis_release_pct(dead_zone: u8) -> u8 {
+    let three_quarters = (u16::from(dead_zone) * 3 / 4) as u8;
+    dead_zone.saturating_sub(5).min(three_quarters)
+}
+
 /// Percentage deflection `[0, 100]` of an analog axis value within `[min, max]`.
 pub fn axis_deflection_pct(value: i32, min: i32, max: i32, unipolar: bool) -> u8 {
     if max <= min {
@@ -769,5 +777,17 @@ pub mod tests {
         assert_eq!(axis_deflection_pct(0, 0, 255, true), 0);
         assert_eq!(axis_deflection_pct(128, 0, 255, true), 50);
         assert_eq!(axis_deflection_pct(255, 0, 255, true), 100);
+    }
+
+    #[test]
+    fn release_point_stays_inside_every_dead_zone() {
+        assert_eq!(axis_release_pct(5), 0);
+        assert_eq!(axis_release_pct(25), 18);
+        assert_eq!(axis_release_pct(85), 63);
+        // Three times these is past 255: the settings allow up to 90, the protocol up to 95.
+        assert_eq!(axis_release_pct(86), 64);
+        assert_eq!(axis_release_pct(90), 67);
+        assert_eq!(axis_release_pct(95), 71);
+        assert_eq!(axis_release_pct(u8::MAX), 191);
     }
 }

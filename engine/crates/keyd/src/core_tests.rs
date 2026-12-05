@@ -6213,3 +6213,49 @@ fn controllers_are_watched_non_exclusively_with_dead_zone_hysteresis() {
     });
     assert!(!t.w.is_open(pad) && !t.w.is_open(pad2));
 }
+
+#[test]
+fn a_stick_rearms_inside_the_widest_dead_zones() {
+    // Three times a dead zone above 85 does not fit in a u8: the release point wrapped to a few
+    // percent in a release build, so a stick that drifted past it never interrupted speech again,
+    // and a debug build panicked on the first stick event.
+    for deadzone in [90, 95] {
+        let mut t = T::new();
+        let pad =
+            t.w.plug_device(crate::keys::tests::gamepad("Xbox Controller"));
+        assert_eq!(
+            t.admit_asking(CLIENT, FEATURE_WAIT | FEATURE_CONTROLLER),
+            FEATURE_WAIT | FEATURE_CONTROLLER
+        );
+        t.send(FromClient::SetController {
+            mode: ControllerMode::ButtonsAndSticks,
+            deadzone,
+        });
+        t.out.clear();
+
+        // Full deflection is past the dead zone: it interrupts speech.
+        t.w.report(pad, &[(EV_ABS, ABS_X, 32767)]);
+        t.core.controller_ready(pad, t.now);
+        // 80% is inside the dead zone but above where the stick counts as back at rest.
+        t.w.report(pad, &[(EV_ABS, ABS_X, 26214)]);
+        t.core.controller_ready(pad, t.now);
+        t.w.report(pad, &[(EV_ABS, ABS_X, 32767)]);
+        t.core.controller_ready(pad, t.now);
+        // Half way, a stick that drifts and rests off center, is back at rest.
+        t.w.report(pad, &[(EV_ABS, ABS_X, 16384)]);
+        t.core.controller_ready(pad, t.now);
+        t.w.report(pad, &[(EV_ABS, ABS_X, 32767)]);
+        t.core.controller_ready(pad, t.now);
+        t.take();
+        assert_eq!(
+            t.sent(),
+            vec![
+                ToClient::ControllerInput {
+                    kind: CONTROLLER_KIND_AXIS
+                };
+                2
+            ],
+            "dead zone {deadzone}"
+        );
+    }
+}
