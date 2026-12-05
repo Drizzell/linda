@@ -3,8 +3,7 @@
 # Installs nix-bin + bubblewrap via apt when needed, sets up an unprivileged bwrap
 # wrapper storing /nix under $HOME/.local/share/nix/root/nix (so the store persists
 # across idle VM sleep/wake when / resets while /home persists), enables hermetic
-# Nix sandboxing, fetches origin/upstream for tools/check-upstream-edits, and
-# pre-fetches Cargo crates for offline engine/ builds.
+# Nix sandboxing, and pre-fetches Cargo crates for offline engine/ builds.
 set -euo pipefail
 
 # Ensure non-interactive bash shells (via BASH_ENV) apply ~/.bashrc exports.
@@ -76,12 +75,6 @@ mkdir -p "$HOME/.cargo"
 grep -qxF 'export CARGO_HOME="$HOME/.cargo"' "$HOME/.bashrc" ||
 	echo 'export CARGO_HOME="$HOME/.cargo"' >>"$HOME/.bashrc"
 export CARGO_HOME="$HOME/.cargo"
-
-# Fetch origin/upstream so tools/check-upstream-edits and tests/linux/test_ruff.py work.
-if git rev-parse --git-dir >/dev/null 2>&1 && git remote get-url origin >/dev/null 2>&1; then
-	git config --local remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
-	git fetch -q origin +refs/heads/upstream:refs/remotes/origin/upstream || true
-fi
 
 # Pre-fetch Cargo dependencies for offline engine/ builds and tests.
 if [ -f engine/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then

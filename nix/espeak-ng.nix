@@ -5,8 +5,7 @@
 # asynchronous mode and no audio output of its own, so that the library has no
 # code that could open a sound device. The *_emoji dictionary sources are
 # removed before compiling, as NVDA removes them; the cmn, ru and yue extended
-# lists are compiled in, as NVDA copies them in. tools/check-upstream-edits
-# fails when an upstream merge moves either pin.
+# lists are compiled in, as NVDA copies them in.
 #
 # Both sources come from builtins.fetchTree rather than a fixed-output
 # fetcher. Nix finds a fixed-output derivation's result by its hash alone, so
