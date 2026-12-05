@@ -167,6 +167,14 @@ def test_installAddonInRunningCopyViaIpc(launches, tmp_path: Path):
 	assert nvda.process.poll() is None
 	nvda.waitForLog(f"Requesting installation of add-on from {tmp_path.resolve()}/caf\\xe9.nvda-addon", 10.0)
 
+	# And as a file manager gives it in a file:// URL, escaped byte by byte.
+	latin1Uri = tmp_path / os.fsdecode(b"th\xe9.nvda-addon")
+	_makeAddonBundle(tmp_path, "probe4").rename(latin1Uri)
+	doneLatin1Uri = _runLauncher(f"file://{tmp_path.resolve()}/th%E9.nvda-addon")
+	assert doneLatin1Uri.returncode == 0, doneLatin1Uri.stderr
+	assert nvda.process.poll() is None
+	nvda.waitForLog(f"Requesting installation of add-on from {tmp_path.resolve()}/th\\xe9.nvda-addon", 10.0)
+
 	_quit(nvda)
 
 

@@ -101,7 +101,8 @@ def _normalizeAddonPath(pathOrUri: str, cwd: str) -> str:
 
 	if pathOrUri.startswith("file://"):
 		parsed = urllib.parse.urlparse(pathOrUri)
-		path = urllib.parse.unquote(parsed.path)
+		# The escapes are the name's bytes as the file system has them, which need not be UTF-8.
+		path = os.fsdecode(urllib.parse.unquote_to_bytes(parsed.path))
 	else:
 		path = pathOrUri
 	if not os.path.isabs(path):
