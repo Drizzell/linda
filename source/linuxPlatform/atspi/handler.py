@@ -282,11 +282,11 @@ def _keyboardTaken() -> bool:
 
 	if inputHook.holdsKeyboard():
 		return True
-	try:
-		return bool(winUser.getKeyState(winUser.VK_MENU) & 0x8000)
-	# Without a key source, as before the keyboard is read or after it is let go, no key is known held.
-	except Exception:  # noqa: BLE001
+	# Without a key source, as before the keyboard is read or after it is let go, no key is known held;
+	# asking for the state of one then would only raise NoLinuxImplementation.
+	if not inputHook.hasKeySource():
 		return False
+	return bool(winUser.getKeyState(winUser.VK_MENU) & 0x8000)
 
 
 def _awaitKeyboard(now: float) -> None:

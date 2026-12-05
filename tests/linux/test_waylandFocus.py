@@ -603,8 +603,6 @@ SHELL_COMMON = """
 	core.requestPump = lambda *args, **kwargs: None
 	clock = [1000.0]
 	handler.time = types.SimpleNamespace(monotonic=lambda: clock[0])
-	# No key source here, whose key state would be asked for nothing: no key is held.
-	handler._keyboardTaken = lambda: False
 	DESKTOP = Node("org.a11y.atspi.Registry", ROOT_PATH, None)
 	names = {}
 	parents = {}
@@ -633,6 +631,42 @@ SHELL_COMMON = """
 		parents[made.key] = DESKTOP
 		return made
 """
+
+#: Whether the keyboard is taken from the windows, with no key source, with one that has Alt up and one
+#: that has it down, and while NVDA holds the keyboard itself.
+KEYBOARD_TAKEN = """
+	import winUser
+	from linuxPlatform import inputHook
+	from linuxPlatform.atspi import handler
+
+
+	class Source:
+		def __init__(self, down):
+			self.down = down
+
+		def keyState(self, vkCode):
+			return 0x8000 if vkCode in self.down else 0
+
+
+	result = {"none": handler._keyboardTaken()}
+	inputHook._source = Source(set())
+	result["altUp"] = handler._keyboardTaken()
+	inputHook._source = Source({winUser.VK_MENU})
+	result["altDown"] = handler._keyboardTaken()
+	inputHook._source = None
+	inputHook._holding = True
+	result["holding"] = handler._keyboardTaken()
+	inputHook._holding = False
+"""
+
+
+def test_keyboardTakenWithoutAKeySource(tmp_path: Path) -> None:
+	"""With no key source no key is known held, and no NoLinuxImplementation is raised asking; with one,
+	Alt held takes the keyboard, as NVDA holding it does."""
+	done = harness.runChild(tmp_path, KEYBOARD_TAKEN, prepare="config", timeout=120)
+	done.assertClean()
+	assert done.value == {"none": False, "altUp": False, "altDown": True, "holding": True}, done.value
+
 
 #: A rescan while GNOME Shell's stage is active and a program's window is the foreground, not active.
 SWITCHER_RESCAN = (
