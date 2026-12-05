@@ -61,6 +61,15 @@ pub extern "C" fn pwsink_init() -> c_int {
     }
 }
 
+/// Disconnects from PipeWire and ends the library's thread, for a process that plays through
+/// another sink after all. The library is not started again: pwsink_init and pwsink_open fail with
+/// -ESHUTDOWN from then on, and a stream still open keeps time by the clock until it is closed.
+/// Does nothing when the library was never started, or was shut down already.
+#[unsafe(no_mangle)]
+pub extern "C" fn pwsink_shutdown() {
+    engine::shutdown();
+}
+
 /// Opens a stream for frames of the WAVEFORMATEX fields given, played to the node named target,
 /// or to the default sink when target is null or empty or names no node. Returns a handle at
 /// once, whether or not PipeWire is there; null with *err set to a negative errno only for a

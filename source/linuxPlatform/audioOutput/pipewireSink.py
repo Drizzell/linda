@@ -107,6 +107,8 @@ def _load() -> tuple[ctypes.CDLL, _Silencers]:
 	lib.pwsink_devices.argtypes = [ctypes.c_uint64, ctypes.POINTER(ctypes.c_size_t)]
 	lib.pwsink_free_devices.restype = None
 	lib.pwsink_free_devices.argtypes = [ctypes.POINTER(_Device), ctypes.c_size_t]
+	lib.pwsink_shutdown.restype = None
+	lib.pwsink_shutdown.argtypes = []
 	return lib, _Silencers(lib)
 
 
@@ -215,3 +217,8 @@ class PipewireSink(Sink):
 
 	def deliveredFrames(self) -> int:
 		return self.lib.pwsink_delivered()
+
+	def shutdown(self) -> None:
+		"""Disconnect from PipeWire and end libpwsink's thread, for a process that plays through another
+		sink after all. Its streams are to be closed first, and none can be opened after."""
+		self.lib.pwsink_shutdown()

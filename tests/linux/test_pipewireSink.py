@@ -14,6 +14,7 @@ follow the graph's driver, so the monitor hears each cycle in that cycle and a l
 it is the sink's own.
 """
 
+import errno
 import json
 import math
 import os
@@ -1114,6 +1115,38 @@ def test_aPooledStreamOpensAtOnceAndIsHeardInTheNextCycle(pipewire: PipewireFixt
 	assert value["poolFull"] == 8 and value["attachedFull"] == 8
 	assert value["poolExpired"] == 0 and value["attachedExpired"] == 0
 	assert not ourNodes(pipewire)
+
+
+def test_aSinkShutDownLeavesNothingOfLindasOnTheDaemon(pipewire: PipewireFixture, tmp_path: Path):
+	"""PipewireSink.shutdown, which the choice of sink calls once PulseAudio is used instead, destroys
+	every stream the library made, the one kept in the pool too, and disconnects, while the process
+	goes on; the library opens no stream after."""
+	actions = {name: (lambda: len(ourNodes(pipewire))) for name in ("before", "after")}
+	with Steps(tmp_path / "steps", actions) as steps:
+		value = runPipewireChild(
+			tmp_path,
+			"""
+			stream = sink.openStream("", SPEECH, lambda: None)
+			stream.write(bytes(2205 * SPEECH.blockAlign))
+			stream.start()
+			waitPlayed(stream, 2205)
+			stream.close()
+			result = {}
+			for name in ("before", "after"):
+				if name == "after":
+					sink.shutdown()
+				result[name] = [lib.pwsink_connected(), lib.pwsink_attached_streams(), ask(name)["value"]]
+			try:
+				sink.openStream("", SPEECH, lambda: None)
+			except OSError as e:
+				result["openAfter"] = e.errno
+			""",
+			{**pipewire.childEnv(), **steps.env()},
+		)
+	connected, attached, nodes = value["before"]
+	assert connected == 1 and attached >= 1 and nodes >= 1, value
+	assert value["after"] == [0, 0, 0], value
+	assert value["openAfter"] == errno.ESHUTDOWN, value
 
 
 def test_aPooledStreamIsReusedOnlyForItsOwnDevice(pipewire: PipewireFixture, tmp_path: Path):

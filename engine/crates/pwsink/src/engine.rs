@@ -4,7 +4,8 @@
 //! real-time callback, runs on that loop's thread: making the context and connecting, giving
 //! each stream a pw_stream, activating and deactivating them, and tearing it all down when the
 //! daemon goes and connecting again a second later. The threads that call in from Python never
-//! take the loop's lock, and wait for the daemon only to list the devices (below). They hand
+//! take the loop's lock, and wait for the daemon only to list the devices (below), but for
+//! shutting the engine down, once, for a process that plays through another sink. They hand
 //! work over through a mutex that the loop thread holds only to copy a list, and wake it through
 //! an eventfd.
 //!
@@ -117,23 +118,40 @@ pub(crate) struct Engine {
     pool_size: AtomicUsize,
     pool_max: AtomicUsize,
     pool_idle_ns: AtomicU64,
+    /// Set by shutdown, after which the loop does nothing more and the engine is not given out.
+    shut_down: AtomicBool,
     /// Whether LINDA_PWSINK_TEST_HOOKS=1 was set when the engine started.
     test_hooks: bool,
     block_ms: AtomicU64,
     state: UnsafeCell<LoopState>,
 }
 
-// SAFETY: thread_loop is used only while starting and by the loop thread; state only on the loop
-// thread, inside its callbacks; the rest are atomics, a mutex and a file descriptor.
+// SAFETY: thread_loop is used only while starting, by the loop thread and by shutdown; state only
+// on the loop thread, inside its callbacks, or by shutdown while it holds the loop's lock, which
+// keeps every callback out; the rest are atomics, a mutex and a file descriptor.
 unsafe impl Send for Engine {}
 unsafe impl Sync for Engine {}
 
 static ENGINE: OnceLock<Result<&'static Engine, c_int>> = OnceLock::new();
 
 /// The engine, started on first use. Starting it creates the loop thread and asks it to connect,
-/// without waiting for that.
+/// without waiting for that. -ESHUTDOWN once it has been shut down.
 pub(crate) fn engine() -> Result<&'static Engine, c_int> {
-    *ENGINE.get_or_init(|| unsafe { Engine::start() })
+    let engine = (*ENGINE.get_or_init(|| unsafe { Engine::start() }))?;
+    if engine.shut_down.load(Acquire) {
+        return Err(-libc::ESHUTDOWN);
+    }
+    Ok(engine)
+}
+
+/// Disconnects from the daemon, destroying every pw_stream, and ends the loop thread, if the
+/// engine was started and has not been shut down already. It is not started again: engine() gives
+/// -ESHUTDOWN from then on. Not to be called on the loop thread.
+pub(crate) fn shutdown() {
+    if let Some(Ok(engine)) = ENGINE.get() {
+        // SAFETY: called from a thread of the process's own, never the loop thread.
+        unsafe { engine.shutdown() };
+    }
 }
 
 fn last_errno(fallback: c_int) -> c_int {
@@ -181,6 +199,7 @@ impl Engine {
                 pool_idle_ns: AtomicU64::new(POOL_IDLE_NS),
                 test_hooks: std::env::var_os("LINDA_PWSINK_TEST_HOOKS").is_some_and(|v| v == "1"),
                 block_ms: AtomicU64::new(0),
+                shut_down: AtomicBool::new(false),
                 state: UnsafeCell::new(LoopState {
                     context: ptr::null_mut(),
                     core: ptr::null_mut(),
@@ -225,6 +244,35 @@ impl Engine {
             engine.signal();
             Ok(engine)
         }
+    }
+
+    /// Tears the connection down under the loop's lock, which keeps every callback out, then stops
+    /// the loop thread. A wake that comes after finds the engine shut down and does nothing.
+    ///
+    /// # Safety
+    /// Not on the loop thread, whose stopping waits for it.
+    unsafe fn shutdown(&self) {
+        if self.shut_down.swap(true, Release) {
+            return;
+        }
+        // SAFETY: the loop's lock keeps the loop thread out of its callbacks, the only other place
+        // the loop state is reached, until it is let go; stopping then joins the thread.
+        unsafe {
+            pws::pw_thread_loop_lock(self.thread_loop);
+            let lp = &mut *self.state.get();
+            self.disconnect(lp);
+            if !lp.context.is_null() {
+                pws::pw_context_destroy(lp.context);
+                lp.context = ptr::null_mut();
+            }
+            pws::pw_thread_loop_unlock(self.thread_loop);
+            pws::pw_thread_loop_stop(self.thread_loop);
+        }
+        // Streams still open keep time by the clock, as with no daemon; none is attached again.
+        let mut shared = self.shared();
+        shared.pool.clear();
+        shared.doomed.clear();
+        self.pool_size.store(0, Relaxed);
     }
 
     /// Wakes the loop thread. A write to an eventfd, which never blocks.
@@ -357,7 +405,11 @@ impl Engine {
     /// # Safety
     /// Runs only on the loop thread, inside one of its callbacks.
     unsafe fn service(&self) {
-        // SAFETY: only the loop thread reaches the loop state.
+        if self.shut_down.load(Acquire) {
+            return;
+        }
+        // SAFETY: only the loop thread reaches the loop state, but for shutdown, which holds the
+        // loop's lock and has set shut_down first.
         let lp = unsafe { &mut *self.state.get() };
         let block = self.block_ms.swap(0, Relaxed);
         if block > 0 {
