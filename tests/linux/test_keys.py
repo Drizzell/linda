@@ -613,6 +613,42 @@ def test_nvdaChordJustAfterTheFocusMovesIsNVDAs(desktop: DesktopSession, keyboar
 	desktop.nvda.waitForExit(20)
 
 
+def test_theFocusMovingInAChordLeavesTheXServerUp(
+	desktop: DesktopSession, keyboard: Keyboard, tmp_path: Path
+):
+	"""A key NVDA has no command for, typed with the NVDA key, is passed on, and every key of the
+	window is grabbed for as long as the NVDA key is held. The focus moving meanwhile, as to Pluma's
+	Find dialog, let go of the window's grabs of keys with given modifiers while that grab was still
+	there, and Xorg 21.1 crashed, ending the session (issue 145): DeletePassiveGrabFromList gives
+	CreateGrab a core event mask for an XI2 grab of any key with any modifier."""
+	app = tmp_path / "entry.py"
+	app.write_text(ENTRY_APP)
+	titles = ("Left entry", "Right entry")
+	for title in titles:
+		started = desktop.startApp([sys.executable, str(app), title], title=title)
+		assert started.stdout.readline().strip() == "ready"
+	config = tmp_path / "nvda.ini"
+	config.write_text(configText("desktop", 6))
+	desktop.startNVDA(config)
+	desktop.expect(titles[-1], since=0, timeout=STARTUP_TIMEOUT)
+	time.sleep(1)
+	keyboard.down("Insert")
+	# NVDA has no command on z: it is passed on, and the chord takes every key from here.
+	keyboard.press("z")
+	time.sleep(0.3)
+	subprocess.run(["wmctrl", "-F", "-a", titles[0]], check=True, capture_output=True)
+	time.sleep(1)
+	keyboard.up("Insert")
+	time.sleep(0.5)
+	# The X server is still there, and NVDA's keys with it.
+	subprocess.run(["xdotool", "getactivewindow"], check=True, capture_output=True, timeout=10)
+	mark = desktop.mark()
+	desktop.press("Insert+t")
+	desktop.expect(titles[0], since=mark)
+	desktop.nvda.process.terminate()
+	desktop.nvda.waitForExit(20)
+
+
 @pytest.mark.parametrize("layoutName", LAYOUTS)
 def test_numpadReviewKeyLeavesTheCaret(desktop: DesktopSession, tmp_path: Path, layoutName: str):
 	keys = KeySession(desktop, tmp_path, layoutName)

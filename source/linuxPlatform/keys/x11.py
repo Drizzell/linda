@@ -59,6 +59,13 @@ XKB_CORE_KEYBOARD = 0x100
 #: XIAnyKeycode and XIAnyModifier: wildcards for XI2 passive key grabs and ungrabs.
 XI_ANY_KEYCODE = 0
 XI_ANY_MODIFIER = 1 << 31
+#: Every state of the eight core modifiers, which a chord's grab of every key is made with, one grab
+#: each, rather than with XIAnyModifier. Xorg 21.1 crashes when a client that holds an XI2 grab of any
+#: key with any modifier on a window lets go of, or grabs again, one key with given modifiers there:
+#: DeletePassiveGrabFromList gives CreateGrab the grab's core event mask for its XI2 one, which ended
+#: the whole session as Pluma's Find dialog opened (issue 145). A grab of any key with given modifiers
+#: is only narrowed there.
+CHORD_MODIFIERS = list(range(256))
 
 #: XIGrabModifierInfo in XIPassiveGrabDevice's reply (8 bytes per refused modifier).
 _GrabModifierInfo = rq.Struct(
@@ -2051,12 +2058,18 @@ class X11KeySource:
 		window = self._keysWindow
 		if self._chordKey is not None or window is None:
 			return
-		requests = self._xiPassiveGrab(window, XI_ANY_KEYCODE, [XI_ANY_MODIFIER])
+		requests = self._xiPassiveGrab(window, XI_ANY_KEYCODE, CHORD_MODIFIERS)
 		self._display.flush()
 		failed = self._xiGrabFailed(requests)
-		if failed is None or failed:
-			log.debugWarning("Another program holds a key on the focused window, so NVDA's chord ends here")
+		if failed is None:
+			log.debugWarning("The focused window went, so NVDA's chord ends here")
 			return
+		if failed:
+			# Keys with those modifiers go on reaching the application while the NVDA key is held; the
+			# rest are NVDA's, and all are let go of together as it is released.
+			log.debugWarning(
+				f"Another program holds every key with {len(failed)} modifier states on the focused window"
+			)
 		self._chordKey = nvdaKey
 
 	def _releaseChord(self) -> None:
