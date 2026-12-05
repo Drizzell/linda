@@ -4,7 +4,8 @@ In Chromium, the web session of test_browseUsable.py: NVDA is running when Chrom
 the page is read at once, by line, word and character, by say all and by quick navigation; links are
 followed and the way back remembers the place; a form is filled in focus mode; the page changes under
 the reader; find; a large page; and NVDA's own exit. In an Electron program shaped like a chat
-program, its window read as a web page in browse mode, as NVDA reads such a program's on Windows.
+program, its window read as a web page in browse mode, as NVDA reads such a program's on Windows, and
+its quick switcher, after which only the channel chosen is heard.
 
 LINDA_RIG_WM=marco nix develop . -c tests/linux/rig python3 -m pytest -q tests/linux/test_chromium.py
 
@@ -42,6 +43,8 @@ from test_browseUsable import (
 	TIMED_SPEECH,
 	step,
 	stopReading,
+	text,
+	transcript,
 	typeEchoed,
 	waitForRecord,
 )
@@ -60,6 +63,8 @@ CHAT_TITLE = "Chat fixture"
 OTHER_WINDOW = "Fixture window"
 #: The window of the Electron fixture's sign-in page.
 SIGN_IN_TITLE = "Sign in fixture"
+#: The window of the Electron fixture's quick switcher page, named after the channel shown.
+SWITCHER_TITLE = "#general - Switcher fixture"
 
 
 @dataclass
@@ -107,6 +112,23 @@ def signIn(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Session]:
 			"electronChat",
 			"signin.html",
 			window=SIGN_IN_TITLE,
+		)
+		yield Session(desktop, nvda, program, directory)
+
+
+@pytest.fixture(scope="class")
+def switcher(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Session]:
+	webSession.requireBrowseLibraries()
+	directory = tmp_path_factory.mktemp("switcher")
+	with DesktopSession(directory / "desktop") as desktop:
+		chromiumSession.clearAccessibilityStatus()
+		nvda = desktop.startNVDA(webSession.BROWSE_CONFIG, env=TIMED_SPEECH)
+		nvda.waitForLog("NVDA initialized", STARTUP_BOUND)
+		program = chromiumSession.startElectron(
+			desktop,
+			"electronChat",
+			"quickSwitcher.html",
+			window=SWITCHER_TITLE,
 		)
 		yield Session(desktop, nvda, program, directory)
 
@@ -462,6 +484,77 @@ class TestElectronSignIn:
 		step(session, "shift+e", "Password edit…")
 		step(session, "Return", "Focus mode")
 		step(session, "Escape", "Browse mode")
+
+	def test_exitIsClean(self, session: Session):
+		step(session, "Insert+q", "Exit Linda…")
+		session.desktop.press("Return")
+		nvda = session.nvda
+		nvda.waitForExit(EXIT_BOUND)
+		assert nvda.process.returncode == 0, nvda.describe()
+		nvda.assertClean(logNames=("nvda.log",))
+
+
+def heardInFull(records: list[dict]) -> list[str]:
+	"""The text of each speak record that the synth was not told to stop before the next one."""
+	heard = []
+	for index, record in enumerate(records):
+		if record["kind"] != "speak":
+			continue
+		following = next((r for r in records[index + 1 :] if r["kind"] in ("speak", "cancel")), None)
+		if following is None or following["kind"] == "speak":
+			heard.append(text(record))
+	return heard
+
+
+class TestElectronQuickSwitcher:
+	"""A chat program's quick switcher, as Discord's: a dialog in the page that Control+K opens and
+	Enter takes away, with the focus in it, before the channel chosen focuses its message box. The
+	focus is on the page itself for that moment, and what the page read on taking the focus back, the
+	place left before the switcher opened, is cut short once the focus moves on."""
+
+	@pytest.fixture
+	def session(self, switcher: Session) -> Session:
+		return switcher
+
+	@pytest.fixture(autouse=True)
+	def recoverAfterAFailure(self, request: pytest.FixtureRequest, session: Session) -> Iterator[None]:
+		failed = request.session.testsfailed
+		yield
+		if request.session.testsfailed > failed and session.nvda.process.poll() is None:
+			session.desktop.press("Escape", "Escape", gap=SETTLE)
+
+	def test_theMessageBoxIsInFocusMode(self, session: Session):
+		session.desktop.expect(
+			"Message  number general edit multi line…", "Focus mode", since=0, timeout=STARTUP_BOUND
+		)
+		time.sleep(SETTLE)
+
+	def test_onlyTheChannelChosenIsSpoken(self, session: Session):
+		step(session, "Escape", "Browse mode")
+		# The reader on a message of the channel left.
+		mark = session.desktop.mark()
+		session.desktop.press("shift+i")
+		waitForRecord(
+			session,
+			lambda spoken: spoken.endswith("2. Bartek: Good morning"),
+			since=mark,
+			timeout=STEP_BOUND,
+			what="the message",
+		)
+		time.sleep(SETTLE)
+		step(session, "ctrl+k", "Quick switcher dialog", "general 1 of 3")
+		mark = session.desktop.mark()
+		session.desktop.typeText("ran")
+		session.desktop.expect("random 1 of 1", since=mark, timeout=STEP_BOUND)
+		time.sleep(SETTLE)
+		before = len(transcript(session.nvda))
+		mark = step(session, "Return", "Message  number random edit multi line…")
+		time.sleep(SETTLE)
+		heard = heardInFull(transcript(session.nvda)[before:])
+		assert not [spoken for spoken in heard if "Good morning" in spoken], (
+			f"the place left was heard after Enter: {heard}"
+		)
+		assert session.desktop.spokenSince(mark)[-1].startswith("Message  number random"), heard
 
 	def test_exitIsClean(self, session: Session):
 		step(session, "Insert+q", "Exit Linda…")
