@@ -250,16 +250,22 @@ _SELECTING_SWITCHERS = frozenset({"gnome-shell"})
 
 
 def _applicationName(busName: str) -> str:
+	"""The name busName's application gives the bus; "" for a bus no application is listed on. One that
+	is listed but does not answer, or is gone, is "" for now and asked again the next time: GNOME Shell
+	first looked up while hung would otherwise never be known for the switcher it is."""
 	name = _applicationNames.get(busName)
-	if name is None:
-		c = client()
-		for app in applications():
-			try:
-				_applicationNames[app.busName] = c.name(app)
-			except NodeGone:
-				continue
-		name = _applicationNames.setdefault(busName, "")
-	return name
+	if name is not None:
+		return name
+	c = client()
+	unanswered = False
+	for app in applications():
+		try:
+			_applicationNames[app.busName] = c.name(app)
+		except NodeGone:
+			unanswered = unanswered or app.busName == busName
+	if unanswered:
+		return ""
+	return _applicationNames.setdefault(busName, "")
 
 
 def roleOfVanished(node: Node) -> str | None:

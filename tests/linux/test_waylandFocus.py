@@ -731,8 +731,8 @@ def test_switcherRescanTakesTheShellOnlyInX(tmp_path: Path, session: str) -> Non
 	assert done.value == expected[session], done.value
 
 
-#: GNOME Shell's switcher choice, queued while the shell answers nothing; from ANSWERS_FROM on it
-#: answers. Each pump is half a second on the stand-in clock.
+#: GNOME Shell's switcher choice, queued while the shell answers nothing, which it named itself before;
+#: from ANSWERS_FROM on it answers. Each pump is half a second on the stand-in clock.
 HELD_SWITCHER = (
 	SHELL_COMMON
 	+ """
@@ -740,6 +740,7 @@ HELD_SWITCHER = (
 	stage = node(":1.10", "/stage", shell, "active")
 	item = node(":1.10", "/item", stage, "selected")
 	hungSince = [None]
+	answering = [True]
 
 
 	class Client:
@@ -749,7 +750,17 @@ HELD_SWITCHER = (
 		def desktop(self):
 			return DESKTOP
 
+		def _call(self, n):
+			if answering[0] or clock[0] >= ANSWERS_FROM:
+				return
+			# As client.call does for an application that keeps timing out: refused at once while marked,
+			# and the probe after PROBE_AFTER_SECONDS times out again and marks it anew.
+			if hungSince[0] is None or clock[0] - hungSince[0] >= 2.0:
+				hungSince[0] = clock[0]
+			raise AppHung(n.busName)
+
 		def name(self, n):
+			self._call(n)
 			return names.get(n.key, "")
 
 		def children(self, n):
@@ -762,13 +773,8 @@ HELD_SWITCHER = (
 			return parents.get(n.key)
 
 		def role(self, n):
-			if clock[0] >= ANSWERS_FROM:
-				return "list item"
-			# As client.call does for an application that keeps timing out: refused at once while marked,
-			# and the probe after PROBE_AFTER_SECONDS times out again and marks it anew.
-			if hungSince[0] is None or clock[0] - hungSince[0] >= 2.0:
-				hungSince[0] = clock[0]
-			raise AppHung(n.busName)
+			self._call(n)
+			return "list item"
 
 		def isHung(self, busName):
 			if clock[0] >= ANSWERS_FROM:
@@ -777,6 +783,8 @@ HELD_SWITCHER = (
 
 
 	atspiClient._client = Client()
+	handler._applicationName(shell.busName)
+	answering[0] = False
 	accepted = []
 	handler._shouldAccept = lambda nvdaEvent, n: accepted.append((nvdaEvent, n.path)) and False
 	handler._waylandRules = True
@@ -810,7 +818,7 @@ def test_heldSwitcherChoice(tmp_path: Path, answers: str) -> None:
 
 
 #: A renaming from GNOME Shell and one from another program, each while its program is hung, with
-#: the label's role already known.
+#: the label's role already known and each program named before it hung.
 NAME_CHANGE_HUNG = (
 	SHELL_COMMON
 	+ """
@@ -818,6 +826,7 @@ NAME_CHANGE_HUNG = (
 	shellLabel = node(":1.10", "/label", shell)
 	editor = app(":1.20", "kate")
 	editorLabel = node(":1.20", "/label", editor)
+	hung = set()
 
 
 	class Client:
@@ -825,6 +834,8 @@ NAME_CHANGE_HUNG = (
 			return [shell, editor]
 
 		def name(self, n):
+			if n.busName in hung:
+				raise AppHung(n.busName)
 			return names.get(n.key, "")
 
 		def role(self, n):
@@ -832,6 +843,8 @@ NAME_CHANGE_HUNG = (
 
 
 	atspiClient._client = Client()
+	handler._applicationName(shell.busName)
+	hung.update({shell.busName, editor.busName})
 	handler._waylandRules = True
 	handler._roles[shellLabel.key] = "label"
 	handler._roles[editorLabel.key] = "label"
@@ -851,6 +864,54 @@ def test_hungProgramsRenamingWaitsOnlyForTheShell(tmp_path: Path) -> None:
 	done = harness.runChild(tmp_path, NAME_CHANGE_HUNG, prepare="config", timeout=120)
 	done.assertClean()
 	assert done.value == {"shell": "AppHung", "editor": ["nameChange"]}, done.value
+
+
+#: The names of GNOME Shell's and another program's applications, first asked for while the shell is
+#: hung, then once it answers; and that of a bus no application is listed on.
+APPLICATION_NAMES = (
+	SHELL_COMMON
+	+ """
+	shell = app(":1.10", "gnome-shell")
+	editor = app(":1.20", "pluma")
+	hung = {shell.busName}
+
+
+	class Client:
+		def applications(self):
+			return [shell, editor]
+
+		def name(self, n):
+			if n.busName in hung:
+				raise AppHung(n.busName)
+			return names.get(n.key, "")
+
+
+	atspiClient._client = Client()
+	result = {"shellHung": handler._applicationName(shell.busName)}
+	result["editor"] = handler._applicationName(editor.busName)
+	result["shellHungAgain"] = handler._applicationName(shell.busName)
+	hung.clear()
+	result["shellAnswering"] = handler._applicationName(shell.busName)
+	result["unlisted"] = handler._applicationName(":1.99")
+	result["unlistedKept"] = handler._applicationNames.get(":1.99")
+"""
+)
+
+
+def test_hungApplicationIsNamedOnceItAnswers(tmp_path: Path) -> None:
+	"""An application that does not answer as its name is first asked for is asked again the next time,
+	not taken for one with no name for good, as GNOME Shell then would be for its switcher; a bus no
+	application is listed on is "" without asking again."""
+	done = harness.runChild(tmp_path, APPLICATION_NAMES, prepare="config", timeout=120)
+	done.assertClean()
+	assert done.value == {
+		"shellHung": "",
+		"editor": "pluma",
+		"shellHungAgain": "",
+		"shellAnswering": "gnome-shell",
+		"unlisted": "",
+		"unlistedKept": "",
+	}, done.value
 
 
 #: A Qt program's frame, which finds no focus in itself, and its field, with a client that answers for
