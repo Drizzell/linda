@@ -179,3 +179,63 @@ def test_newlineAndConflictingOptionsRejected():
 	doneCheck = _runLauncher("--check-running", VALID_URL)
 	assert doneCheck.returncode == 1
 	assert "--check-running cannot be combined with a Remote Access URL" in doneCheck.stderr
+
+
+#: The running copy's answers to a Remote Access link and to an add-on sent over its control socket, out
+#: of and in secure mode, and what each queue takes in secure mode.
+SECURE_REQUESTS = """
+	import os
+	import socket
+	import sys
+
+	import globalVars
+	import wx
+	from linuxPlatform import controlSocket
+
+	called = []
+	wx.CallAfter = lambda func, *args: called.append(func.__name__)
+	URL = "nvdaremote://example.com?key=k&mode=slave"
+
+
+	def answer(request):
+		ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+		connection = controlSocket._Connection(ours)
+		connection._received = request
+		connection._answer()
+		connection.close()
+		with theirs:
+			return theirs.recv(16).decode()
+
+
+	requests = {
+		"remote": f"open-remote-url {URL}\\n".encode(),
+		"addon": b"install-addon " + os.fsencode(sys.executable) + b"\\n",
+	}
+	result = {}
+	for secure in (False, True):
+		globalVars.appArgs.secure = secure
+		called.clear()
+		for name, request in requests.items():
+			result[f"{name} secure={secure}"] = answer(request)
+		result[f"queued secure={secure}"] = list(called)
+	controlSocket.queueRemoteUrl(URL)
+	controlSocket.queueAddonInstall(sys.executable)
+	result["pending in secure mode"] = [controlSocket._pendingRemoteUrls, controlSocket._pendingAddons]
+	globalVars.appArgs.secure = False
+"""
+
+
+def test_secureCopyRefusesLinksAndAddons(tmp_path: Path):
+	"""A copy in secure mode opens no Remote Access link and installs no add-on sent to it, as upstream's
+	refuse both to a secure copy, whether they come over the control socket or from its own command line."""
+	done = harness.runChild(tmp_path, SECURE_REQUESTS, prepare="config", timeout=120)
+	done.assertClean()
+	assert done.value == {
+		"remote secure=False": "ok\n",
+		"addon secure=False": "ok\n",
+		"queued secure=False": ["queueRemoteUrl", "queueAddonInstall"],
+		"remote secure=True": "failed\n",
+		"addon secure=True": "failed\n",
+		"queued secure=True": [],
+		"pending in secure mode": [[], []],
+	}, done.value

@@ -76,10 +76,21 @@ def validateRemoteUrl(url: str) -> str | None:
 	return None
 
 
+def _isSecureCopy() -> bool:
+	"""Whether this copy runs in secure mode, which opens no Remote Access link and installs no add-on:
+	upstream's RemoteClient.doConnect and its controller's add-on install refuse both to a secure copy."""
+	import globalVars
+
+	return bool(globalVars.appArgs.secure)
+
+
 def queueRemoteUrl(url: str) -> None:
 	"""Queue an nvdaremote:// URL connection request sequentially to prevent modal dialog collisions."""
 	from logHandler import log
 
+	if _isSecureCopy():
+		log.warning("Opening a Remote Access link is not allowed in secure mode; ignoring nvdaremote URL")
+		return
 	log.info("Requesting Remote Access connection from nvdaremote URL")
 	_pendingRemoteUrls.append(url)
 	_processNextRemoteUrl()
@@ -127,6 +138,9 @@ def queueAddonInstall(path: str) -> None:
 	"""Queue an add-on installation sequentially to prevent modal dialog collisions."""
 	from logHandler import log
 
+	if _isSecureCopy():
+		log.warning("Installing add-ons is not allowed in secure mode; ignoring %s", path)
+		return
 	log.info("Requesting installation of add-on from %s", path)
 	_pendingAddons.append(path)
 	_processNextAddon()
@@ -334,7 +348,12 @@ class _Connection:
 				url = ""
 			from utils.security import isLockScreenModeActive, isRunningOnSecureDesktop
 
-			if isRunningOnSecureDesktop() or isLockScreenModeActive() or not _isValidRemoteUrl(url):
+			if (
+				isRunningOnSecureDesktop()
+				or isLockScreenModeActive()
+				or _isSecureCopy()
+				or not _isValidRemoteUrl(url)
+			):
 				log.debugWarning("Remote Access URL request rejected")
 				reply = FAILED_REPLY
 			else:
@@ -362,6 +381,7 @@ class _Connection:
 				or "\r" in path
 				or isRunningOnSecureDesktop()
 				or isLockScreenModeActive()
+				or _isSecureCopy()
 				or not os.path.isfile(path)
 			):
 				log.debugWarning(f"Add-on installation rejected for {path}")
