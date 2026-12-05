@@ -316,6 +316,13 @@ class Translator:
 			return self._layoutVk(evdev, self._layout(keycode)), LAYOUT[evdev][0], False
 		return VK["NONE"], evdev & 0xFF, False
 
+	def levelText(self, keycode: int, level: int) -> str:
+		"""The text the key types at a level of its layout, 0 alone, 1 shifted, 2 with AltGr and 3 with
+		both; "" where it types none."""
+		syms = self._levelSyms(keycode, self._layout(keycode))
+		sym = syms[level] if level < len(syms) else 0
+		return (xkb.keysym_to_string(sym) or "") if sym else ""
+
 	def isLevelShift(self, keycode: int) -> bool:
 		"""Whether the key is AltGr or another key that picks a level instead of being Alt."""
 		syms = self._levelSyms(keycode, self._layout(keycode))

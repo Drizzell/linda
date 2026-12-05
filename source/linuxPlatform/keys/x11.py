@@ -459,8 +459,12 @@ BROWSE_KEYS: dict[int, tuple[str, ...]] = {
 }
 #: Virtual-key codes captured with Control in browse mode: select all and copy.
 BROWSE_CONTROL_LETTERS = ("A", "C")
-#: Modifier combinations every key that types a character is captured with in browse mode.
+#: Modifier combinations every key that types a character is captured with in browse mode, each at
+#: the level of the key's layout of the same index.
 CHARACTER_COMBINATIONS = ("", "shift", "altgr", "shift+altgr")
+#: The characters list mode leaves to the application: GTK's tree view expands and collapses rows with
+#: "+", "-", "*" and "/", and its file chooser opens the field for a location typed on "/", "~" and ".".
+LIST_APPLICATION_CHARACTERS = frozenset("+-*/~.")
 SPACE_KEY = 57
 #: Modifier names of NVDA's gestures, as X maps them.
 GESTURE_MASKS = {"shift": X.ShiftMask, "control": X.ControlMask, "alt": X.Mod1Mask, "windows": X.Mod4Mask}
@@ -590,7 +594,8 @@ def captureSet(
 	list, in the layout translator has: the mode's own keys, and gestureKeys, those bound in it.
 
 	List mode takes the keys that type characters alone, as a Windows list view searches by them: not
-	Space, which selects there, nor any key with Control or Alt, which are the application's shortcuts.
+	Space, which selects there, nor any key with Control or Alt, which are the application's shortcuts,
+	nor those that type LIST_APPLICATION_CHARACTERS, which GTK's lists act on themselves.
 	"""
 	masks = {"": 0, "shift": X.ShiftMask, "control": X.ControlMask, "alt": X.Mod1Mask}
 	levelThree = translator.levelThreeMask()
@@ -615,6 +620,11 @@ def captureSet(
 			keys[evdev] = tuple(dict.fromkeys(keys.get(evdev, ()) + CHARACTER_COMBINATIONS))
 	for evdev, names in keys.items():
 		wanted.setdefault(evdev + 8, set()).update(combinations(names))
+	if mode == "list":
+		for evdev in keyMap.LAYOUT:
+			for level, name in enumerate(CHARACTER_COMBINATIONS):
+				if translator.levelText(evdev + 8, level) in LIST_APPLICATION_CHARACTERS:
+					wanted[evdev + 8] -= combinations((name,))
 	if mode == "browse":
 		for letter in BROWSE_CONTROL_LETTERS:
 			keycode = translator.keycodeFor(ord(letter), False)

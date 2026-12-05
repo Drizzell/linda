@@ -1055,6 +1055,11 @@ result = {
 	"space": tries("space", "space"),
 	"Down": tries("Down", "Down"),
 	"control+a": tries("control+a", "a", "Control_L"),
+	"slash": tries("slash", "slash"),
+	"period": tries("period", "period"),
+	"minus": tries("minus", "minus"),
+	"plus": tries("plus", "equal", "Shift_L"),
+	"equal": tries("equal", "equal"),
 }
 mode[0] = "off"
 result["a after the list"] = tries("a after the list", "a")
@@ -1076,6 +1081,13 @@ def test_listModeCapturesTheKeysThatTypeCharactersAlone(tmp_path: Path):
 		"space": True,
 		"Down": True,
 		"control+a": True,
+		# GTK's own keys in its lists: a tree view's to expand and collapse, a file chooser's for a
+		# location; "=" types a character the list is searched by.
+		"slash": True,
+		"period": True,
+		"minus": True,
+		"plus": True,
+		"equal": False,
 		"a after the list": True,
 	}
 	assert captured == {
@@ -1085,6 +1097,11 @@ def test_listModeCapturesTheKeysThatTypeCharactersAlone(tmp_path: Path):
 		"space": [False],
 		"Down": [False],
 		"control+a": [False],
+		"slash": [False],
+		"period": [False],
+		"minus": [False],
+		"plus": [False],
+		"equal": [True],
 		"a after the list": [False],
 	}
 
