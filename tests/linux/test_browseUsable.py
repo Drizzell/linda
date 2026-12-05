@@ -247,8 +247,9 @@ def test_linkToAnotherPageAndBack(session: Session):
 		timeout=STEP_BOUND * 2,
 	)
 	# Firefox gives the link back its focus, and the buffer's place is remembered by the page's
-	# address; each puts the reader on the link.
-	step(session, "alt+Left", "Usable page…", "the second page link…", timeout=STEP_BOUND * 2)
+	# address; each puts the reader on the link. Firefox marks it visited when its history says so,
+	# which may come before the focus is spoken or after, so either is the link.
+	step(session, "alt+Left", "Usable page…", "the second page…", timeout=STEP_BOUND * 2)
 	stopReading(session)
 	step(session, "Down", "heading level 2 News")
 
