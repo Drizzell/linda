@@ -268,8 +268,10 @@ impl Engine {
             pws::pw_thread_loop_unlock(self.thread_loop);
             pws::pw_thread_loop_stop(self.thread_loop);
         }
-        // Streams still open keep time by the clock, as with no daemon; none is attached again.
+        // Streams still open keep time by the clock, as with no daemon; none is attached again, and
+        // each open one is kept by its own handle, so the engine lets go of them all and their rings.
         let mut shared = self.shared();
+        shared.streams.clear();
         shared.pool.clear();
         shared.doomed.clear();
         self.pool_size.store(0, Relaxed);
@@ -647,7 +649,6 @@ impl Engine {
         };
         let mut link = lp.links.swap_remove(i);
         let stream = s.pw() as *mut pws::pw_stream;
-        s.mark_detached();
         // SAFETY: on the loop thread. Removing the stream's hook takes the data loop's lock to
         // clear its real-time callbacks, so no callback runs for this stream once it returns.
         unsafe {
@@ -660,6 +661,9 @@ impl Engine {
             pws::pw_stream_disconnect(stream);
             pws::pw_stream_destroy(stream);
         }
+        // Only once no callback can run: one already past its ready() check reads pw next, and
+        // would be given null.
+        s.mark_detached();
         // A state change this detach caused, or one the connection's loss caused, needs nothing
         // more doing.
         s.take_broken();
@@ -988,6 +992,9 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
             return;
         }
         let stream = s.pw() as *mut pws::pw_stream;
+        if stream.is_null() {
+            return;
+        }
         let mut rp = s.begin_cycle();
         let available = s.available(rp);
         let mut took = false;
