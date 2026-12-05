@@ -43,6 +43,10 @@ PROBE_MS = 1000
 PROBE_SILENCE_MS = 200
 #: How often a probe looks at what the sink has delivered, in seconds.
 PROBE_POLL_S = 0.01
+#: How many times a sink is probed before it is taken to reach no output: an output that was
+#: suspended, as a Bluetooth headset or an HDMI screen asleep, can take longer than PROBE_MS to wake,
+#: which the first probe asked it to.
+PROBE_TRIES = 2
 
 WAVE_FORMAT_PCM = 1
 WAVE_FORMAT_IEEE_FLOAT = 3
@@ -260,13 +264,18 @@ def getSink() -> Sink:
 
 
 def _reachesOutput(sink: Sink) -> bool:
-	"""Whether a moment of silence played through the sink reaches an output, or cannot tell.
+	"""Whether a moment of silence played through the sink reaches an output within PROBE_TRIES
+	probes, or cannot tell.
 
 	The sink is asked to play rather than trusted, because libpwsink keeps time by the wall clock
 	when the graph links or consumes nothing, so a stream that reaches no output leaves no error
 	behind. The silence written cannot be heard. A sink that cannot be probed at all answers True, so
 	that a sink is never given up for a question it could not answer.
 	"""
+	return any(_probe(sink) for _try in range(PROBE_TRIES))
+
+
+def _probe(sink: Sink) -> bool:
 	fmt = StreamFormat(WAVE_FORMAT_PCM, 1, 22050, 16)
 	try:
 		stream = sink.openStream("", fmt, lambda: None)
@@ -314,9 +323,13 @@ def _pipewireOrPulse() -> Sink:
 		try:
 			from .pulseSink import PulseSink
 
-			return PulseSink()
+			pulse = PulseSink()
 		except OSError as e:
 			log.warning(f"PulseAudio could not be used either, {e}; keeping the PipeWire sink")
+			return sink
+		# Its connection and thread, and the probe's stream, would otherwise stay for the session.
+		sink.shutdown()
+		return pulse
 	return sink
 
 
