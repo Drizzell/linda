@@ -96,3 +96,29 @@ def test_charactersTypedDuringALongSearchAddToItsPrefix(tmp_path: Path):
 	result = [items.moves, sent]
 	"""
 	assert _result(tmp_path, code) == [[1, 2], []]
+
+
+def test_anItemThatWasNotReadInTimeIsReadAgainRatherThanPassedOver(tmp_path: Path):
+	"""The application did not answer for "banana" in time: the search gives up rather than going on to
+	"berry", and keeps nothing for "banana", so that the next "b" reads it again and lands on it (#139,
+	point 3)."""
+	code = """
+	class Busy(Items):
+		def __init__(self, texts):
+			super().__init__(texts)
+			self.unanswered = {1}
+
+		def texts(self, indices, timeout):
+			found = super().texts(indices, timeout)
+			for index in self.unanswered & set(found):
+				found[index] = None
+			self.unanswered = set()
+			return found
+
+	items = Busy(["apple", "banana", "berry"])
+	press(items, "b", 10.0)
+	first = list(items.moves)
+	press(items, "b", 12.0)
+	result = [first, items.moves]
+	"""
+	assert _result(tmp_path, code) == [[], [1]]

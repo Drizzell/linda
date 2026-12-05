@@ -8,6 +8,9 @@ of the batch's own, so that nothing else NVDA's main thread would run is run mea
 
 The accessibility bus's daemon refuses a connection more replies pending than its limit, 128 by the
 daemon's own default, which the accessibility bus's configuration keeps; IN_FLIGHT stays below it.
+
+Each function below gives, for each call, what it asks for, None where the call failed, and UNANSWERED
+where it got no answer in time.
 """
 
 import time
@@ -31,6 +34,21 @@ CALL_TIMEOUT_MS = 1000
 Call = tuple[str, str, str, str, GLib.Variant | None, str]
 
 _connection: Gio.DBusConnection | None = None
+
+
+class _Unanswered:
+	"""What a call that got no answer in time gives: one cancelled at the deadline, past its own timeout,
+	or never sent. Not the same as a call that failed, which gives None: an item whose text was not
+	answered is not known to have none."""
+
+	def __bool__(self) -> bool:
+		return False
+
+	def __repr__(self) -> str:
+		return "UNANSWERED"
+
+
+UNANSWERED = _Unanswered()
 
 
 def _bus() -> Gio.DBusConnection | None:
@@ -68,14 +86,14 @@ def available() -> bool:
 	return _bus() is not None
 
 
-def run(calls: Sequence[Call], timeout: float) -> list[tuple | None]:
+def run(calls: Sequence[Call], timeout: float) -> list:
 	"""Make every call, and return each one's reply, unpacked, in the calls' order: None for a call that
-	failed, or was not answered within timeout seconds of the start, when those still unanswered are
-	cancelled."""
-	results: list[tuple | None] = [None] * len(calls)
+	failed, and UNANSWERED for one that was not answered within timeout seconds of the start, when those
+	still unanswered are cancelled and none is sent any more."""
 	connection = _bus()
 	if connection is None or not calls:
-		return results
+		return [None] * len(calls)
+	results: list = [UNANSWERED] * len(calls)
 	context = GLib.MainContext.new()
 	cancellable = Gio.Cancellable()
 	pending = 0
@@ -86,13 +104,23 @@ def run(calls: Sequence[Call], timeout: float) -> list[tuple | None]:
 		pending -= 1
 		try:
 			results[index] = source.call_finish(result).unpack()
-		except GLib.Error:
-			pass
+		except GLib.Error as e:
+			unanswered = e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED) or e.matches(
+				Gio.io_error_quark(), Gio.IOErrorEnum.TIMED_OUT
+			)
+			results[index] = UNANSWERED if unanswered else None
 
 	deadline = time.monotonic() + timeout
+	# Wakes the loop at the deadline, which otherwise waits for a reply or a call's own timeout.
+	waker = GLib.timeout_source_new(max(int(timeout * 1000), 0) + 1)
+	waker.set_callback(lambda *_args: GLib.SOURCE_REMOVE)
+	waker.attach(context)
 	context.push_thread_default()
 	try:
 		while sent < len(calls) or pending:
+			if not cancellable.is_cancelled() and time.monotonic() >= deadline:
+				# Cancelled calls are answered at once, so the loop ends with every callback run.
+				cancellable.cancel()
 			while sent < len(calls) and pending < IN_FLIGHT and not cancellable.is_cancelled():
 				busName, path, interface, method, parameters, replyType = calls[sent]
 				connection.call(
@@ -112,17 +140,19 @@ def run(calls: Sequence[Call], timeout: float) -> list[tuple | None]:
 				sent += 1
 			if cancellable.is_cancelled() and not pending:
 				break
-			if not cancellable.is_cancelled() and time.monotonic() > deadline:
-				# Cancelled calls are answered at once, so the loop ends with every callback run.
-				cancellable.cancel()
-				continue
 			context.iteration(True)
 	finally:
+		waker.destroy()
 		context.pop_thread_default()
 	return results
 
 
-def names(targets: Sequence[tuple[str, str]], timeout: float) -> list[str | None]:
+def _first(reply):
+	"""A reply's only value; None and UNANSWERED as they are."""
+	return reply[0] if isinstance(reply, tuple) else reply
+
+
+def names(targets: Sequence[tuple[str, str]], timeout: float) -> list:
 	"""The name of each accessible, by its bus name and path."""
 	replies = run(
 		[
@@ -131,36 +161,34 @@ def names(targets: Sequence[tuple[str, str]], timeout: float) -> list[str | None
 		],
 		timeout,
 	)
-	return [reply[0] if reply is not None else None for reply in replies]
+	return [_first(reply) for reply in replies]
 
 
-def roles(targets: Sequence[tuple[str, str]], timeout: float) -> list[int | None]:
+def roles(targets: Sequence[tuple[str, str]], timeout: float) -> list:
 	"""The role of each accessible, as AT-SPI numbers roles."""
 	replies = run([(busName, path, ACCESSIBLE, "GetRole", None, "(u)") for busName, path in targets], timeout)
-	return [reply[0] if reply is not None else None for reply in replies]
+	return [_first(reply) for reply in replies]
 
 
-def texts(targets: Sequence[tuple[str, str]], timeout: float) -> list[str | None]:
+def texts(targets: Sequence[tuple[str, str]], timeout: float) -> list:
 	"""The whole text of each accessible that has the Text interface; None for one that has not."""
 	replies = run(
 		[(busName, path, TEXT, "GetText", GLib.Variant("(ii)", (0, -1)), "(s)") for busName, path in targets],
 		timeout,
 	)
-	return [reply[0] if reply is not None else None for reply in replies]
+	return [_first(reply) for reply in replies]
 
 
-def children(targets: Sequence[tuple[str, str]], timeout: float) -> list[list[tuple[str, str]] | None]:
+def children(targets: Sequence[tuple[str, str]], timeout: float) -> list:
 	"""The children of each accessible, by bus name and path."""
 	replies = run(
 		[(busName, path, ACCESSIBLE, "GetChildren", None, "(a(so))") for busName, path in targets],
 		timeout,
 	)
-	return [list(reply[0]) if reply is not None else None for reply in replies]
+	return [list(reply[0]) if isinstance(reply, tuple) else reply for reply in replies]
 
 
-def cells(
-	table: tuple[str, str], positions: Sequence[tuple[int, int]], timeout: float
-) -> list[tuple[str, str] | None]:
+def cells(table: tuple[str, str], positions: Sequence[tuple[int, int]], timeout: float) -> list:
 	"""The cell at each (row, column) of a table, by bus name and path."""
 	busName, path = table
 	replies = run(
@@ -170,4 +198,4 @@ def cells(
 		],
 		timeout,
 	)
-	return [tuple(reply[0]) if reply is not None else None for reply in replies]
+	return [tuple(reply[0]) if isinstance(reply, tuple) else reply for reply in replies]
