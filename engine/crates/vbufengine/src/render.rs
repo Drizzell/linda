@@ -457,7 +457,14 @@ impl<'a> Renderer<'a> {
     /// The language path's text is in when its own object does not say: its nearest ancestor's.
     fn language_for(&self, path: &str) -> Option<&'a str> {
         let mut p = self.objs.get(path).and_then(|o| o.parent.as_deref());
+        // A chain of parents longer than there are objects goes round a loop, which the engine walks
+        // the document again for.
+        let mut hops = 0;
         while let Some(here) = p {
+            hops += 1;
+            if hops > self.objs.len() {
+                break;
+            }
             let o = self.objs.get(here)?;
             if let Some(l) = o.locale.as_deref().and_then(crate::chromium::page_language) {
                 return Some(l);
@@ -470,7 +477,13 @@ impl<'a> Renderer<'a> {
     /// The context path's own children were rendered with: from its nearest rendered ancestor.
     pub fn ctx_for(&self, path: &str) -> Ctx {
         let mut p = self.objs.get(path).and_then(|o| o.parent.as_deref());
+        // Bounded as in language_for.
+        let mut hops = 0;
         while let Some(here) = p {
+            hops += 1;
+            if hops > self.objs.len() {
+                break;
+            }
             let Some(o) = self.objs.get(here) else { break };
             if o.rendered {
                 return o.child_ctx;
@@ -484,7 +497,13 @@ impl<'a> Renderer<'a> {
     fn depth_of(&self, path: &str) -> usize {
         let mut depth = 0;
         let mut p = self.objs.get(path).and_then(|o| o.parent.as_deref());
+        // Bounded as in language_for.
+        let mut hops = 0;
         while let Some(here) = p {
+            hops += 1;
+            if hops > self.objs.len() {
+                break;
+            }
             let Some(o) = self.objs.get(here) else { break };
             if o.rendered {
                 depth += 1;
