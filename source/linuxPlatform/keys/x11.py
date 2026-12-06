@@ -1222,7 +1222,7 @@ class X11KeySource:
 			if self._display is not None:
 				try:
 					# Keys another computer held would stay down on the display after NVDA.
-					self._releaseTypedKeys()
+					self._releaseTypedKeys(atExit=True)
 					self._display.flush()
 				except (OSError, error.ConnectionClosedError):
 					pass
@@ -3019,7 +3019,19 @@ class X11KeySource:
 		self._typedDown.add(keycode)
 		self._fake(keycode, False, echo=False)
 
-	def _releaseTypedKeys(self) -> None:
+	def _releaseTypedKeys(self, atExit: bool = False) -> None:
+		"""Let go of every key typed here that is still down.
+
+		:param atExit: As NVDA stops, when what waits for the keyboard to let a key go is never sent:
+			the releases go at once, of every key XTEST holds, rather than behind it for ever.
+		"""
+		if atExit:
+			self._unsent.clear()
+			for keycode in sorted(self._typedDown | self._xtestDown):
+				self._send(keycode, True, echo=False)
+			self._typedDown.clear()
+			self._xtestDown.clear()
+			self._modifiersFor.clear()
 		for keycode in list(self._typedDown):
 			self._fake(keycode, True, echo=False)
 		self._typedDown.clear()
