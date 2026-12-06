@@ -18,6 +18,7 @@ static volatile LONG g_patch_cs_init = 0;
 static int g_patch_depth = 0;
 static HMODULE g_last_uia_mod = NULL;
 static volatile LONG g_self_pinned = 0;
+static volatile UINT g_msg_get_uia = 0;
 
 typedef int(WINAPI *pfn_LindaBrowseDispatch)(const linda_vbuf_copydata_req_t *, linda_vbuf_result_t *);
 typedef void(WINAPI *pfn_LindaBrowseNotifyUiaEvent)(HWND, void *, int32_t, int32_t);
@@ -129,7 +130,7 @@ static bool send_copydata(DWORD tag, const void *data, DWORD size, bool *out_tim
 	cds.cbData = size;
 	cds.lpData = (PVOID)data;
 	DWORD_PTR res = 0;
-	/* SMTO_ABORTIFHUNG without SMTO_BLOCK prevents mutual deadlock with bridge WM_LINDA_GET_UIA */
+	/* SMTO_ABORTIFHUNG without SMTO_BLOCK prevents mutual deadlock with the bridge's UIA root query */
 	SetLastError(0);
 	LRESULT ok = SendMessageTimeoutW(
 		sink, WM_COPYDATA, (WPARAM)GetCurrentProcessId(), (LPARAM)&cds, SMTO_ABORTIFHUNG, 200, &res
@@ -1330,6 +1331,18 @@ static void handle_vbuf_req(HWND sender_sink, HWND target_hwnd, const linda_vbuf
 	}
 }
 
+static bool is_get_uia_message(UINT message) {
+	if (message < 0xC000) {
+		return false;
+	}
+	UINT registered = g_msg_get_uia;
+	if (!registered) {
+		registered = RegisterWindowMessageW(LINDA_GET_UIA_MESSAGE_NAME);
+		g_msg_get_uia = registered;
+	}
+	return registered != 0 && message == registered;
+}
+
 extern "C" LRESULT CALLBACK LindaHookProc(int code, WPARAM wParam, LPARAM lParam) {
 	if (code == HC_ACTION && lParam != 0) {
 		CWPSTRUCT *cwp = (CWPSTRUCT *)lParam;
@@ -1358,7 +1371,7 @@ extern "C" LRESULT CALLBACK LindaHookProc(int code, WPARAM wParam, LPARAM lParam
 					   cds->cbData == sizeof(linda_vbuf_copydata_req_t) && cds->lpData) {
 				handle_vbuf_req((HWND)cwp->wParam, cwp->hwnd, (const linda_vbuf_copydata_req_t *)cds->lpData);
 			}
-		} else if (cwp->message == WM_LINDA_GET_UIA) {
+		} else if (is_get_uia_message(cwp->message)) {
 			ensure_uia_patched(NULL);
 			HWND sink = cwp->wParam ? (HWND)(uintptr_t)cwp->wParam : get_sink_hwnd();
 			uint32_t seq = (uint32_t)cwp->lParam;

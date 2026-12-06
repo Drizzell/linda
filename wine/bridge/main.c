@@ -58,6 +58,7 @@ typedef struct {
 static uia_reply_slot_t g_uia_replies[MAX_UIA_SLOTS];
 static uia_value_reply_slot_t g_uia_value_replies[MAX_UIA_SLOTS];
 static uint32_t g_uia_seq = 1;
+static UINT g_msg_get_uia = 0;
 
 typedef struct {
 	volatile LONG ref_count;
@@ -674,7 +675,10 @@ bool bridge_send_uia_hook_query(HWND hwnd, LRESULT *out_lres) {
 	if (!tid || !pid || pid == g_self_win_pid) {
 		return false;
 	}
-	bridge_ensure_thread_hooked(tid, pid);
+	/* Only Linda's hook answers the query, so an unhooked thread is not sent it */
+	if (!g_msg_get_uia || !bridge_ensure_thread_hooked(tid, pid)) {
+		return false;
+	}
 	uint32_t seq = g_uia_seq++;
 	if (seq == 0) seq = g_uia_seq++;
 	size_t slot = (size_t)(seq % MAX_UIA_SLOTS);
@@ -686,7 +690,7 @@ bool bridge_send_uia_hook_query(HWND hwnd, LRESULT *out_lres) {
 	/* SMTO_ABORTIFHUNG without SMTO_BLOCK allows incoming WM_COPYDATA / WM_LINDA_UIA_REPLY to dispatch on g_sink_hwnd */
 	SendMessageTimeoutW(
 		hwnd,
-		WM_LINDA_GET_UIA,
+		g_msg_get_uia,
 		(WPARAM)g_sink_hwnd,
 		(LPARAM)seq,
 		SMTO_ABORTIFHUNG,
@@ -2884,6 +2888,7 @@ static int bridge_run(HINSTANCE hInstance) {
 	g_sta_thread_id = GetCurrentThreadId();
 	g_self_win_pid = GetCurrentProcessId();
 	g_self_linux_pid = read_self_linux_pid();
+	g_msg_get_uia = RegisterWindowMessageW(LINDA_GET_UIA_MESSAGE_NAME);
 	memset(g_hook64_slots, 0, sizeof(g_hook64_slots));
 	memset(g_uia_replies, 0, sizeof(g_uia_replies));
 

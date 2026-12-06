@@ -30,8 +30,12 @@ extern "C" {
 #define LINDA_VBUF_SINK_WINDOW_CLASS L"LindaWineVbufSink"
 #define LINDA_HELPER32_WINDOW_CLASS L"LindaWineHelper32"
 
+/* Asks a hooked thread for a window's UIA root provider. It is sent to application windows, whose own
+ * window procedure receives it too, so it is a registered message rather than a WM_APP one, which an
+ * application may use for one of its own. */
+#define LINDA_GET_UIA_MESSAGE_NAME L"LindaWineGetUia"
+
 #define WM_LINDA_RPC (WM_APP + 100)
-#define WM_LINDA_GET_UIA (WM_APP + 101)
 #define WM_LINDA_UIA_REPLY (WM_APP + 102)
 #define WM_LINDA_HELPER32_READY (WM_APP + 103)
 #define WM_LINDA_HOOK_THREAD (WM_APP + 104)

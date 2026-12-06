@@ -37,9 +37,11 @@ PROBE_C = r"""
 #include <wchar.h>
 
 static wchar_t g_state_path[MAX_PATH];
-static HWND g_main, g_combo, g_status;
+static HWND g_main, g_counter, g_combo, g_status;
 static volatile LONG g_faults = 0;
 static LONG g_faults_written = -1;
+static LONG g_app_messages = 0;
+static LONG g_app_messages_written = -1;
 
 /* Sees every access violation, those a guarded copy catches as well, before any handler does */
 static LONG CALLBACK count_faults(EXCEPTION_POINTERS *ep) {
@@ -55,12 +57,23 @@ static void write_state(void) {
 	if (!f) return;
 	fprintf(
 		f,
-		"{\"main\": %llu, \"combo\": %llu, \"status\": %llu, \"faults\": %ld}\n",
-		(unsigned long long)(ULONG_PTR)g_main, (unsigned long long)(ULONG_PTR)g_combo,
-		(unsigned long long)(ULONG_PTR)g_status, g_faults_written
+		"{\"main\": %llu, \"counter\": %llu, \"combo\": %llu, \"status\": %llu, \"faults\": %ld, "
+		"\"appMessages\": %ld}\n",
+		(unsigned long long)(ULONG_PTR)g_main, (unsigned long long)(ULONG_PTR)g_counter,
+		(unsigned long long)(ULONG_PTR)g_combo, (unsigned long long)(ULONG_PTR)g_status, g_faults_written,
+		g_app_messages_written
 	);
 	fclose(f);
 	MoveFileExW(tmp, g_state_path, MOVEFILE_REPLACE_EXISTING);
+}
+
+/* A custom control that, as applications may, gives a WM_APP message a meaning of its own */
+static LRESULT CALLBACK counter_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+	if (msg == WM_APP + 101) {
+		g_app_messages++;
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -70,8 +83,9 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	}
 	if (msg == WM_TIMER) {
 		LONG faults = InterlockedCompareExchange(&g_faults, 0, 0);
-		if (faults != g_faults_written) {
+		if (faults != g_faults_written || g_app_messages != g_app_messages_written) {
 			g_faults_written = faults;
+			g_app_messages_written = g_app_messages;
 			write_state();
 		}
 		return 0;
@@ -95,10 +109,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
 	wc.hInstance = inst;
 	wc.lpszClassName = L"LindaBridgeProbe";
 	RegisterClassW(&wc);
+	WNDCLASSW cwc = {0};
+	cwc.lpfnWndProc = counter_proc;
+	cwc.hInstance = inst;
+	cwc.lpszClassName = L"LindaAppMessageUser";
+	RegisterClassW(&cwc);
 
 	g_main = CreateWindowExW(
 		0, L"LindaBridgeProbe", L"Bridge Probe", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
 		60, 60, 480, 320, NULL, NULL, inst, NULL
+	);
+	g_counter = CreateWindowExW(
+		0, L"LindaAppMessageUser", L"Counter", WS_CHILD | WS_VISIBLE, 10, 10, 120, 24, g_main, NULL, inst, NULL
 	);
 
 	/* Owner-drawn without CBS_HASSTRINGS: the items are data, here the bytes of the text "ABCD" */
@@ -155,10 +177,14 @@ def _readState(path: Path, timeout: float = 20.0) -> dict[str, Any]:
 	raise AssertionError(f"{path} was not written")
 
 
-def _settledFaults(path: Path) -> int:
-	# The probe writes its count of access violations every 50 ms.
+def _settledState(path: Path) -> dict[str, Any]:
+	# The probe writes its counts every 50 ms.
 	time.sleep(0.5)
-	return int(_readState(path)["faults"])
+	return _readState(path)
+
+
+def _settledFaults(path: Path) -> int:
+	return int(_settledState(path)["faults"])
 
 
 def _objectProps(sess: Any, hwnd: int) -> dict[str, Any]:
@@ -184,6 +210,12 @@ def test_win32ControlsReadWithoutCorruptingTheApplication(
 			combo = _objectProps(sess, state["combo"])
 			assert combo["role"] == "COMBOBOX"
 			assert not combo.get("value"), combo.get("value")
+
+			# Asking a custom control for its UIA provider sends it no message it could take for one of
+			# its own.
+			counter = _objectProps(sess, state["counter"])
+			assert counter["hwnd"] == state["counter"]
+			assert _settledState(statePath)["appMessages"] == 0
 
 			# A status bar part longer than a page is read without the application being made to write
 			# past the buffer the bridge lends it, which Wine's guarded copy survives as a fault.
