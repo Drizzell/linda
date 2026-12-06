@@ -353,11 +353,16 @@ def startNewInstance(filePath: str, parameters: str | None, directory: str | Non
 	stays in this copy's session and process group, so that whatever would have stopped this copy,
 	such as its terminal hanging up, stops the new one too.
 	"""
+	from . import systemdNotify
+
 	command = [filePath]
 	if filePath == sys.executable:
 		command += interpreterOptions(sys.orig_argv, sys.argv[0])
-	subprocess.Popen(
+	child = subprocess.Popen(
 		[*command, *splitWindowsCommandLine(parameters or "")],
 		cwd=directory,
 		stdin=subprocess.DEVNULL,
+		env=systemdNotify.childEnvironment(),
 	)
+	# Started by systemd, as in place of Orca, the service goes on in the new copy.
+	systemdNotify.handOver(child.pid)

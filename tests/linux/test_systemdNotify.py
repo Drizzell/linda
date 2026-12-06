@@ -109,3 +109,64 @@ def test_systemdNotifySendsReadyWatchdogAndStopping(tmp_path: Path):
 		for child in sockDir.iterdir():
 			child.unlink(missing_ok=True)
 		sockDir.rmdir()
+
+
+#: A restart of a copy systemd started: the copy that replaces it is started with the notification socket
+#: and the watchdog, and systemd is told it is the service's main process now, after which this copy
+#: stops without saying STOPPING=1, which would stop the service, and the new copy with it.
+RESTART_CHILD = r"""
+import os, socket, types
+from linuxPlatform import singleInstance, systemdNotify
+
+server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+server.bind(PATH)
+server.settimeout(1.0)
+os.environ["NOTIFY_SOCKET"] = PATH
+os.environ["WATCHDOG_USEC"] = "10000000"
+os.environ["WATCHDOG_PID"] = str(os.getpid())
+systemdNotify.takeEnvironment()
+systemdNotify.start()
+said = [server.recv(256).decode()]
+started = []
+
+
+def popen(command, **kwargs):
+	started.append(kwargs.get("env"))
+	return types.SimpleNamespace(pid=4242)
+
+
+singleInstance.subprocess.Popen = popen
+singleInstance.startNewInstance("/usr/bin/linda", "", None)
+said.append(server.recv(256).decode())
+systemdNotify.stop()
+try:
+	said.append(server.recv(256).decode())
+except TimeoutError:
+	pass
+env = started[0] or {}
+result = {
+	"said": said,
+	"childSocket": env.get("NOTIFY_SOCKET"),
+	"childWatchdog": [env.get("WATCHDOG_USEC"), env.get("WATCHDOG_PID")],
+	"ownEnvironment": os.environ.get("NOTIFY_SOCKET"),
+}
+server.close()
+"""
+
+
+def test_aRestartHandsTheServiceToTheNewCopy(tmp_path: Path):
+	sockDir = Path(tempfile.mkdtemp(prefix="sdnotify", dir="/tmp"))
+	try:
+		path = str(sockDir / "notify.sock")
+		done = harness.runChild(tmp_path, f"PATH = {path!r}\n" + RESTART_CHILD, timeout=60)
+		done.assertClean()
+		assert done.value == {
+			"said": ["READY=1", "MAINPID=4242"],
+			"childSocket": path,
+			"childWatchdog": ["10000000", None],
+			"ownEnvironment": None,
+		}, done.value
+	finally:
+		for child in sockDir.iterdir():
+			child.unlink(missing_ok=True)
+		sockDir.rmdir()

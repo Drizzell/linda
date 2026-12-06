@@ -25,6 +25,10 @@ STOP_TIMEOUT = 1.0
 
 _socketPath: str | None = None
 _watchdogInterval: float | None = None
+#: WATCHDOG_USEC as systemd gave it, for a copy a restart starts.
+_watchdogUsec: str | None = None
+#: Whether systemd was told that a copy a restart started is the service's main process now.
+_handedOver = False
 _started = False
 _stopEvent: threading.Event | None = None
 _watchdogThread: threading.Thread | None = None
@@ -42,13 +46,14 @@ def _socketAddress(path: str) -> str | bytes:
 
 def takeEnvironment() -> None:
 	"""Capture and unset systemd's notification variables before Linda starts any child process."""
-	global _socketPath, _watchdogInterval
+	global _socketPath, _watchdogInterval, _watchdogUsec
 	rawSocket = os.environ.pop(NOTIFY_SOCKET_VARIABLE, "")
 	rawUsec = os.environ.pop(WATCHDOG_USEC_VARIABLE, "")
 	rawPid = os.environ.pop(WATCHDOG_PID_VARIABLE, "")
 
 	_socketPath = None
 	_watchdogInterval = None
+	_watchdogUsec = None
 	if len(rawSocket) < 2 or rawSocket[0] not in ("/", "@"):
 		return
 	_socketPath = rawSocket
@@ -62,6 +67,7 @@ def takeEnvironment() -> None:
 			return
 		if usec > 0:
 			_watchdogInterval = max(usec / 1_000_000 / 2, MIN_WATCHDOG_INTERVAL)
+			_watchdogUsec = rawUsec
 
 
 def notify(state: str, socketPath: str | None = None) -> bool:
@@ -106,15 +112,45 @@ def start() -> None:
 		thread.start()
 
 
+def childEnvironment() -> dict[str, str] | None:
+	"""The environment for the copy a restart starts when systemd started this one, or None for this
+	process's own: with systemd's notification socket, and its watchdog, given back, as that copy is
+	to be the service's main process, which says it is ready and feeds the watchdog itself. Without a
+	WATCHDOG_PID, as the copy's process is not known yet, the watchdog is that copy's."""
+	if not _socketPath:
+		return None
+	environment = dict(os.environ)
+	environment[NOTIFY_SOCKET_VARIABLE] = _socketPath
+	if _watchdogUsec:
+		environment[WATCHDOG_USEC_VARIABLE] = _watchdogUsec
+	environment.pop(WATCHDOG_PID_VARIABLE, None)
+	return environment
+
+
+def handOver(processID: int) -> None:
+	"""Tell systemd that the copy a restart started, in the service's own cgroup, is its main process
+	now. This one then stops without STOPPING=1: the service would stop with it, and under the default
+	KillMode its cgroup, the new copy with it, would be killed, leaving no screen reader."""
+	global _handedOver
+	if not _started or not _socketPath:
+		return
+	if notify(f"MAINPID={processID}", _socketPath):
+		_handedOver = True
+		# Its pings would come from a process that is not the main one, which systemd refuses.
+		if _stopEvent is not None:
+			_stopEvent.set()
+
+
 def stop() -> None:
 	"""Stop the watchdog thread and send STOPPING=1 if READY=1 was sent."""
-	global _started, _stopEvent, _watchdogThread
+	global _started, _stopEvent, _watchdogThread, _handedOver
 	stopEvent, _stopEvent = _stopEvent, None
 	thread, _watchdogThread = _watchdogThread, None
 	if stopEvent is not None:
 		stopEvent.set()
 	if thread is not None:
 		thread.join(STOP_TIMEOUT)
-	if _started and _socketPath:
+	if _started and _socketPath and not _handedOver:
 		notify("STOPPING=1", _socketPath)
 	_started = False
+	_handedOver = False
