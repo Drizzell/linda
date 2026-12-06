@@ -94,6 +94,32 @@ _procByKey: dict[tuple[int, int], WineProcessRecord] = {}
 _procByLinuxPid: dict[int, WineProcessRecord] = {}
 _knownWineLinuxPids: set[int] = set()
 _sessionLinuxPids: dict[int, set[int]] = {}
+#: Each Linux process ID taken for a Wine process, with its start time as it was registered: a process
+#: of the same ID that started at another time is another program, as a native one the ID was given
+#: to again once the Wine process ended while its bridge session went on.
+_pidStartTimes: dict[int, bytes | None] = {}
+
+
+def _startTime(pid: int) -> bytes | None:
+	from linuxPlatform import processes
+
+	return processes._readStartTime(pid)
+
+
+def _isReusedLocked(pid: int) -> bool:
+	"""Whether pid, known as a Wine process's, is now another process's, which forgets it if so."""
+	if pid not in _pidStartTimes or _startTime(pid) == _pidStartTimes[pid]:
+		return False
+	_pidStartTimes.pop(pid, None)
+	_knownWineLinuxPids.discard(pid)
+	rec = _procByLinuxPid.pop(pid, None)
+	if rec is not None and _procByProcessId.get(pid) is rec:
+		del _procByProcessId[pid]
+	for pids in _sessionLinuxPids.values():
+		pids.discard(pid)
+	return True
+
+
 _lastActiveSessionId: int | None = None
 
 _batchTs = 0.0
@@ -118,6 +144,8 @@ def registerWineLinuxPid(pid: int | None, sessionId: int | None = None) -> None:
 	if not pid or pid <= 0 or pid == os.getpid():
 		return
 	with _lock:
+		if pid not in _knownWineLinuxPids:
+			_pidStartTimes[pid] = _startTime(pid)
 		_knownWineLinuxPids.add(pid)
 		if sessionId is not None:
 			_sessionLinuxPids.setdefault(sessionId, set()).add(pid)
@@ -127,6 +155,8 @@ def isKnownWineLinuxPid(pid: int | None) -> bool:
 	if not pid or pid <= 0 or pid == os.getpid():
 		return False
 	with _lock:
+		if _isReusedLocked(pid):
+			return False
 		return pid in _knownWineLinuxPids or pid in _procByLinuxPid
 
 
@@ -193,6 +223,8 @@ def getWineProcessInfo(processID: int | None) -> WineProcessRecord | None:
 	if processID is None:
 		return None
 	with _lock:
+		if _isReusedLocked(processID):
+			return None
 		rec = _procByProcessId.get(processID)
 		if rec is not None and _isRecordAliveLocked(rec):
 			return rec
@@ -347,6 +379,7 @@ def _pruneClosedSessions() -> None:
 				_knownWineLinuxPids.clear()
 				_procByLinuxPid.clear()
 				_sessionLinuxPids.clear()
+				_pidStartTimes.clear()
 			elif deadPids:
 				stillActivePids: set[int] = set()
 				for pids in _sessionLinuxPids.values():
@@ -357,6 +390,7 @@ def _pruneClosedSessions() -> None:
 				for lpid in deadPids:
 					if lpid not in stillActivePids:
 						_knownWineLinuxPids.discard(lpid)
+						_pidStartTimes.pop(lpid, None)
 						_procByLinuxPid.pop(lpid, None)
 						_procByProcessId.pop(lpid, None)
 					else:
@@ -928,6 +962,7 @@ def terminate() -> None:
 		_procByLinuxPid.clear()
 		_knownWineLinuxPids.clear()
 		_sessionLinuxPids.clear()
+		_pidStartTimes.clear()
 		_lastActiveSessionId = None
 	_resetBatchCache()
 

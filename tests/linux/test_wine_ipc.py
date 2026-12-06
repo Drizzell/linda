@@ -873,6 +873,28 @@ def test_shmFilesNotTakenGoAndNoneAreMadeWhileStopping(
 	assert srv.createShmFile(4096, tag="late") == ""
 
 
+def test_aReusedLinuxPidIsNoLongerTakenForWine(wineModules: tuple[Any, Any]) -> None:
+	"""A Linux process ID taken for a Wine process's is forgotten once a process that started at another
+	time has it, as a native program the ID was given to again, whose focus would otherwise be taken
+	for Wine's and dropped; one still the same process stays known."""
+	from linuxPlatform.wine import manager
+
+	child = subprocess.Popen(["sleep", "30"])
+	try:
+		manager.registerWineLinuxPid(child.pid)
+		assert manager.isKnownWineLinuxPid(child.pid)
+		assert manager.isKnownWineLinuxPid(child.pid)
+		# Another process given the same ID: its start time is not the one the Wine process had.
+		manager._pidStartTimes[child.pid] = b"1"
+		assert not manager.isKnownWineLinuxPid(child.pid)
+		assert child.pid not in manager._knownWineLinuxPids
+	finally:
+		child.kill()
+		child.wait()
+		manager._knownWineLinuxPids.discard(child.pid)
+		manager._pidStartTimes.pop(child.pid, None)
+
+
 def test_trickleFeedHelloExceedsAuthTimeout(
 	wineModules: tuple[Any, Any],
 	tmp_path: Path,
