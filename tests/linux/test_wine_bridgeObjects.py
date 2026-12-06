@@ -1,4 +1,4 @@
-"""Regression tests for how linda_wine_bridge64.exe reads objects out of Wine applications.
+"""Regression tests for how linda_wine_bridge64.exe reads objects and documents out of Wine applications.
 
 Each test drives the bridge directly over its RPC session, without Linda, against a small Win32
 program built for it.
@@ -380,6 +380,20 @@ def ia2DemoExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 	return _compileFixture(BROWSE_IA2_DEMO_C, outDir / "browse_ia2_demo64.exe", "x64", cpp=False)
 
 
+def _windowOfClass(bridge: Any, className: str) -> int:
+	event = bridge.pumpUntil(
+		lambda: next(
+			(
+				e
+				for e in reversed(bridge.a11yEvents)
+				if (e.get("snapshot") or {}).get("windowClassName") == className
+			),
+			None,
+		),
+	)
+	return int(event.get("hwnd") or event["snapshot"]["hwnd"])
+
+
 def _winPath(path: Path) -> str:
 	return "Z:" + str(path).replace("/", "\\")
 
@@ -538,5 +552,39 @@ def test_ia2ObjectsOfOneWindowAreToldApart(
 
 			parent = sess.call("a11y.navigate", {"id": check["id"], "direction": "parent"}, timeout=10.0)
 			assert parent["snapshot"]["name"] == "Wine Browse IA2 Demo"
+		finally:
+			bridge.close()
+
+
+def test_ia2DocumentValueTooLongForARequestIsRefused(
+	tmp_path: Path,
+	wineBrowsePrefix: Path,  # noqa: F811
+	wineBrowseBuild: Path,  # noqa: F811
+	ia2DemoExe: Path,
+) -> None:
+	with _browseSession(tmp_path / "desktop"):
+		bridge = _DirectWineBridge(tmp_path, wineBrowsePrefix, wineBrowseBuild)
+		try:
+			sess = bridge.waitSession()
+			bridge.spawn(ia2DemoExe)
+			hwnd = _windowOfClass(bridge, "LindaBrowseIa2Demo")
+			res = sess.call("vbuf.render", {"hwnd": hwnd, "api": "ia2"}, timeout=10.0)
+			assert res["ok"] is True
+			dh = int(res["docHandle"])
+			inputId = next(
+				nid
+				for nid in range(1, 80)
+				if (
+					sess.call("vbuf.getObject", {"docHandle": dh, "nodeId": nid}, timeout=5.0).get("snapshot")
+					or {}
+				).get("name")
+				== "IA2 Input"
+			)
+
+			# The document lives in the application, which is sent the value in a request of a fixed
+			# size: a value that fits is set, one that does not is refused rather than set cut short.
+			setValue = {"docHandle": dh, "nodeId": inputId}
+			assert sess.call("vbuf.setValue", {**setValue, "value": "short"}, timeout=5.0)["ok"] is True
+			assert sess.call("vbuf.setValue", {**setValue, "value": "x" * 1100}, timeout=5.0)["ok"] is False
 		finally:
 			bridge.close()

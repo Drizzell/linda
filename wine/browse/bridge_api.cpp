@@ -356,8 +356,10 @@ bool browse_bridge_set_value(int32_t doc_handle, int32_t node_id, const wchar_t 
 		req.hwnd = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hwnd));
 		req.doc_handle = doc_handle;
 		req.node_id = node_id;
-		wcsncpy(req.text_arg, val, 1023);
-		req.text_arg[1023] = L'\0';
+		/* A value longer than the request holds is refused rather than set cut short */
+		const size_t cap = sizeof(req.text_arg) / sizeof(req.text_arg[0]);
+		if (wcsnlen(val, cap) >= cap) return false;
+		wcscpy(req.text_arg, val);
 		linda_vbuf_result_t res;
 		std::memset(&res, 0, sizeof(res));
 		bool ok = send_remote_req(hwnd, &req, &res) && res.ok;
