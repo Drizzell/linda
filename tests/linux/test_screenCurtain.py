@@ -590,7 +590,12 @@ def test_inAWaylandSessionTheCurtainRefusesAndLeavesTheRampsAlone(dummy: str, tm
 		from linuxPlatform import gammaCurtain
 
 		result = []
-		for name, value in (("WAYLAND_DISPLAY", "wayland-0"), ("XDG_SESSION_TYPE", "wayland")):
+		# gamescope's own Xwayland drives no panel either, whatever the session says.
+		for name, value in (
+			("WAYLAND_DISPLAY", "wayland-0"),
+			("XDG_SESSION_TYPE", "wayland"),
+			("GAMESCOPE_WAYLAND_DISPLAY", "gamescope-0"),
+		):
 			os.environ[name] = value
 			try:
 				gammaCurtain.enable()
@@ -603,7 +608,8 @@ def test_inAWaylandSessionTheCurtainRefusesAndLeavesTheRampsAlone(dummy: str, tm
 	)
 	done.assertClean()
 	refusal = "this is a Wayland session, where the X server's gamma ramps are not the screen's"
-	assert done.value == [refusal, False, refusal, False]
+	gamescope = "this is gamescope, whose X server's gamma ramps are not the screen's"
+	assert done.value == [refusal, False, refusal, False, gamescope, False]
 	assert readRamps(dummy) == before
 
 

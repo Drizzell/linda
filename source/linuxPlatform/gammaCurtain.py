@@ -497,6 +497,12 @@ def enable() -> None:
 			raise CurtainUnavailable(
 				"this is a Wayland session, where the X server's gamma ramps are not the screen's",
 			)
+		from linuxPlatform import displayServer
+
+		if displayServer.isGamescope():
+			# Its X server is gamescope's own Xwayland, which drives no panel, though displayServer takes
+			# the session for X and gamescope started from a console names no Wayland display.
+			raise CurtainUnavailable("this is gamescope, whose X server's gamma ramps are not the screen's")
 		displayName = os.environ.get("DISPLAY")
 		if not displayName:
 			raise CurtainUnavailable("there is no X display, and the screen is made black through X")
