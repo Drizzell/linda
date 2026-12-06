@@ -358,3 +358,52 @@ result = {
 	]
 	assert value["termQueued"] == 0
 	assert value["strictRoleCalls"] == 0
+
+
+def test_textWithheldForAnUnreadRoleIsNoStar(tmp_path: Path):
+	"""An insert into a field whose text was withheld only because its role could not be read, as of a
+	busy program still marked hung, is not echoed as the protected character: the field is not a
+	password field. A password field's still is."""
+	value = _run(
+		tmp_path,
+		r"""
+import queueHandler
+
+queued = []
+queueHandler.queueFunction = lambda q, fn, *a, **kw: queued.append((fn, a, kw))
+events = []
+eventHandler.executeEvent = lambda name, obj, **kw: events.append((obj.label, kw.get("ch")))
+typedChars._interruptsForCharacters = lambda: False
+typedChars._layoutUsesInputMethod = lambda: False
+config.conf = {
+	"keyboard": {
+		"speakTypedCharacters": TypingEcho.EDIT_CONTROLS.value,
+		"speakTypedWords": TypingEcho.OFF.value,
+		"speechInterruptForCharacters": False,
+	},
+}
+result = {}
+for label, protected in (("plain", False), ("password", True)):
+	node = Node(":1.12", f"/{label}", None)
+	field = types.SimpleNamespace(
+		label=label,
+		role=controlTypes.Role.PASSWORDEDIT if protected else controlTypes.Role.EDITABLETEXT,
+		atspiRole="password text" if protected else "text",
+		atspiStates=frozenset({"editable", "focused"}),
+		states={controlTypes.State.EDITABLE},
+		isProtected=protected,
+		toolkit="gtk",
+		node=node,
+	)
+	eventHandler.lastQueuedFocusObject = field
+	api.getFocusObject = lambda field=field: field
+	key = types.SimpleNamespace(text="s", time=time.monotonic(), typing=True, reachedApplication=True)
+	typedChars._lastKeyDown = lambda key=key: key
+	typedChars.handleTextChange(field, "insert", 0, 1, None)
+	while queued:
+		fn, a, kw = queued.pop(0)
+		fn(*a, **kw)
+	result[label] = [ch for name, ch in events if name == label]
+""",
+	)
+	assert value == {"plain": [], "password": ["*"]}, value

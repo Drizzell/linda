@@ -608,7 +608,11 @@ def handleTextChange(
 		if key is None or _wasEchoed(key) or time.monotonic() - key.time > TYPING_WINDOW:
 			return
 		afterTyping = True
-	if text is None or focus.isProtected:
+	if text is None and not focus.isProtected:
+		# Withheld only because the field's role could not be read, as of a busy program still marked
+		# hung: no character is known, and a star would say a password field it is not.
+		return
+	if focus.isProtected:
 		toolkit = getattr(focus, "toolkit", None) or toolkitOf(node)
 		# An emoji is two UTF-16 units.
 		if length > (2 if unitFor(toolkit) == "utf16" else 1):
