@@ -253,7 +253,6 @@ SCRATCHPAD_DISPLAY_CHILD = """\
 import importlib
 from pathlib import Path
 
-import braille.display
 import config
 import NVDAState
 from addonHandler.packaging import initializeModulePackagePaths
@@ -276,7 +275,14 @@ scratchpadDir = Path(config.getScratchpadDir(ensureExists=True))
 	encoding="utf-8",
 )
 initializeModulePackagePaths()
-found = [name for name, _description in braille.display.getDisplayList()]
+import bdDetect
+import braille.display
+
+bdDetect.initialize()
+try:
+	found = [name for name, _description in braille.display.getDisplayList()]
+finally:
+	bdDetect.terminate()
 # one of Linda's own that needs a port of its own, imported so that where it comes from is known
 importlib.import_module("brailleDisplayDrivers.baum")
 result = {
