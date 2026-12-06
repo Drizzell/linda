@@ -1115,13 +1115,13 @@ static void vbuf_resolve_obj_req_release(vbuf_resolve_obj_req_t *rreq) {
 
 static void vbuf_materialize_exec_on_sta(vbuf_materialize_req_t *mreq) {
 	if (!mreq) return;
+	/* *_snapshot_from_lres consume the lres whether or not they succeed: ObjectFromLresult deletes its atom
+	 * before it unmarshals, so a second call could take another object's lres given the same atom since. */
 	if (mreq->provider_kind == 1 && mreq->provider_lres != 0) {
 		bridge_snapshot_t mat_snap;
 		if (uia_snapshot_from_lres(mreq->hwnd, mreq->provider_lres, &mat_snap)) {
 			snprintf(mreq->out_id, sizeof(mreq->out_id), "%s", mat_snap.id);
 			mreq->ok = true;
-		} else {
-			uia_discard_lres(mreq->provider_lres);
 		}
 		mreq->provider_lres = 0;
 	} else if (mreq->provider_kind == 2 && mreq->provider_lres != 0) {
@@ -1129,8 +1129,6 @@ static void vbuf_materialize_exec_on_sta(vbuf_materialize_req_t *mreq) {
 		if (msaa_snapshot_from_lres(mreq->hwnd, mreq->provider_lres, mreq->child_id, &mat_snap)) {
 			snprintf(mreq->out_id, sizeof(mreq->out_id), "%s", mat_snap.id);
 			mreq->ok = true;
-		} else {
-			msaa_discard_lres(mreq->provider_lres);
 		}
 		mreq->provider_lres = 0;
 	}
