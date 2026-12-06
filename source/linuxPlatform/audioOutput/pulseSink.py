@@ -640,6 +640,19 @@ class PulseSink(Sink):
 			self.context = None
 
 	def openStream(self, deviceId: str, fmt: StreamFormat, wake: Callable[[], None]) -> SinkStream:
+		if deviceId:
+			try:
+				return self._openStream(deviceId, fmt, wake)
+			except OSError:
+				# A device PulseAudio does not have, as a PipeWire sink's name kept in the configuration
+				# or a headset unplugged, fails the stream; the default device plays instead, as
+				# Sink.openStream promises.
+				from logHandler import log
+
+				log.debug("PulseAudio has no output device by the name configured; using the default")
+		return self._openStream("", fmt, wake)
+
+	def _openStream(self, deviceId: str, fmt: StreamFormat, wake: Callable[[], None]) -> SinkStream:
 		pulseFormat = _toPulseFormat(fmt)
 		spec = pa_sample_spec(format=pulseFormat, rate=fmt.samplesPerSec, channels=fmt.channels)
 

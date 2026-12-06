@@ -241,6 +241,25 @@ def test_pulseSinkSetsProcessGainAndChannelVolume(pulse: PulseFixture, tmp_path:
 	assert done.value is True
 
 
+def test_pulseSinkPlaysToTheDefaultForADeviceItDoesNotHave(pulse: PulseFixture, tmp_path: Path):
+	"""A device named that PulseAudio does not have, as a PipeWire sink's name kept in the configuration,
+	plays to the default device rather than failing every stream."""
+	_ = pulse.monitor()
+	code = """
+		fmt = StreamFormat(1, 2, 44100, 16)
+		stream = sink.openStream("bluez_output.00_11_22_33_44_55.1", fmt, lambda: None)
+		stream.write(tone(fmt, 0.1))
+		stream.start()
+		deadline = time.monotonic() + 3
+		while sink.deliveredFrames() == 0 and time.monotonic() < deadline:
+			time.sleep(0.01)
+		result = sink.deliveredFrames()
+		stream.close()
+	"""
+	done = runPulseChild(tmp_path, code, pulse.childEnv())
+	assert done.value > 0, done.value
+
+
 def test_pulseSinkRefusesWriteExceedingBuffer(pulse: PulseFixture, tmp_path: Path):
 	"""PulseAudio stream refuses writes exceeding writable size with ENOBUFS."""
 	code = """
