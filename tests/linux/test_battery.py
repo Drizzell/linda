@@ -125,3 +125,37 @@ def test_noSystemBus(desktop: DesktopSession, tmp_path: Path):
 	startNVDA(desktop, tmp_path, {"DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/nonexistent/system_bus_socket"})
 	report(desktop, "Unknown power status")
 	quit(desktop)
+
+
+#: A system bus that takes the connection and never answers it, as a bus daemon stuck in its
+#: authentication would, asked for the power status twice.
+SILENT_BUS_CHILD = r"""
+import os, socket, tempfile, threading, time
+from linuxPlatform import power
+
+directory = tempfile.mkdtemp(dir="/tmp")
+path = os.path.join(directory, "bus")
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(path)
+listener.listen(4)
+held = []
+threading.Thread(target=lambda: [held.append(listener.accept()) for _ in range(4)], daemon=True).start()
+os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={path}"
+times = []
+for _ in range(2):
+	started = time.monotonic()
+	status = power.status()
+	times.append(round(time.monotonic() - started, 1))
+result = {"status": status, "times": times}
+"""
+
+
+def test_aSystemBusThatNeverAnswersHoldsNothingUp(tmp_path: Path):
+	"""Connecting to a system bus that never answers is given up after power.CONNECT_SECONDS, and not
+	tried again at once, rather than holding NVDA's main thread, and the lock every later asker waits
+	on, for ever."""
+	done = harness.runChild(tmp_path, SILENT_BUS_CHILD, timeout=60)
+	done.assertClean()
+	assert done.value["status"] is None, done.value
+	first, second = done.value["times"]
+	assert first <= 3.0 and second <= 0.5, done.value

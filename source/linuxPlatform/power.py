@@ -11,6 +11,7 @@ D-Bus client. Signals are heard on a thread of their own; a report is queued to 
 """
 
 import threading
+import time
 
 from logHandler import log
 
@@ -38,29 +39,45 @@ PERCENT_UNKNOWN = 0xFF
 
 _busLock = threading.Lock()
 _bus = None
+#: Seconds a connection to the system bus is given, from NVDA's main thread among others: a bus that
+#: takes the connection and never authenticates it would otherwise hold it, and _busLock, for ever.
+CONNECT_SECONDS = 2.0
+#: Seconds after a connection that failed before the next is tried.
+RETRY_SECONDS = 30.0
+_failedAt: float | None = None
 _monitor: "_Monitor | None" = None
 
 
 def _connection():
 	"""A connection to the system bus, opened at first use and kept; None when there is no bus."""
-	global _bus
+	global _bus, _failedAt
 	from gi.repository import Gio, GLib
 
 	with _busLock:
 		if _bus is not None and not _bus.is_closed():
 			return _bus
+		if _failedAt is not None and time.monotonic() - _failedAt < RETRY_SECONDS:
+			return None
+		cancellable = Gio.Cancellable()
+		timer = threading.Timer(CONNECT_SECONDS, cancellable.cancel)
+		timer.daemon = True
+		timer.start()
 		try:
-			address = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SYSTEM, None)
+			address = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SYSTEM, cancellable)
 			_bus = Gio.DBusConnection.new_for_address_sync(
 				address,
 				Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
 				| Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
 				None,
-				None,
+				cancellable,
 			)
+			_failedAt = None
 		except GLib.Error as e:
 			log.debug(f"No system bus, so no power status: {e}")
 			_bus = None
+			_failedAt = time.monotonic()
+		finally:
+			timer.cancel()
 		return _bus
 
 
