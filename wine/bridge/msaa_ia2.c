@@ -499,11 +499,13 @@ static bool fill_snapshot_from_iacc(
 	IAccessible *pacc,
 	void *pia2,
 	void *pia2_text,
+	void *pia2_edit,
 	bridge_snapshot_t *snap,
 	bridge_cached_obj_t **out_cached
 ) {
+	/* pia2_edit goes into the entry here: after the snapshot's cross-process calls the entry may be gone */
 	bridge_cached_obj_t *cached = obj_cache_upsert_msaa(
-		hwnd, obj_id, child_id, pacc, pia2, pia2_text, NULL
+		hwnd, obj_id, child_id, pacc, pia2, pia2_text, pia2_edit
 	);
 	if (!cached) {
 		return false;
@@ -561,11 +563,9 @@ bool msaa_query_snapshot(
 		ok = win32_enrich_snapshot(hwnd, obj_id, resolved_cid, 0, out_snap);
 	} else {
 		bridge_cached_obj_t *cached = NULL;
-		ok = fill_snapshot_from_iacc(hwnd, obj_id, resolved_cid, pacc, pia2, pia2_text, out_snap, &cached);
-		if (ok && cached && pia2_edit && !cached->pia2_edit) {
-			((IUnknown *)pia2_edit)->lpVtbl->AddRef((IUnknown *)pia2_edit);
-			cached->pia2_edit = pia2_edit;
-		}
+		ok = fill_snapshot_from_iacc(
+			hwnd, obj_id, resolved_cid, pacc, pia2, pia2_text, pia2_edit, out_snap, &cached
+		);
 		if (out_cached) {
 			*out_cached = cached;
 		}
@@ -610,12 +610,9 @@ bool msaa_navigate(const bridge_cached_obj_t *obj, const char *direction, bridge
 				if (par_hwnd && par_hwnd != GetDesktopWindow()) {
 					void *pia2 = NULL, *pia2_text = NULL, *pia2_edit = NULL;
 					query_ia2_services(par_acc, &pia2, &pia2_text, &pia2_edit);
-					bridge_cached_obj_t *c = NULL;
-					bool ok = fill_snapshot_from_iacc(par_hwnd, OBJID_CLIENT, 0, par_acc, pia2, pia2_text, out_snap, &c);
-					if (ok && c && pia2_edit) {
-						((IUnknown *)pia2_edit)->lpVtbl->AddRef((IUnknown *)pia2_edit);
-						c->pia2_edit = pia2_edit;
-					}
+					bool ok = fill_snapshot_from_iacc(
+						par_hwnd, OBJID_CLIENT, 0, par_acc, pia2, pia2_text, pia2_edit, out_snap, NULL
+					);
 					if (pia2) ((IUnknown *)pia2)->lpVtbl->Release((IUnknown *)pia2);
 					if (pia2_text) ((IUnknown *)pia2_text)->lpVtbl->Release((IUnknown *)pia2_text);
 					if (pia2_edit) ((IUnknown *)pia2_edit)->lpVtbl->Release((IUnknown *)pia2_edit);
@@ -666,12 +663,9 @@ bool msaa_navigate(const bridge_cached_obj_t *obj, const char *direction, bridge
 				}
 				void *pia2 = NULL, *pia2_text = NULL, *pia2_edit = NULL;
 				query_ia2_services(target_acc, &pia2, &pia2_text, &pia2_edit);
-				bridge_cached_obj_t *c = NULL;
-				bool ok = fill_snapshot_from_iacc(thwnd, OBJID_CLIENT, 0, target_acc, pia2, pia2_text, out_snap, &c);
-				if (ok && c && pia2_edit) {
-					((IUnknown *)pia2_edit)->lpVtbl->AddRef((IUnknown *)pia2_edit);
-					c->pia2_edit = pia2_edit;
-				}
+				bool ok = fill_snapshot_from_iacc(
+					thwnd, OBJID_CLIENT, 0, target_acc, pia2, pia2_text, pia2_edit, out_snap, NULL
+				);
 				if (pia2) ((IUnknown *)pia2)->lpVtbl->Release((IUnknown *)pia2);
 				if (pia2_text) ((IUnknown *)pia2_text)->lpVtbl->Release((IUnknown *)pia2_text);
 				if (pia2_edit) ((IUnknown *)pia2_edit)->lpVtbl->Release((IUnknown *)pia2_edit);
@@ -785,7 +779,7 @@ bool msaa_hit_test(HWND hwnd, int32_t x, int32_t y, bridge_snapshot_t *out_snap)
 				}
 				void *pia2 = NULL, *pia2_text = NULL, *pia2_edit = NULL;
 				query_ia2_services(hit_acc, &pia2, &pia2_text, &pia2_edit);
-				ok = fill_snapshot_from_iacc(hhwnd, OBJID_CLIENT, 0, hit_acc, pia2, pia2_text, out_snap, NULL);
+				ok = fill_snapshot_from_iacc(hhwnd, OBJID_CLIENT, 0, hit_acc, pia2, pia2_text, pia2_edit, out_snap, NULL);
 				if (pia2) ((IUnknown *)pia2)->lpVtbl->Release((IUnknown *)pia2);
 				if (pia2_text) ((IUnknown *)pia2_text)->lpVtbl->Release((IUnknown *)pia2_text);
 				if (pia2_edit) ((IUnknown *)pia2_edit)->lpVtbl->Release((IUnknown *)pia2_edit);

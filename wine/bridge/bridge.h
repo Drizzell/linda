@@ -317,6 +317,11 @@ bridge_cached_obj_t *obj_cache_upsert_msaa_lres(
 );
 bridge_cached_obj_t *obj_cache_upsert_uia(HWND hwnd, void *uia_ptr, bool is_provider, bool is_password);
 bridge_cached_obj_t *obj_cache_upsert_menu(const linda_hook_menu_msg_t *msg);
+/* A copy of a cache entry whose COM pointers it holds a reference on of its own. A call that may pump
+ * messages, as every cross-process COM call and SendMessage does, can run a WinEvent or RPC handler that
+ * replaces or frees the entry, releasing the pointers it held; a held copy outlives that. */
+void obj_cache_hold(bridge_cached_obj_t *copy, const bridge_cached_obj_t *entry);
+void obj_cache_drop(bridge_cached_obj_t *copy);
 void obj_cache_purge_hwnd(HWND hwnd);
 void obj_cache_purge_pid(uint32_t win_pid);
 uint64_t obj_cache_next_gen(void);

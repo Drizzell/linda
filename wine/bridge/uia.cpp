@@ -1285,23 +1285,20 @@ bool uia_navigate(const bridge_cached_obj_t *obj, const char *direction, bridge_
 		IRawElementProviderFragment *target = NULL;
 		HRESULT hr = frag->Navigate(nd, &target);
 		frag->Release();
-		held_unk->Release();
+		/* raw is read again below, so held_unk is kept until the provider branch is done with it */
+		bool ok = false;
 		if (SUCCEEDED(hr) && target) {
 			IRawElementProviderSimple *traw = NULL;
-			bool ok = false;
 			if (SUCCEEDED(target->QueryInterface(IID_IRawElementProviderSimple, (void **)&traw)) && traw) {
 				ok = uia_fill_snapshot_from_provider(obj_copy.hwnd, traw, out_snap, NULL);
 				traw->Release();
 			}
 			target->Release();
-			return ok;
-		}
-		if (nd == NavigateDirection_Parent && obj_copy.hwnd && IsWindow(obj_copy.hwnd)) {
+		} else if (nd == NavigateDirection_Parent && obj_copy.hwnd && IsWindow(obj_copy.hwnd)) {
 			HWND par = GetAncestor(obj_copy.hwnd, GA_PARENT);
 			if (par && par != GetDesktopWindow()) {
-				return bridge_resolve_hwnd_snapshot(par, OBJID_CLIENT, 0, out_snap);
-			}
-			if (is_root) {
+				ok = bridge_resolve_hwnd_snapshot(par, OBJID_CLIENT, 0, out_snap);
+			} else if (is_root) {
 				wchar_t wtitle[BRIDGE_NAME_MAX];
 				wtitle[0] = L'\0';
 				GetWindowTextW(obj_copy.hwnd, wtitle, BRIDGE_NAME_MAX);
@@ -1309,15 +1306,14 @@ bool uia_navigate(const bridge_cached_obj_t *obj, const char *direction, bridge_
 				uname[0] = L'\0';
 				if (get_prov_prop_bstr(raw, UIA_NamePropertyId, uname, BRIDGE_NAME_MAX) &&
 					wtitle[0] && wcscmp(wtitle, uname) != 0) {
-					return bridge_resolve_hwnd_snapshot(obj_copy.hwnd, OBJID_WINDOW, 0, out_snap);
+					ok = bridge_resolve_hwnd_snapshot(obj_copy.hwnd, OBJID_WINDOW, 0, out_snap);
 				}
 			}
-			return false;
+		} else if (is_root && obj_copy.hwnd && IsWindow(obj_copy.hwnd)) {
+			ok = win32_navigate(&obj_copy, direction, out_snap);
 		}
-		if (is_root && obj_copy.hwnd && IsWindow(obj_copy.hwnd)) {
-			return win32_navigate(&obj_copy, direction, out_snap);
-		}
-		return false;
+		held_unk->Release();
+		return ok;
 	}
 
 	if (!g_true_walker) {

@@ -460,6 +460,44 @@ bridge_cached_obj_t *obj_cache_upsert_menu(const linda_hook_menu_msg_t *msg) {
 	return entry;
 }
 
+void obj_cache_hold(bridge_cached_obj_t *copy, const bridge_cached_obj_t *entry) {
+	*copy = *entry;
+	if (copy->pacc) {
+		copy->pacc->lpVtbl->AddRef(copy->pacc);
+	}
+	if (copy->pia2) {
+		((IUnknown *)copy->pia2)->lpVtbl->AddRef((IUnknown *)copy->pia2);
+	}
+	if (copy->pia2_text) {
+		((IUnknown *)copy->pia2_text)->lpVtbl->AddRef((IUnknown *)copy->pia2_text);
+	}
+	if (copy->pia2_edit) {
+		((IUnknown *)copy->pia2_edit)->lpVtbl->AddRef((IUnknown *)copy->pia2_edit);
+	}
+	if (copy->uia_elem) {
+		((IUnknown *)copy->uia_elem)->lpVtbl->AddRef((IUnknown *)copy->uia_elem);
+	}
+}
+
+void obj_cache_drop(bridge_cached_obj_t *copy) {
+	if (copy->pacc) {
+		copy->pacc->lpVtbl->Release(copy->pacc);
+	}
+	if (copy->pia2) {
+		((IUnknown *)copy->pia2)->lpVtbl->Release((IUnknown *)copy->pia2);
+	}
+	if (copy->pia2_text) {
+		((IUnknown *)copy->pia2_text)->lpVtbl->Release((IUnknown *)copy->pia2_text);
+	}
+	if (copy->pia2_edit) {
+		((IUnknown *)copy->pia2_edit)->lpVtbl->Release((IUnknown *)copy->pia2_edit);
+	}
+	if (copy->uia_elem) {
+		uia_release_obj(copy->uia_elem, copy->uia_is_provider);
+	}
+	memset(copy, 0, sizeof(*copy));
+}
+
 void obj_cache_purge_hwnd(HWND hwnd) {
 	if (!hwnd) {
 		return;

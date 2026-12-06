@@ -913,6 +913,15 @@ static bool handle_ia2_op(
 	return false;
 }
 
+static bool handle_held_op(
+	const bridge_cached_obj_t *obj,
+	const char *op,
+	const linda_json_value_t *params,
+	linda_json_buf_t *out_res,
+	int32_t *out_err_code,
+	char **out_err_msg
+);
+
 bool text_handle_op(
 	const bridge_cached_obj_t *obj,
 	const char *op,
@@ -926,6 +935,22 @@ bool text_handle_op(
 		*out_err_msg = _strdup("Invalid textInfoOp arguments");
 		return false;
 	}
+	/* The op's cross-process calls pump messages, whose handlers may free the cache entry */
+	bridge_cached_obj_t held;
+	obj_cache_hold(&held, obj);
+	bool ok = handle_held_op(&held, op, params, out_res, out_err_code, out_err_msg);
+	obj_cache_drop(&held);
+	return ok;
+}
+
+static bool handle_held_op(
+	const bridge_cached_obj_t *obj,
+	const char *op,
+	const linda_json_value_t *params,
+	linda_json_buf_t *out_res,
+	int32_t *out_err_code,
+	char **out_err_msg
+) {
 	if (obj->kind == OBJ_KIND_UIA) {
 		if (text_uia_handle_op(obj, op, params, out_res, out_err_code, out_err_msg)) {
 			return true;

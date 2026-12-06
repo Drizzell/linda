@@ -2820,27 +2820,30 @@ static LRESULT CALLBACK sink_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 					}
 				}
 			} else if (cached) {
-				rreq->target_hwnd = cached->hwnd;
-				if (cached->kind == OBJ_KIND_UIA && cached->uia_elem) {
+				/* The calls below pump messages, whose handlers may free the cache entry */
+				bridge_cached_obj_t held;
+				obj_cache_hold(&held, cached);
+				rreq->target_hwnd = held.hwnd;
+				if (held.kind == OBJ_KIND_UIA && held.uia_elem) {
 					rreq->provider_kind = 1;
-					if (cached->uia_is_provider) {
-						rreq->provider_lres = uia_marshal_cached_provider(cached);
+					if (held.uia_is_provider) {
+						rreq->provider_lres = uia_marshal_cached_provider(&held);
 						rreq->ok = (rreq->provider_lres != 0);
 					} else {
-						rreq->ok = uia_cached_stable_key(cached, rreq->stable_key, sizeof(rreq->stable_key));
+						rreq->ok = uia_cached_stable_key(&held, rreq->stable_key, sizeof(rreq->stable_key));
 					}
-				} else if (cached->kind == OBJ_KIND_MSAA && cached->pacc) {
+				} else if (held.kind == OBJ_KIND_MSAA && held.pacc) {
 					rreq->provider_kind = 2;
-					rreq->child_id = (int32_t)cached->child_id;
-					msaa_cached_unique_id_key(cached, rreq->stable_key, sizeof(rreq->stable_key));
-					rreq->provider_lres =
-						(int64_t)LresultFromObject(&IID_IAccessible, 0, (LPUNKNOWN)cached->pacc);
+					rreq->child_id = (int32_t)held.child_id;
+					msaa_cached_unique_id_key(&held, rreq->stable_key, sizeof(rreq->stable_key));
+					rreq->provider_lres = (int64_t)LresultFromObject(&IID_IAccessible, 0, (LPUNKNOWN)held.pacc);
 					rreq->ok = (rreq->provider_lres != 0 || rreq->stable_key[0] != '\0');
-				} else if (cached->kind == OBJ_KIND_WIN32) {
+				} else if (held.kind == OBJ_KIND_WIN32) {
 					rreq->provider_kind = 3;
-					rreq->child_id = (int32_t)cached->child_id;
+					rreq->child_id = (int32_t)held.child_id;
 					rreq->ok = true;
 				}
+				obj_cache_drop(&held);
 			}
 		}
 		if (InterlockedCompareExchange(&rreq->state, 1, 0) != 0 && rreq->provider_lres != 0) {

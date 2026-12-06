@@ -157,6 +157,18 @@ static ITextProvider *get_text_provider(const bridge_cached_obj_t *obj) {
 	return tp;
 }
 
+static bool handle_range_op(
+	ITextRangeProvider *rp,
+	HWND range_hwnd,
+	bool range_is_password,
+	bool prot,
+	const char *op,
+	const linda_json_value_t *params,
+	linda_json_buf_t *out_res,
+	int32_t *out_err_code,
+	char **out_err_msg
+);
+
 bool text_uia_handle_op(
 	const bridge_cached_obj_t *obj,
 	const char *op,
@@ -263,8 +275,25 @@ bool text_uia_handle_op(
 		*out_err_msg = _strdup("Unknown rangeId");
 		return false;
 	}
+	/* The range's cross-process calls pump messages, whose handlers may evict or purge its entry */
 	ITextRangeProvider *rp = (ITextRangeProvider *)re->range_ptr;
+	rp->AddRef();
+	bool ok = handle_range_op(rp, re->hwnd, re->is_password, prot, op, params, out_res, out_err_code, out_err_msg);
+	rp->Release();
+	return ok;
+}
 
+static bool handle_range_op(
+	ITextRangeProvider *rp,
+	HWND range_hwnd,
+	bool range_is_password,
+	bool prot,
+	const char *op,
+	const linda_json_value_t *params,
+	linda_json_buf_t *out_res,
+	int32_t *out_err_code,
+	char **out_err_msg
+) {
 	if (strcmp(op, "cloneRange") == 0) {
 		ITextRangeProvider *cloned = NULL;
 		if (FAILED(rp->Clone(&cloned)) || !cloned) {
@@ -272,7 +301,7 @@ bool text_uia_handle_op(
 			*out_err_msg = _strdup("Clone failed");
 			return false;
 		}
-		uint64_t new_id = insert_range(re->hwnd, true, re->is_password, cloned);
+		uint64_t new_id = insert_range(range_hwnd, true, range_is_password, cloned);
 		linda_json_buf_append_cstr(out_res, "{\"rangeId\":");
 		linda_json_buf_append_u64(out_res, new_id);
 		linda_json_buf_append_cstr(out_res, "}");
@@ -342,8 +371,10 @@ bool text_uia_handle_op(
 			return false;
 		}
 		ITextRangeProvider *orp = (ITextRangeProvider *)other->range_ptr;
+		orp->AddRef();
 		if (strcmp(op, "moveEndpointByRange") == 0) {
 			HRESULT hr = rp->MoveEndpointByRange(map_endpoint(ep1), orp, map_endpoint(ep2));
+			orp->Release();
 			linda_json_buf_append_cstr(out_res, "{\"ok\":");
 			linda_json_buf_append_bool(out_res, SUCCEEDED(hr));
 			linda_json_buf_append_cstr(out_res, "}");
@@ -351,6 +382,7 @@ bool text_uia_handle_op(
 		}
 		int cmp = 0;
 		rp->CompareEndpoints(map_endpoint(ep1), orp, map_endpoint(ep2), &cmp);
+		orp->Release();
 		linda_json_buf_append_cstr(out_res, "{\"cmp\":");
 		linda_json_buf_append_i64(out_res, (int64_t)cmp);
 		linda_json_buf_append_cstr(out_res, "}");
@@ -361,7 +393,7 @@ bool text_uia_handle_op(
 		linda_json_as_i64(linda_json_obj_get(params, "maxLength"), &max_len);
 		BSTR b = NULL;
 		if (SUCCEEDED(rp->GetText((int)max_len, &b)) && b) {
-			if (re->is_password || prot) {
+			if (range_is_password || prot) {
 				bridge_mask_wstr(b);
 			}
 			linda_json_buf_append_cstr(out_res, "{\"text\":");
