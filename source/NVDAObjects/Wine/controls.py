@@ -18,7 +18,7 @@ from linuxPlatform.wine import manager
 from NVDAObjects import NVDAObject, NVDAObjectTextInfo
 from NVDAObjects.behaviors import Dialog, EditableTextWithoutAutoSelectDetection, ProgressBar
 
-from .textInfo import WineOffsetsTextInfo, WineUIATextInfo
+from .textInfo import PROTECTED_CHARACTER, WineOffsetsTextInfo, WineUIATextInfo
 
 
 class WineEditableText(EditableTextWithoutAutoSelectDetection):
@@ -48,7 +48,8 @@ class WineEditableText(EditableTextWithoutAutoSelectDetection):
 		except Exception:  # noqa: BLE001
 			self._wineLastCaretBookmark = None
 		if typedChar is not None:
-			self._wineLastCharBefore = typedChar
+			# What Backspace then says it removed: a password field's own character is never kept.
+			self._wineLastCharBefore = PROTECTED_CHARACTER if self.isProtected else typedChar
 		elif caretInfo is not None:
 			try:
 				probe = caretInfo.copy()
@@ -158,6 +159,8 @@ class WineEditableText(EditableTextWithoutAutoSelectDetection):
 			# Wine already processed BackSpace before this script ran.
 			if oldSel.isCollapsed:
 				delChunk = getattr(self, "_wineLastCharBefore", None) or ""
+				if delChunk and self.isProtected:
+					delChunk = PROTECTED_CHARACTER
 				delChunk = delChunk.replace("\r\n", "\n")
 				if len(delChunk) > 1:
 					speech.speakMessage(delChunk)
