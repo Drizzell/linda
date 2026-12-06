@@ -699,6 +699,9 @@ void walk_provider_node(
 	append_role_and_states_attrs(role, states, attrs);
 
 	if (!ctx.stream->open_control(ctx.doc->doc_handle, node_id, flags, attrs)) {
+		if (node_tp) {
+			node_tp->Release();
+		}
 		return;
 	}
 
