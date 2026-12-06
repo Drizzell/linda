@@ -35,6 +35,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -235,12 +236,37 @@ class StreamReader {
 	const uint16_t* end;
 };
 
+// The fields reused so far in one update, and every strict ancestor of one, so that each R op is
+// checked against them all by walking up its own ancestors no further than the first one shared, rather
+// than against each in turn: a container of thousands of children, each kept by an R as one more is
+// appended, would otherwise cost each update its square on NVDA's main thread.
+struct ReusedFields {
+	std::unordered_set<VBufStorage_fieldNode_t*> fields;
+	std::unordered_set<VBufStorage_fieldNode_t*> ancestors;
+
+	// Whether node may be reused beside them: neither one of them, inside one, nor holding one. A field
+	// none holds is no ancestor's of one either, so the walk up stops at the first ancestor shared.
+	bool admits(VBufStorage_fieldNode_t* node) const {
+		if(fields.count(node) || ancestors.count(node)) return false;
+		for(auto parent = node->getParent(); parent && !ancestors.count(parent); parent = parent->getParent()) {
+			if(fields.count(parent)) return false;
+		}
+		return true;
+	}
+
+	void add(VBufStorage_fieldNode_t* node) {
+		fields.insert(node);
+		for(auto parent = node->getParent(); parent && ancestors.insert(parent).second; parent = parent->getParent()) {
+		}
+	}
+};
+
 // What R ops in the subtree being read may reuse. target is the field its S replaces, null when that
 // field is not in the buffer, in which case the whole subtree is read into nothing.
 struct Reuse {
 	LinuxBuffer* buffer;
 	VBufStorage_controlFieldNode_t* target;
-	std::vector<VBufStorage_controlFieldNode_t*>* reused;
+	ReusedFields* reused;
 };
 
 // The reference node standing for the existing field docHandle, ID, or null when it may not be
@@ -250,13 +276,11 @@ struct Reuse {
 VBufStorage_fieldNode_t* reuseNode(Reuse& reuse, VBufStorage_buffer_t& temp, VBufStorage_controlFieldNode_t* parent, VBufStorage_fieldNode_t* previous, int docHandle, int ID) {
 	auto existing = reuse.buffer->getControlFieldNodeWithIdentifier(docHandle, ID);
 	if(!existing || !isStrictDescendant(existing, reuse.target)) return nullptr;
-	for(auto other: *reuse.reused) {
-		if(other == existing || isStrictDescendant(existing, other) || isStrictDescendant(other, existing)) return nullptr;
-	}
+	if(!reuse.reused->admits(existing)) return nullptr;
 	if(reuse.buffer->reuseExistingNodeInRender(parent, previous, docHandle, ID) != existing) return nullptr;
 	auto reference = temp.addReferenceNodeToBuffer(parent, previous, existing);
 	if(!reference) return nullptr;
-	reuse.reused->push_back(existing);
+	reuse.reused->add(existing);
 	return reference;
 }
 
@@ -348,7 +372,7 @@ struct InvalidSubtreesGuard {
 int applyUpdate(LinuxBuffer& b, const uint16_t* stream, size_t length) {
 	if(!stream && length > 0) return 0;
 	std::vector<std::pair<VBufStorage_controlFieldNode_t*, std::unique_ptr<VBufStorage_buffer_t>>> replacements;
-	std::vector<VBufStorage_controlFieldNode_t*> reused;
+	ReusedFields reused;
 	b.workingInvalidSubtreesList.clear();
 	InvalidSubtreesGuard invalidGuard{b.workingInvalidSubtreesList};
 	StreamReader reader(stream, length);

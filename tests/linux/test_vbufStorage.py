@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
@@ -490,6 +491,29 @@ def test_reuseKeepsTheField(vbuf: ModuleType, buffers):
 	assert vbuf.update(handle, Stream(replace(1, control(1, reuse(3), block=True))))
 	assert textOf(vbuf, handle) == "Heading"
 	assert offsetsOf(vbuf, handle, last) is None
+
+
+def test_appendingToALongListKeepsEachItemInLinearTime(vbuf: ModuleType, buffers):
+	"""One item appended to a list of thousands deep in a page, which the engine sends as the list
+	with an R for every item it keeps, is applied in time that grows with the items, not their square:
+	each R was checked against every one before it, on NVDA's main thread."""
+	items = 10000
+	depth = 30
+
+	def nested(level: int, inner: str) -> str:
+		return inner if level == depth else control(level, nested(level + 1, inner))
+
+	listID = depth
+	first = control(listID, *(control(1000 + i, text("x")) for i in range(items)))
+	handle = buffers(nested(1, first))
+	update = replace(
+		listID, control(listID, *(reuse(1000 + i) for i in range(items)), control(999, text("y")))
+	)
+	started = time.monotonic()
+	assert vbuf.update(handle, Stream(update))
+	took = time.monotonic() - started
+	assert textOf(vbuf, handle) == "x" * items + "y"
+	assert took < 1.0, f"{took:.2f} s to apply the update"
 
 
 @pytest.mark.parametrize(
