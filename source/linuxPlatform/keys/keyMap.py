@@ -227,6 +227,25 @@ LAYOUT.update({16 + i: (0x10 + i, ord(c)) for i, c in enumerate("QWERTYUIOP")})
 LAYOUT.update({30 + i: (0x1E + i, ord(c)) for i, c in enumerate("ASDFGHJKL")})
 LAYOUT.update({44 + i: (0x2C + i, ord(c)) for i, c in enumerate("ZXCVBNM")})
 
+#: The codes Windows gives the US layout's punctuation, by character: what a key of another layout whose
+#: own code would be another key's takes for the character it types.
+PUNCTUATION_VKS: dict[str, int] = {
+	";": VK["OEM_1"],
+	"=": VK["OEM_PLUS"],
+	",": VK["OEM_COMMA"],
+	"-": VK["OEM_MINUS"],
+	".": VK["OEM_PERIOD"],
+	"/": VK["OEM_2"],
+	"`": VK["OEM_3"],
+	"[": VK["OEM_4"],
+	"\\": VK["OEM_5"],
+	"]": VK["OEM_6"],
+	"'": VK["OEM_7"],
+}
+#: Codes no key of the US layout has and NVDA names by the character the key types, for a key whose own
+#: code is taken and whose character's is too.
+SPARE_VKS = (VK["OEM_8"], 0xE1, 0xE3, 0xE4, 0x92, 0x93, 0x94, 0x95, 0x96)
+
 #: PC set 1 scan code: evdev code for the alphanumeric block.
 _LAYOUT_BY_SCAN: dict[int, int] = {scan: evdev for evdev, (scan, _vk) in LAYOUT.items()}
 
@@ -266,6 +285,8 @@ class Translator:
 	def __init__(self, keymap: xkb.Keymap, state: xkb.KeyboardState) -> None:
 		self.keymap = keymap
 		self.state = state
+		#: Each layout key's code, by the effective layout they were worked out in.
+		self._vks: dict[int, dict[int, int]] = {}
 
 	def _layout(self, keycode: int) -> int | None:
 		try:
@@ -284,17 +305,64 @@ class Translator:
 		return syms
 
 	def _layoutVk(self, evdev: int, layout: int | None) -> int:
+		"""The code of a key of the alphanumeric block in the current layout, which no other key has."""
+		try:
+			group = self.state.serialize_layout(xkb.StateComponent.XKB_STATE_LAYOUT_EFFECTIVE)
+		except xkb.XKBError:
+			group = -1
+		table = self._vks.get(group)
+		if table is None:
+			table = self._vks[group] = self._layoutVks()
+		return table[evdev]
+
+	def _layoutVks(self) -> dict[int, int]:
+		"""Each key's code: its letter or digit, else the US layout's code for its place; but a key whose
+		code would then be another's, as AZERTY's comma on the US M or Dvorak's apostrophe on the US Q,
+		takes the code Windows gives its character, or else a spare one. Two keys with one code would be
+		one gesture, and typing either would type the first."""
+		ownVks = {}
+		for evdev in LAYOUT:
+			layout = self._layout(evdev + 8)
+			ownVks[evdev] = (self._ownVk(evdev, layout), layout)
+		table: dict[int, int] = {}
+		# Letters and digits first: those are the key's own, as Windows has them in every layout.
+		for evdev, ((vk, isOwn), _layout) in ownVks.items():
+			if isOwn and vk not in table.values():
+				table[evdev] = vk
+		taken = set(table.values())
+		displaced = []
+		for evdev, ((vk, _isOwn), layout) in ownVks.items():
+			if evdev in table:
+				continue
+			if vk in taken:
+				displaced.append((evdev, layout))
+			else:
+				table[evdev] = vk
+				taken.add(vk)
+		spares = (vk for vk in SPARE_VKS if vk not in taken)
+		for evdev, layout in displaced:
+			syms = self._levelSyms(evdev + 8, layout)
+			base = xkb.keysym_to_string(syms[0]) if syms and syms[0] else None
+			vk = PUNCTUATION_VKS.get(base or "")
+			if vk is None or vk in taken:
+				vk = next(spares, VK["NONE"])
+			table[evdev] = vk
+			taken.add(vk)
+		return table
+
+	def _ownVk(self, evdev: int, layout: int | None) -> tuple[int, bool]:
+		"""The key's letter or digit and True, or the US layout's code for its place and False."""
 		usVk = LAYOUT[evdev][1]
 		syms = self._levelSyms(evdev + 8, layout)
 		base = xkb.keysym_to_string(syms[0]) if syms and syms[0] else None
 		if base and len(base) == 1 and base.isascii() and "a" <= base.lower() <= "z":
-			return ord(base.upper())
+			return ord(base.upper()), True
 		# A digit on either of the first two levels, as on the French number row.
 		for sym in syms[:2]:
 			text = xkb.keysym_to_string(sym) if sym else None
 			if text and len(text) == 1 and text.isascii() and text.isdigit():
-				return ord(text)
-		return usVk
+				return ord(text), True
+		return usVk, False
 
 	def isNumLockOn(self) -> bool:
 		try:

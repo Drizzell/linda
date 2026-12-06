@@ -835,6 +835,41 @@ def test_deadKeysAreTyping(desktop: DesktopSession, tmp_path: Path):
 		subprocess.run(["setxkbmap", "us"], check=True)
 
 
+#: Each layout key's code in layouts that put a punctuation key where the US layout has a letter.
+UNIQUE_CODES_CHILD = """
+import xkbcommon.xkb as xkb
+
+from linuxPlatform.keys import keyMap
+
+context = xkb.Context()
+result = {}
+for layout, variant in LAYOUTS:
+	keymap = context.keymap_new_from_names(rules="evdev", model="pc105", layout=layout, variant=variant)
+	t = keyMap.Translator(keymap, keymap.state_new())
+	codes = {evdev: t.translate(evdev + 8)[0] for evdev in keyMap.LAYOUT}
+	result[f"{layout}({variant})"] = {
+		"shared": len(codes) - len(set(codes.values())),
+		"typedOnAnother": [evdev for evdev, vk in codes.items() if t.keycodeFor(vk, False) != evdev + 8],
+		"comma": chr(t.mapVirtualKeyToChar(codes[50])) if layout == "fr" else None,
+		"commaCode": codes[50] if layout == "fr" else None,
+	}
+"""
+
+
+def test_noTwoKeysOfALayoutShareACode(tmp_path: Path):
+	"""On AZERTY the comma is where the US layout has M, and on Dvorak four punctuation keys are where it
+	has letters: each still has a code of its own, so that it is a gesture of its own and typing the
+	character it types does not type another key's."""
+	layouts = [("us", None), ("fr", None), ("us", "dvorak"), ("us", "colemak"), ("tr", None), ("fr", "bepo")]
+	layouts += [("de", None), ("pl", None)]
+	done = harness.runChild(tmp_path, f"LAYOUTS = {layouts!r}\n" + UNIQUE_CODES_CHILD, prepare="bootstrap")
+	done.assertClean()
+	for name, found in done.value.items():
+		assert found["shared"] == 0 and found["typedOnAnother"] == [], (name, found)
+	french = done.value["fr(None)"]
+	assert french["comma"] == "," and french["commaCode"] != ord("M"), french
+
+
 #: The key map fed into NVDA's KeyboardInputGesture, as the recorded names were made.
 NAMES_CHILD = r"""
 import NVDAHelper  # noqa: F401
