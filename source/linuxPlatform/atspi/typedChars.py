@@ -13,6 +13,7 @@ character, whatever the field holds.
 import ctypes
 import threading
 import time
+import unicodedata
 from collections import deque
 from collections.abc import Callable
 from difflib import SequenceMatcher
@@ -354,9 +355,29 @@ def _typedPart(text: str, key) -> str:
 	not yet counted as text together with the character typed after it, as " x", when a program has
 	drawn a prompt ending in a space and moved the cursor away and back."""
 	typed = key.text if key is not None else ""
-	if not typed or typed.isspace() or len(text) <= len(typed) or not text.endswith(typed):
+	if not typed or typed.isspace() or len(text) <= len(typed):
+		return text
+	if not text.endswith(typed):
+		# After a dead key the key's letter comes with an accent on it, as ť for t.
+		if _isKeysCharacter(text[-1], typed) and text[:-1].isspace():
+			return text[-1]
 		return text
 	return typed if text[: -len(typed)].isspace() else text
+
+
+def _isKeysCharacter(text: str, typed: str) -> bool:
+	"""Whether text is the character a key that types typed made: typed itself, or, after a dead key,
+	typed with an accent on it, as a caron and t make ť. The key itself tells only its own letter."""
+	if text == typed:
+		return True
+	if len(text) != 1 or len(typed) != 1:
+		return False
+	decomposed = unicodedata.normalize("NFD", text)
+	return (
+		len(decomposed) > 1
+		and decomposed[0] == typed
+		and all(unicodedata.combining(mark) for mark in decomposed[1:])
+	)
 
 
 def _noteTextChangeNode(objNode, focusNode, inside: bool) -> None:
@@ -396,11 +417,15 @@ def _typedInTerminal(removed: str | None, inserted: str, key) -> str | None:
 		return typed if removed is None and inserted == typed else None
 	if removed is None:
 		inserted = _typedPart(inserted, key)
-		return inserted if inserted == typed or inserted in MASKS else None
+		return inserted if _isKeysCharacter(inserted, typed) or inserted in MASKS else None
 	found = []
 	for tag, i1, i2, j1, j2 in SequenceMatcher(None, removed, inserted, autojunk=False).get_opcodes():
 		added = inserted[j1:j2].strip()
-		if tag != "equal" and not removed[i1:i2].strip() and (added == typed or added in MASKS):
+		if (
+			tag != "equal"
+			and not removed[i1:i2].strip()
+			and (_isKeysCharacter(added, typed) or added in MASKS)
+		):
 			found.append(added)
 	return found[0] if len(found) == 1 else None
 
