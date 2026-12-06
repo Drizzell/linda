@@ -149,3 +149,44 @@ def test_aDrawnCursorPastItsClearedRowStaysOnIt(tmp_path: Path):
 	done = harness.runChild(tmp_path, DRAWN_ROW_CHILD, prepare="config", timeout=60)
 	done.assertClean()
 	assert done.value == {"wordLeft": True, "wordRight": True, "columns": [2, 2], "sent": ["bs"]}, done.value
+
+
+#: The process of an application marked hung, and text inserted into a Qt field and into a GTK one,
+#: with stand-ins for libatspi's calls.
+CLIENT_CHILD = """
+import time
+
+from linuxPlatform.atspi import client as atspiClient
+from linuxPlatform.atspi import handler
+from linuxPlatform.atspi.client import Client, Node
+
+node = Node(":1.30", "/field", None)
+# Made without its construction, which would connect to the accessibility bus.
+c = object.__new__(Client)
+atspiClient.Atspi.Accessible.get_process_id = lambda ref: 4321
+atspiClient._hungSince[node.busName] = time.monotonic()
+result = {"hungProcess": c.processID(node)}
+atspiClient._hungSince.clear()
+
+asked = []
+atspiClient.call = lambda node, func, *args: asked.append(args[-1]) or True
+for toolkit in ("Qt", "GTK"):
+	c.toolkit = lambda node, toolkit=toolkit: toolkit
+	c.insertText(node, 0, "\\u00e9\\U0001f600")
+result["lengths"] = asked
+
+handler.processIDOf = lambda node: 0
+before = dict(handler._evolutionBuses)
+handler._isEvolution(node)
+result["evolutionCached"] = node.busName in handler._evolutionBuses
+"""
+
+
+def test_whatTheClientAsksOfAHungOrAnotherToolkit(tmp_path: Path):
+	"""The process of an application marked hung is still known, as the bus says it and not the
+	application; text inserted is measured as each toolkit measures it, UTF-16 units for Qt, whose bridge
+	cuts the text to it, and UTF-8 bytes for ATK; and a process that cannot be known is not taken for
+	Evolution's absence for good."""
+	done = harness.runChild(tmp_path, CLIENT_CHILD, prepare="config", timeout=60)
+	done.assertClean()
+	assert done.value == {"hungProcess": 4321, "lengths": [3, 6], "evolutionCached": False}, done.value

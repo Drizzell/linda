@@ -869,7 +869,11 @@ def _isEvolution(node: Node) -> bool:
 	if known is None:
 		from linuxPlatform import processes
 
-		known = processes.getAppName(processIDOf(node)) == "evolution"
+		processID = processIDOf(node)
+		known = processes.getAppName(processID) == "evolution"
+		if not processID:
+			# Not known yet, which is no answer: asked again next time.
+			return known
 		if len(_evolutionBuses) > MAX_QUEUED:
 			_evolutionBuses.clear()
 		_evolutionBuses[node.busName] = known

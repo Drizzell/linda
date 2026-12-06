@@ -422,7 +422,16 @@ class Client:
 		return frozenset(call(node, Atspi.Accessible.get_interfaces))
 
 	def processID(self, node: Node) -> int:
-		return call(node, Atspi.Accessible.get_process_id)
+		# libatspi asks the accessibility bus's daemon for it, GetConnectionUnixProcessID, and not the
+		# application, so an application marked hung is known by its process all the same.
+		if threading.get_ident() != _mainThreadId:
+			raise NodeGone("AT-SPI is only read on the main thread")
+		if _hasNoBus or node.busName in _refused:
+			raise NodeGone(node.busName)
+		try:
+			return Atspi.Accessible.get_process_id(node.ref)
+		except GLib.Error as e:
+			raise NodeGone(e.message) from None
 
 	def parent(self, node: Node) -> Node | None:
 		return self.node(call(node, Atspi.Accessible.get_parent))
@@ -647,9 +656,28 @@ class Client:
 		r = call(node, Atspi.Text.get_string_at_offset, offset, granularity)
 		return (r.start_offset, r.end_offset, r.content or "")
 
+	def textLength(self, node: Node, text: str) -> int:
+		"""How long text is as node's toolkit counts it: Qt in UTF-16 units, the others in characters."""
+		try:
+			toolkit = self.toolkit(node)
+		except NodeGone:
+			toolkit = ""
+		if toolkit.lower().startswith("qt"):
+			return len(text.encode("utf-16-le", "surrogatepass")) // 2
+		return len(text)
+
 	def insertText(self, node: Node, position: int, text: str) -> bool:
-		"""Insert text at character offset position on an EditableText node."""
-		return bool(call(node, Atspi.EditableText.insert_text, position, text, len(text.encode("utf-8"))))
+		"""Insert text at character offset position on an EditableText node.
+
+		The length is given as the toolkit reads it: ATK's insert_text takes bytes of UTF-8, and Qt's
+		bridge cuts the text to as many UTF-16 units, padding it with what was in memory past its end.
+		"""
+		try:
+			isQt = self.toolkit(node).lower().startswith("qt")
+		except NodeGone:
+			isQt = False
+		length = self.textLength(node, text) if isQt else len(text.encode("utf-8"))
+		return bool(call(node, Atspi.EditableText.insert_text, position, text, length))
 
 	def deleteText(self, node: Node, start: int, end: int) -> bool:
 		"""Delete characters in [start, end) on an EditableText node."""

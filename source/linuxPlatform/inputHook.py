@@ -808,7 +808,7 @@ def _insertViaAtSpi(text: str) -> bool:
 		if not c.insertText(node, pos, text):
 			return False
 		if "Text" in interfaces and c.caretOffset(node) == pos:
-			c.setCaretOffset(node, pos + len(text))
+			c.setCaretOffset(node, pos + c.textLength(node, text))
 		return True
 	except NodeGone:
 		return False
