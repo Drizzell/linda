@@ -299,13 +299,17 @@ pub fn event(msg: &Message) -> zbus::Result<Option<Event>> {
         return Ok(None);
     };
     let body = msg.body();
-    let (minor, detail1, detail2, any, _props): (
-        &str,
-        i32,
-        i32,
-        Variant<'_>,
-        HashMap<&str, Variant<'_>>,
-    ) = body.deserialize()?;
+    type Current<'a> = (&'a str, i32, i32, Variant<'a>, HashMap<&'a str, Variant<'a>>);
+    // at-spi2-core before 2.48, as Debian 12 and Ubuntu 22.04 have it, ends the body with the
+    // application's reference, (so), where later ones give properties, a{sv}; libatspi reads both.
+    type Earlier<'a> = (&'a str, i32, i32, Variant<'a>, (&'a str, ObjectPath<'a>));
+    let (minor, detail1, detail2, any) = match body.deserialize::<Current<'_>>() {
+        Ok((minor, detail1, detail2, any, _props)) => (minor, detail1, detail2, any),
+        Err(current) => match body.deserialize::<Earlier<'_>>() {
+            Ok((minor, detail1, detail2, any, _app)) => (minor, detail1, detail2, any),
+            Err(_) => return Err(current),
+        },
+    };
     let any = if let Some(r) = variant_ref(&any) {
         AnyData::Ref(r)
     } else if let Some(s) = variant_str(&any) {
@@ -575,6 +579,36 @@ mod tests {
             .build(&())
             .unwrap();
         assert_eq!(event(&other).unwrap(), None);
+    }
+
+    #[test]
+    fn decodes_events_with_the_application_where_the_properties_are_now() {
+        let msg = Message::signal(
+            "/org/a11y/atspi/accessible/12",
+            "org.a11y.atspi.Event.Object",
+            "ChildrenChanged",
+        )
+        .sender(APP)
+        .build(&(
+            "add/system",
+            4i32,
+            0i32,
+            Variant::from((APP, path("/org/a11y/atspi/accessible/40"))),
+            (APP, path("/org/a11y/atspi/accessible/root")),
+        ))
+        .unwrap();
+        assert_eq!(msg.body().signature().to_string(), "(siiv(so))");
+        let e = event(&msg).unwrap().unwrap();
+        assert_eq!(e.member, "ChildrenChanged");
+        assert_eq!(e.minor, "add:system");
+        assert_eq!(e.detail1, 4);
+        assert_eq!(
+            e.any,
+            AnyData::Ref(ObjRef {
+                bus: APP.into(),
+                path: "/org/a11y/atspi/accessible/40".into()
+            })
+        );
     }
 
     #[test]
