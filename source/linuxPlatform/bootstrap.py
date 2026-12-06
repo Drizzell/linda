@@ -39,4 +39,7 @@ def install() -> None:
 	if getattr(builtins, "WindowsError", WindowsError) is not WindowsError:
 		raise RuntimeError("builtins.WindowsError already exists and is not the Linux one")
 	builtins.WindowsError = WindowsError
+	from . import xlibErrors
+
+	xlibErrors.install()
 	_installed = True
