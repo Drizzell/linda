@@ -876,3 +876,25 @@ def test_stoppedNVDALetsTheKeyboardGo(desktop: DesktopSession, tmp_path: Path, m
 	step(desktop, "shift+h", "Field and link heading level 2")
 	assert page.log() == logged
 	quitNVDA(desktop, nvda)
+
+
+#: Browse mode's trap for a key that is no command, as a Wine document, which does not beep by its own
+#: script, has it.
+TRAP_CHILD = """
+import eventHandler  # noqa: F401
+import browseMode
+from linuxPlatform import messageSounds
+
+played = []
+messageSounds.play = played.append
+browseMode.BrowseModeTreeInterceptor.script_trapNonCommandGesture(None, None)
+result = played
+"""
+
+
+def test_aTrappedKeyBeeps(tmp_path: Path):
+	"""A key browse mode traps beeps as a message beep does, rather than raising for a beep that the
+	message sounds do not have."""
+	done = harness.runChild(tmp_path, TRAP_CHILD, prepare="config", timeout=60)
+	done.assertClean()
+	assert done.value == [0], done.value
