@@ -323,3 +323,20 @@ def test_deleteAnnouncesNextCharacterPromptly(desktop: DesktopSession):
 		time.sleep(SETTLE)
 
 	assertExitedCleanly(desktop, nvda)
+
+
+def test_titleChangesAreNotSpoken(desktop: DesktopSession):
+	# VTE describes the terminal by its window title; a spinner in the title, as Claude Code turns every
+	# second while it works, must not be read out each time it turns.
+	nvda = startTerminal(desktop, SESSION_CONFIG)
+	mark = desktop.mark()
+	said = run(desktop, "spin", "done", "$")
+	assert not [text for text in spoken(desktop, mark) if "Working" in text], said
+	# The title is still there to be asked for.
+	mark = desktop.mark()
+	desktop.press("Insert+t")
+	deadline = time.monotonic() + 5
+	while not any("Working" in text for text in spoken(desktop, mark)):
+		assert time.monotonic() < deadline, spoken(desktop, mark)
+		time.sleep(0.02)
+	assertExitedCleanly(desktop, nvda)

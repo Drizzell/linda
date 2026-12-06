@@ -32,6 +32,7 @@ import config
 import queueHandler
 import speech
 import textInfos
+import vision
 from diffHandler import prefer_difflib
 from linuxPlatform import inputHook
 from logHandler import log
@@ -860,6 +861,13 @@ class VteTerminal(EnhancedTermTypedCharSupport):
 		self._screenHistory: collections.deque[tuple[float, str, int | None]] = collections.deque(
 			maxlen=CARET_HISTORY
 		)
+
+	def event_descriptionChange(self) -> None:
+		# VTE describes a terminal by its window title, which a program may change as often as a spinner
+		# turns: Claude Code's does every second while it works. Say none of it, as NVDA's Tera Term module
+		# does; NVDA+T still reads the title.
+		braille.handler.handleUpdate(self)
+		vision.handler.handleUpdate(self, property="description")
 
 	def event_caret(self) -> None:
 		try:
