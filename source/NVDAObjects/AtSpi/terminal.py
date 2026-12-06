@@ -1187,7 +1187,10 @@ class VteTerminal(EnhancedTermTypedCharSupport):
 		rows = self._rawRows
 		if inputRow is None or column is None or inputRow >= len(rows):
 			return None
-		return rows[inputRow], column
+		row = rows[inputRow]
+		# The column follows only typing and the moves NVDA knows, so a row the program cleared, as on
+		# Control+U or Enter, can be shorter than it: the cursor is never past what the row holds.
+		return row, min(column, max(inputContentStart(row), inputContentEnd(row)))
 
 	def _drawnMove(self, gesture) -> bool:
 		"""Move the drawn cursor as the program will for gesture; whether gesture is a move it knows."""

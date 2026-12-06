@@ -109,3 +109,43 @@ def test_anEditorIsReadUpToTheLimitAndNoFurther(tmp_path: Path):
 	done = harness.runChild(tmp_path, EDITOR_LIMIT_CHILD, prepare="config", timeout=60)
 	done.assertClean()
 	assert done.value == "abc0123456789xyz", done.value
+
+
+#: A program that draws its own cursor, whose typed-in row was cleared by a key NVDA does not follow, as
+#: Control+U, while NVDA's column for its cursor is still where typing left it.
+DRAWN_ROW_CHILD = """
+import types
+
+# First, which settles the import cycle that api's own imports enter.
+import eventHandler  # noqa: F401
+import speech
+import textInfos
+from NVDAObjects.AtSpi.terminal import VteTerminal
+
+speech.speakMessage = speech.speakSpelling = lambda *args, **kwargs: None
+# Made without NVDAObject's construction, which would ask the bus about it.
+term = object.__new__(VteTerminal)
+term._rawRows = ["\\u203a "]
+term._tracker = types.SimpleNamespace(inputColumn=19)
+term._inputRowNow = lambda: 0
+term._cursorIsDrawn = lambda: True
+columns = []
+term._setDrawnColumn = columns.append
+sent = []
+result = {}
+for name, key, modifiers in (("wordLeft", "leftArrow", ["control"]), ("wordRight", "rightArrow", ["control"])):
+	gesture = types.SimpleNamespace(mainKeyName=key, modifierNames=modifiers, send=lambda: sent.append(key))
+	result[name] = term._drawnMove(gesture)
+gesture = types.SimpleNamespace(mainKeyName="backspace", modifierNames=["control"], send=lambda: sent.append("bs"))
+term._backspaceScriptHelper(textInfos.UNIT_WORD, gesture)
+result["columns"] = columns
+result["sent"] = sent
+"""
+
+
+def test_aDrawnCursorPastItsClearedRowStaysOnIt(tmp_path: Path):
+	"""Word moves and Control+Backspace in a row the program cleared, which NVDA's column for its drawn
+	cursor did not follow, take the cursor as on the row rather than raising IndexError."""
+	done = harness.runChild(tmp_path, DRAWN_ROW_CHILD, prepare="config", timeout=60)
+	done.assertClean()
+	assert done.value == {"wordLeft": True, "wordRight": True, "columns": [2, 2], "sent": ["bs"]}, done.value
