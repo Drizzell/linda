@@ -835,6 +835,41 @@ def test_deadKeysAreTyping(desktop: DesktopSession, tmp_path: Path):
 		subprocess.run(["setxkbmap", "us"], check=True)
 
 
+def _setRulesNames(value: bytes) -> bytes:
+	"""Set the root window's _XKB_RULES_NAMES, which setxkbmap sets, to value, and return what it was."""
+	connection = display.Display()
+	try:
+		root = connection.screen().root
+		atom = connection.intern_atom("_XKB_RULES_NAMES")
+		before = root.get_full_property(atom, 0)
+		root.change_property(atom, connection.intern_atom("STRING"), 8, value)
+		connection.sync()
+		return bytes(before.value) if before is not None else b""
+	finally:
+		connection.close()
+
+
+def test_aLayoutThatCannotBeReadLeavesTheKeysRead(desktop: DesktopSession, tmp_path: Path):
+	"""A layout the X server names that xkbcommon has no data for, as a custom one, leaves the keys read
+	in the layout before: NVDA's own keys go on working, and typing reaches the field."""
+	keys = KeySession(desktop, tmp_path, "desktop")
+	before = _setRulesNames(b"evdev\0pc105\0nosuchlayout\0\0\0")
+	try:
+		time.sleep(0.5)
+		mark = desktop.mark()
+		desktop.press(keys.chord("t"))
+		desktop.expect("Fixture window", since=mark)
+		desktop.press("a")
+		time.sleep(0.3)
+		assert entryState()[0] == "a"
+	finally:
+		_setRulesNames(before)
+	launch = keys.quit()
+	# libxkbcommon says on standard error why the layout could not be compiled.
+	launch.assertClean(ignoring=("stderr",), logNames=("nvda.log",))
+	assert "Keyboard layout nosuchlayout cannot be read; keeping the one before" in launch.text("nvda.log")
+
+
 #: Each layout key's code in layouts that put a punctuation key where the US layout has a letter.
 UNIQUE_CODES_CHILD = """
 import xkbcommon.xkb as xkb

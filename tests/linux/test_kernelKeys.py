@@ -212,6 +212,41 @@ def test_nvdaChordIsNVDAsAndTypingReachesTheApplication(tmp_path: Path):
 	assert all(latency < VERDICT_TIMEOUT for _seq, _keep, latency in value["verdicts"])
 
 
+#: A layout xkbcommon has no data for, then one it has, named on the root window as setxkbmap names them.
+UNREADABLE_LAYOUT_CHILD = r"""
+source = startSource()
+kernel = source._kernel
+rulesAtom = app.intern_atom("_XKB_RULES_NAMES")
+stringAtom = app.intern_atom("STRING")
+before = root.get_full_property(rulesAtom, 0)
+seen = {}
+try:
+	for name, value in (("unreadable", b"evdev\0pc105\0nosuchlayout\0\0\0"), ("dvorak", b"evdev\0pc105\0us\0dvorak\0\0")):
+		root.change_property(rulesAtom, stringAtom, 8, value)
+		app.sync()
+		deadline = time.monotonic() + 3
+		while kernel._tables.names[2:4] != tuple(value.decode().split("\0")[2:4]) and time.monotonic() < deadline:
+			time.sleep(0.05)
+		seen[name] = list(kernel._tables.names[2:4])
+	keyboard.press("a")
+	time.sleep(0.3)
+	result = {"seen": seen, "window": windowKeys()}
+finally:
+	root.change_property(rulesAtom, stringAtom, 8, bytes(before.value) if before is not None else b"")
+	app.sync()
+	source.stop()
+	keyboard.close()
+"""
+
+
+def test_aLayoutThatCannotBeReadLeavesTheLayoutFollowed(tmp_path: Path):
+	"""A layout xkbcommon has no data for is kept to under its names with the keymap before, and the
+	layout is still followed after it, rather than the thread that follows it ending."""
+	value = runKernelChild(tmp_path, UNREADABLE_LAYOUT_CHILD)
+	assert value["seen"] == {"unreadable": ["nosuchlayout", ""], "dvorak": ["us", "dvorak"]}, value
+	assert value["window"] == [[30, True], [30, False]], value
+
+
 #: A key past the X key codes, as Apple's Fn (KEY_FN, 0x1d0) on the keyboard's own node, then a letter.
 FAR_KEY_CHILD = r"""
 source = startSource()

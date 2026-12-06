@@ -1574,13 +1574,23 @@ class X11KeySource:
 		if names == self._rulesNames:
 			return
 		rules, model, layout, variant, options = names
-		keymap = self._context.keymap_new_from_names(
-			rules=rules or None,
-			model=model or None,
-			layout=layout or None,
-			variant=variant or None,
-			options=options or None,
-		)
+		try:
+			keymap = self._context.keymap_new_from_names(
+				rules=rules or None,
+				model=model or None,
+				layout=layout or None,
+				variant=variant or None,
+				options=options or None,
+			)
+		except xkb.XKBError:
+			# A layout this xkbcommon's data lacks, as a custom one the X server has: keys go on being
+			# read in the one before, or in the default, and are not read in this one until it changes.
+			named = f"{layout or 'us'} {variant}".rstrip()
+			log.warning(f"Keyboard layout {named} cannot be read; keeping the one before")
+			self._rulesNames = names
+			if self._translator is not None:
+				return
+			keymap = self._context.keymap_new_from_names(rules="evdev", model="pc105", layout="us")
 		with self._lock:
 			self._translator = keyMap.Translator(keymap, keymap.state_new())
 			self._rulesNames = names

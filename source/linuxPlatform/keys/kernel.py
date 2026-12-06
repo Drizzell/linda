@@ -1229,13 +1229,24 @@ class KernelKeySource:
 			return
 		group = group if group is not None else tables.group
 		rules, model, layout, variant, options = names
-		keymap = xkb.Context().keymap_new_from_names(
-			rules=rules or None,
-			model=model or None,
-			layout=layout or None,
-			variant=variant or None,
-			options=options or None,
-		)
+		try:
+			keymap = xkb.Context().keymap_new_from_names(
+				rules=rules or None,
+				model=model or None,
+				layout=layout or None,
+				variant=variant or None,
+				options=options or None,
+			)
+		except xkb.XKBError:
+			# A layout this xkbcommon's data lacks, as a custom one the X server has: keys go on being
+			# read in the one before, or in the default, under these names, so that it is not tried
+			# again until the layout changes.
+			named = f"{layout or 'us'} {variant}".rstrip()
+			log.warning(f"Keyboard layout {named} cannot be read; keeping the one before")
+			if tables is not None:
+				keymap = tables.keymap
+			else:
+				keymap = xkb.Context().keymap_new_from_names(rules="evdev", model="pc105", layout="us")
 		self._useTables(_tables(keymap, names, group))
 		log.debug(f"Keyboard layout {layout or 'us'} {variant}".rstrip())
 
@@ -1269,7 +1280,7 @@ class KernelKeySource:
 					# it, so that the focus is known as the X server had it once the key had come.
 					d.get_input_focus()
 					while d.pending_events():
-						self._onXEvent(d.next_event())
+						self._followXEvent(d.next_event())
 					self._looksDone = asked
 					self._wake()
 					continue
@@ -1277,10 +1288,20 @@ class KernelKeySource:
 				if self._layoutWakeRead in readable:
 					os.read(self._layoutWakeRead, 4096)
 				while d.pending_events():
-					self._onXEvent(d.next_event())
+					self._followXEvent(d.next_event())
 		except (error.ConnectionClosedError, OSError):
 			if not self._stopping:
 				log.warning("The X server closed the connection the keyboard layout is read through")
+		except Exception:
+			log.exception("Following the keyboard layout")
+
+	def _followXEvent(self, event) -> None:
+		"""An X event, of which one that cannot be followed ends nothing more: the layout, the focus and
+		the repeat would otherwise stay as they were for the rest of the session."""
+		try:
+			self._onXEvent(event)
+		except (error.ConnectionClosedError, OSError):
+			raise
 		except Exception:
 			log.exception("Following the keyboard layout")
 
