@@ -496,6 +496,72 @@ def test_aNetworkMountThatDoesNotAnswerHoldsNothingUp(tmp_path: Path):
 	assert value["nasCalls"] == 2, value
 
 
+#: iwd's PropertiesChanged on a station as it connects, roams and disconnects, with a stand-in bus; then
+#: NetworkManager's answer for Wi-Fi it lists unmanaged, and for Wi-Fi it manages that is disconnected.
+WIFI_CHILD = """
+from types import SimpleNamespace
+
+from linuxPlatform.resourceMonitor import network
+
+STATION = "/net/connman/iwd/0/3"
+NETWORK = "/net/connman/iwd/0/3/436166c3a94e6574_psk"
+said = []
+network._queueNotification = lambda text, connected: said.append(text)
+
+
+class Bus:
+	def call_sync(self, busName, path, interface, method, parameters, replyType, flags, timeout, cancel):
+		asked = parameters.unpack()[0]
+		if asked == network.IWD_STATION_INTERFACE:
+			return SimpleNamespace(unpack=lambda: ({"State": "connected", "ConnectedNetwork": NETWORK},))
+		return SimpleNamespace(unpack=lambda: ({"Name": "CafeNet"},))
+
+
+monitor = network._WifiMonitor()
+monitor._connection = Bus()
+for changed in (
+	{"State": "connecting", "ConnectedNetwork": NETWORK},
+	{"State": "connected"},
+	{"State": "roaming"},
+	{"State": "connected"},
+	{"State": "disconnected"},
+):
+	parameters = SimpleNamespace(unpack=lambda changed=changed: (network.IWD_STATION_INTERFACE, changed, []))
+	monitor._onIwdStationChanged(None, None, STATION, None, None, parameters)
+result = {"said": said}
+
+
+
+class NetworkManager:
+	def __init__(self, state):
+		self.state = state
+
+	def call_sync(self, busName, path, interface, method, parameters, replyType, flags, timeout, cancel):
+		if method == "GetDevices":
+			return SimpleNamespace(unpack=lambda: (["/org/freedesktop/NetworkManager/Devices/3"],))
+		props = {"DeviceType": network.NM_DEVICE_TYPE_WIFI, "State": self.state, "Interface": "wlan0"}
+		return SimpleNamespace(unpack=lambda: (props,))
+
+
+result["unmanaged"] = network._queryNetworkManager(NetworkManager(network.NM_DEVICE_STATE_UNMANAGED))
+managed = network._queryNetworkManager(NetworkManager(network.NM_DEVICE_STATE_DISCONNECTED))
+result["managed"] = [managed.hasWirelessDevice, list(managed.connections), managed.backend]
+"""
+
+
+def test_iwdConnectionsAreNamedOnceAndUnmanagedWifiIsFound(tmp_path: Path):
+	"""iwd's connection is named from its station, as "connected" comes without the network, and a roam
+	says nothing; NetworkManager gives no answer for Wi-Fi it lists without managing it, so that iwd or
+	the kernel is asked, and its own for Wi-Fi it manages."""
+	done = harness.runChild(tmp_path, WIFI_CHILD, prepare="config", timeout=60)
+	done.assertClean()
+	assert done.value == {
+		"said": ["Connected to CafeNet", "Disconnected from CafeNet"],
+		"unmanaged": None,
+		"managed": [True, [], "networkmanager"],
+	}, done.value
+
+
 def test_resourceMonitorLayerCommandsClipboardAndWifiNotifications(
 	desktop: DesktopSession,
 	networkManager: NetworkManagerStandIn,

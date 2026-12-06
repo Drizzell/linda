@@ -222,7 +222,10 @@ def _queryNetworkManager(connection) -> WifiSnapshot | None:
 			devProps = _getAllProperties(connection, NM_BUS_NAME, devicePath, NM_DEVICE_INTERFACE)
 		except GLib.Error:
 			continue
-		if devProps.get("DeviceType") != NM_DEVICE_TYPE_WIFI:
+		if (
+			devProps.get("DeviceType") != NM_DEVICE_TYPE_WIFI
+			or devProps.get("State") == NM_DEVICE_STATE_UNMANAGED
+		):
 			continue
 		hasWifi = True
 		if devProps.get("State") != NM_DEVICE_STATE_ACTIVATED:
@@ -231,6 +234,10 @@ def _queryNetworkManager(connection) -> WifiSnapshot | None:
 		conn = _readNmActiveConnection(connection, devicePath, iface)
 		if conn is not None:
 			connections.append(conn)
+	if not hasWifi:
+		# NetworkManager can run beside Wi-Fi it does not manage, set up by ifupdown or by iwd alone, which
+		# it lists as unmanaged and knows nothing of: iwd or the kernel says.
+		return None
 	return WifiSnapshot(hasWirelessDevice=hasWifi, connections=tuple(connections), backend="networkmanager")
 
 
@@ -519,6 +526,8 @@ class _WifiMonitor:
 		self._connectedSsids: dict[str, str] = {}
 		self._wirelessEnabled: bool | None = None
 		self._iwdConnectedSsids: dict[str, str] = {}
+		#: Each iwd station's state, by path, as its last PropertiesChanged gave it.
+		self._iwdStates: dict[str, str] = {}
 		self.thread = threading.Thread(target=self._run, name="lindaWifi", daemon=True)
 
 	def _run(self) -> None:
@@ -719,14 +728,26 @@ class _WifiMonitor:
 				_queueNotification(text, connected=False)
 
 	def _onIwdStationChanged(self, _conn, _sender, path, _iface, _signal, parameters) -> None:
+		from gi.repository import GLib
+
 		_ifaceName, changed, _invalidated = parameters.unpack()
 		state = changed.get("State")
+		previous = self._iwdStates.get(path)
+		if state is not None:
+			self._iwdStates[path] = state
 		if state == "connected":
+			# iwd sends ConnectedNetwork with "connecting", so "connected" comes with State alone.
 			netPath = changed.get("ConnectedNetwork")
+			if not netPath:
+				try:
+					stationProps = _getAllProperties(
+						self._connection, IWD_BUS_NAME, path, IWD_STATION_INTERFACE
+					)
+					netPath = stationProps.get("ConnectedNetwork")
+				except GLib.Error:
+					netPath = None
 			ssid = ""
 			if netPath:
-				from gi.repository import GLib
-
 				try:
 					netProps = _getAllProperties(
 						self._connection,
@@ -738,6 +759,9 @@ class _WifiMonitor:
 				except GLib.Error:
 					ssid = ""
 			self._iwdConnectedSsids[path] = ssid
+			if previous == "roaming":
+				# Moved to another access point of the network it was connected to, and never left it.
+				return
 			text = (
 				tr("Connected to {ssid}").format(ssid=ssid) if ssid else tr("Connected to wireless network")
 			)
