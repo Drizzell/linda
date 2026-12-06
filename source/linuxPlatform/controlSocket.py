@@ -58,8 +58,13 @@ def validateRemoteUrl(url: str) -> str | None:
 		return "Remote Access URL cannot contain newline"
 	if not url.lower().startswith(_REMOTE_URL_PREFIX):
 		return "URL must start with nvdaremote://"
-	parsed = urllib.parse.urlparse(url)
 	try:
+		# Given as bytes on the command line that are not UTF-8, it could not be sent on.
+		url.encode("utf-8")
+	except UnicodeEncodeError:
+		return "invalid Remote Access URL: it is not UTF-8"
+	try:
+		parsed = urllib.parse.urlparse(url)
 		_port = parsed.port
 	except ValueError as e:
 		return f"invalid Remote Access URL: {e}"

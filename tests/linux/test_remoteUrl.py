@@ -159,6 +159,9 @@ def test_openRemoteUrlFreshStartupWhenRemoteDisabled(launches, tmp_path: Path):
 		"nvdaremote://example.com?mode=master",
 		"nvdaremote://example.com?key=secret",
 		"nvdaremote://example.com?key=secret&mode=bogus",
+		"nvdaremote://[example.com?key=secret&mode=master",
+		"nvdaremote://[host]?key=secret&mode=master",
+		os.fsdecode(b"nvdaremote://caf\xe9.example?key=secret&mode=master"),
 	],
 )
 def test_invalidRemoteUrlsRejected(url: str):
