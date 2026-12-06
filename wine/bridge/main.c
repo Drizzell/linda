@@ -657,11 +657,17 @@ bool bridge_vbuf_ensure_hook(HWND hwnd) {
 
 void bridge_on_uia_reply(uint32_t seq, LRESULT lres) {
 	for (size_t i = 0; i < MAX_UIA_SLOTS; ++i) {
-		if (g_uia_replies[i].seq == seq) {
+		if (seq != 0 && g_uia_replies[i].seq == seq && !g_uia_replies[i].received) {
 			g_uia_replies[i].received = true;
 			g_uia_replies[i].lres = lres;
 			return;
 		}
+	}
+	/* A reply for a query that already gave up still holds a provider marshalled into a global atom, which
+	 * only ObjectFromLresult frees. It is freed once this sent message is answered, so that the sender,
+	 * still waiting on it, does not have to serve the Release. */
+	if (lres != 0 && !(g_sink_hwnd && PostMessageW(g_sink_hwnd, WM_LINDA_DISCARD_UIA_LRES, 0, lres))) {
+		uia_discard_lres((int64_t)lres);
 	}
 }
 
@@ -2655,6 +2661,10 @@ static LRESULT CALLBACK sink_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 		bridge_on_uia_reply((uint32_t)wParam, (LRESULT)lParam);
 		return 1;
 	}
+	if (msg == WM_LINDA_DISCARD_UIA_LRES) {
+		uia_discard_lres((int64_t)lParam);
+		return 0;
+	}
 	if (msg == WM_LINDA_ENSURE_HOOK) {
 		return bridge_ensure_thread_hooked((DWORD)wParam, (uint32_t)lParam) ? 1 : 0;
 	}
@@ -3111,6 +3121,9 @@ static int bridge_run(HINSTANCE hInstance) {
 				}
 				pending_rpc_release(rpc);
 			}
+		}
+		while (PeekMessageW(&drain, g_sink_hwnd, WM_LINDA_DISCARD_UIA_LRES, WM_LINDA_DISCARD_UIA_LRES, PM_REMOVE)) {
+			uia_discard_lres((int64_t)drain.lParam);
 		}
 		while (PeekMessageW(&drain, g_sink_hwnd, WM_LINDA_DEFERRED_UIA_EV, WM_LINDA_DEFERRED_UIA_EV, PM_REMOVE)) {
 			linda_hook_uia_msg_t *ev = (linda_hook_uia_msg_t *)drain.lParam;

@@ -33,15 +33,66 @@ PROBE_C = r"""
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commctrl.h>
+#include <ole2.h>
+#include <uiautomation.h>
 #include <stdio.h>
 #include <wchar.h>
 
 static wchar_t g_state_path[MAX_PATH];
-static HWND g_main, g_counter, g_combo, g_status;
+static HWND g_main, g_counter, g_combo, g_status, g_slow;
 static volatile LONG g_faults = 0;
 static LONG g_faults_written = -1;
 static LONG g_app_messages = 0;
 static LONG g_app_messages_written = -1;
+static LONG g_provider_refs_written = -1;
+
+/* A UIA provider that counts its references, the application's own being one */
+static volatile LONG g_provider_refs = 1;
+static HRESULT STDMETHODCALLTYPE prov_qi(IRawElementProviderSimple *This, REFIID riid, void **ppv) {
+	if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IRawElementProviderSimple)) {
+		*ppv = This;
+		InterlockedIncrement(&g_provider_refs);
+		return S_OK;
+	}
+	*ppv = NULL;
+	return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE prov_addref(IRawElementProviderSimple *This) {
+	(void)This;
+	return (ULONG)InterlockedIncrement(&g_provider_refs);
+}
+static ULONG STDMETHODCALLTYPE prov_release(IRawElementProviderSimple *This) {
+	(void)This;
+	return (ULONG)InterlockedDecrement(&g_provider_refs);
+}
+static HRESULT STDMETHODCALLTYPE prov_options(IRawElementProviderSimple *This, enum ProviderOptions *ret) {
+	(void)This;
+	*ret = ProviderOptions_ServerSideProvider;
+	return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE prov_pattern(IRawElementProviderSimple *This, PATTERNID id, IUnknown **ret) {
+	(void)This; (void)id;
+	*ret = NULL;
+	return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE prov_property(IRawElementProviderSimple *This, PROPERTYID id, VARIANT *ret) {
+	(void)This;
+	VariantInit(ret);
+	if (id == UIA_NamePropertyId) {
+		ret->vt = VT_BSTR;
+		ret->bstrVal = SysAllocString(L"Slow Provider");
+	}
+	return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE prov_host(IRawElementProviderSimple *This, IRawElementProviderSimple **ret) {
+	(void)This;
+	*ret = NULL;
+	return S_OK;
+}
+static IRawElementProviderSimpleVtbl g_provider_vtbl = {
+	prov_qi, prov_addref, prov_release, prov_options, prov_pattern, prov_property, prov_host
+};
+static IRawElementProviderSimple g_provider = {&g_provider_vtbl};
 
 /* Sees every access violation, those a guarded copy catches as well, before any handler does */
 static LONG CALLBACK count_faults(EXCEPTION_POINTERS *ep) {
@@ -57,11 +108,11 @@ static void write_state(void) {
 	if (!f) return;
 	fprintf(
 		f,
-		"{\"main\": %llu, \"counter\": %llu, \"combo\": %llu, \"status\": %llu, \"faults\": %ld, "
-		"\"appMessages\": %ld}\n",
+		"{\"main\": %llu, \"counter\": %llu, \"combo\": %llu, \"status\": %llu, \"slow\": %llu, "
+		"\"faults\": %ld, \"appMessages\": %ld, \"providerRefs\": %ld}\n",
 		(unsigned long long)(ULONG_PTR)g_main, (unsigned long long)(ULONG_PTR)g_counter,
-		(unsigned long long)(ULONG_PTR)g_combo, (unsigned long long)(ULONG_PTR)g_status, g_faults_written,
-		g_app_messages_written
+		(unsigned long long)(ULONG_PTR)g_combo, (unsigned long long)(ULONG_PTR)g_status,
+		(unsigned long long)(ULONG_PTR)g_slow, g_faults_written, g_app_messages_written, g_provider_refs_written
 	);
 	fclose(f);
 	MoveFileExW(tmp, g_state_path, MOVEFILE_REPLACE_EXISTING);
@@ -76,6 +127,15 @@ static LRESULT CALLBACK counter_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 	return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+/* Answers for its UIA provider later than the bridge waits for the answer */
+static LRESULT CALLBACK slow_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+	if (msg == WM_GETOBJECT && (LONG)lp == UiaRootObjectId) {
+		Sleep(400);
+		return UiaReturnRawElementProvider(hwnd, wp, lp, &g_provider);
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	if (msg == WM_MEASUREITEM) {
 		((MEASUREITEMSTRUCT *)lp)->itemHeight = 20;
@@ -83,9 +143,12 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	}
 	if (msg == WM_TIMER) {
 		LONG faults = InterlockedCompareExchange(&g_faults, 0, 0);
-		if (faults != g_faults_written || g_app_messages != g_app_messages_written) {
+		LONG refs = InterlockedCompareExchange(&g_provider_refs, 0, 0);
+		if (faults != g_faults_written || g_app_messages != g_app_messages_written ||
+			refs != g_provider_refs_written) {
 			g_faults_written = faults;
 			g_app_messages_written = g_app_messages;
+			g_provider_refs_written = refs;
 			write_state();
 		}
 		return 0;
@@ -114,6 +177,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
 	cwc.hInstance = inst;
 	cwc.lpszClassName = L"LindaAppMessageUser";
 	RegisterClassW(&cwc);
+	WNDCLASSW swc = {0};
+	swc.lpfnWndProc = slow_proc;
+	swc.hInstance = inst;
+	swc.lpszClassName = L"LindaSlowUiaHost";
+	RegisterClassW(&swc);
 
 	g_main = CreateWindowExW(
 		0, L"LindaBridgeProbe", L"Bridge Probe", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
@@ -121,6 +189,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
 	);
 	g_counter = CreateWindowExW(
 		0, L"LindaAppMessageUser", L"Counter", WS_CHILD | WS_VISIBLE, 10, 10, 120, 24, g_main, NULL, inst, NULL
+	);
+	g_slow = CreateWindowExW(
+		0, L"LindaSlowUiaHost", L"Slow", WS_CHILD | WS_VISIBLE, 140, 10, 120, 24, g_main, NULL, inst, NULL
 	);
 
 	/* Owner-drawn without CBS_HASSTRINGS: the items are data, here the bytes of the text "ABCD" */
@@ -159,7 +230,15 @@ def probeExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 		outDir / "bridge_probe64.exe",
 		"x64",
 		cpp=False,
-		extraLibs=["-luser32", "-lgdi32", "-lcomctl32"],
+		extraLibs=[
+			"-luser32",
+			"-lgdi32",
+			"-lcomctl32",
+			"-lole32",
+			"-loleaut32",
+			"-luuid",
+			"-luiautomationcore",
+		],
 	)
 
 
@@ -217,6 +296,13 @@ def test_win32ControlsReadWithoutCorruptingTheApplication(
 			assert counter["hwnd"] == state["counter"]
 			assert _settledState(statePath)["appMessages"] == 0
 
+			# A provider the application hands over after the bridge has stopped waiting for it is
+			# released, not left marshalled with a reference on it.
+			assert _settledState(statePath)["providerRefs"] == 1
+			_objectProps(sess, state["slow"])
+			deadline = time.monotonic() + 5.0
+			while _settledState(statePath)["providerRefs"] != 1:
+				assert time.monotonic() < deadline, _readState(statePath)["providerRefs"]
 			# A status bar part longer than a page is read without the application being made to write
 			# past the buffer the bridge lends it, which Wine's guarded copy survives as a fault.
 			faults = _settledFaults(statePath)
