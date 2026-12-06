@@ -593,6 +593,11 @@ class Client:
 		return (row, column)
 
 	def cellTable(self, node: Node) -> Node | None:
+		if "TableCell" not in self.interfaces(node):
+			# As in cellPosition: a cell of ATK's own tables, Evolution's e-table among them, is the
+			# table's child, and has no TableCell to name it.
+			table = self.parent(node)
+			return table if table is not None and "Table" in self.interfaces(table) else None
 		return self.node(call(node, Atspi.TableCell.get_table))
 
 	def selectedRows(self, table: Node) -> list[int]:
