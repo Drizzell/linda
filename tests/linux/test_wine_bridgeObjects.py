@@ -23,7 +23,7 @@ from test_wine_browse import (  # noqa: F401
 	wineBrowsePrefix,
 )
 
-PROBE_C = r"""
+FIXTURE_COMMON_C = r"""
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -38,15 +38,8 @@ PROBE_C = r"""
 #include <stdio.h>
 #include <wchar.h>
 
-static wchar_t g_state_path[MAX_PATH];
-static HWND g_main, g_counter, g_combo, g_status, g_slow;
-static volatile LONG g_faults = 0;
-static LONG g_faults_written = -1;
-static LONG g_app_messages = 0;
-static LONG g_app_messages_written = -1;
-static LONG g_provider_refs_written = -1;
-
 /* A UIA provider that counts its references, the application's own being one */
+static const wchar_t *g_provider_name = L"Slow Provider";
 static volatile LONG g_provider_refs = 1;
 static HRESULT STDMETHODCALLTYPE prov_qi(IRawElementProviderSimple *This, REFIID riid, void **ppv) {
 	if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IRawElementProviderSimple)) {
@@ -80,7 +73,7 @@ static HRESULT STDMETHODCALLTYPE prov_property(IRawElementProviderSimple *This, 
 	VariantInit(ret);
 	if (id == UIA_NamePropertyId) {
 		ret->vt = VT_BSTR;
-		ret->bstrVal = SysAllocString(L"Slow Provider");
+		ret->bstrVal = SysAllocString(g_provider_name);
 	}
 	return S_OK;
 }
@@ -93,6 +86,18 @@ static IRawElementProviderSimpleVtbl g_provider_vtbl = {
 	prov_qi, prov_addref, prov_release, prov_options, prov_pattern, prov_property, prov_host
 };
 static IRawElementProviderSimple g_provider = {&g_provider_vtbl};
+"""
+
+PROBE_C = (
+	FIXTURE_COMMON_C
+	+ r"""
+static wchar_t g_state_path[MAX_PATH];
+static HWND g_main, g_counter, g_combo, g_status, g_slow;
+static volatile LONG g_faults = 0;
+static LONG g_faults_written = -1;
+static LONG g_app_messages = 0;
+static LONG g_app_messages_written = -1;
+static LONG g_provider_refs_written = -1;
 
 /* Sees every access violation, those a guarded copy catches as well, before any handler does */
 static LONG CALLBACK count_faults(EXCEPTION_POINTERS *ep) {
@@ -220,6 +225,120 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
 	return 0;
 }
 """
+)
+
+
+THREAD_REUSE_C = (
+	FIXTURE_COMMON_C
+	+ r"""
+static wchar_t g_state_path[MAX_PATH];
+static HWND g_first, g_second;
+static DWORD g_first_tid, g_second_tid;
+static int g_reused = 0, g_churned = 0;
+static volatile LONG g_ready = 0;
+
+static void write_state(void) {
+	wchar_t tmp[MAX_PATH + 8];
+	_snwprintf(tmp, MAX_PATH + 8, L"%ls.tmp", g_state_path);
+	tmp[MAX_PATH + 7] = L'\0';
+	FILE *f = _wfopen(tmp, L"w");
+	if (!f) return;
+	fprintf(
+		f,
+		"{\"first\": %llu, \"firstTid\": %lu, \"second\": %llu, \"secondTid\": %lu, \"reused\": %d, "
+		"\"churned\": %d}\n",
+		(unsigned long long)(ULONG_PTR)g_first, g_first_tid, (unsigned long long)(ULONG_PTR)g_second,
+		g_second_tid, g_reused, g_churned
+	);
+	fclose(f);
+	MoveFileExW(tmp, g_state_path, MOVEFILE_REPLACE_EXISTING);
+}
+
+static LRESULT CALLBACK host_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+	if (msg == WM_GETOBJECT && (LONG)lp == UiaRootObjectId) {
+		return UiaReturnRawElementProvider(hwnd, wp, lp, &g_provider);
+	}
+	if (msg == WM_DESTROY) {
+		PostQuitMessage(0);
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* Runs a window with the provider on the calling thread until it is closed. The window is hidden, so that
+ * only the test reads it, and the thread is in the multithreaded apartment, where the hook can marshal the
+ * provider. */
+static DWORD WINAPI host_thread(LPVOID param) {
+	CoInitializeEx(NULL, COINIT_MULTITHREADED);
+	HWND hwnd = CreateWindowExW(
+		0, L"LindaReuseHost", L"Reuse Host Window", WS_OVERLAPPEDWINDOW,
+		80, 80, 300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL
+	);
+	*(HWND *)param = hwnd;
+	InterlockedExchange(&g_ready, 1);
+	MSG msg;
+	while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+		TranslateMessage(&msg);
+		DispatchMessageW(&msg);
+	}
+	CoUninitialize();
+	return 0;
+}
+
+static DWORD WINAPI churn_thread(LPVOID param) {
+	return GetCurrentThreadId() == g_first_tid ? host_thread(param) : 0;
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
+	(void)prev; (void)show;
+	g_provider_name = L"Reused Thread Provider";
+	wcsncpy(g_state_path, cmd, MAX_PATH - 1);
+	wchar_t signal_path[MAX_PATH + 8];
+	_snwprintf(signal_path, MAX_PATH + 8, L"%ls.next", g_state_path);
+	signal_path[MAX_PATH + 7] = L'\0';
+	WNDCLASSW wc = {0};
+	wc.lpfnWndProc = host_proc;
+	wc.hInstance = inst;
+	wc.lpszClassName = L"LindaReuseHost";
+	RegisterClassW(&wc);
+
+	HANDLE first = CreateThread(NULL, 0, host_thread, &g_first, 0, &g_first_tid);
+	while (!InterlockedCompareExchange(&g_ready, 0, 0)) Sleep(10);
+	write_state();
+
+	/* Once the bridge has hooked it, the first thread ends */
+	while (GetFileAttributesW(signal_path) == INVALID_FILE_ATTRIBUTES) Sleep(50);
+	PostMessageW(g_first, WM_CLOSE, 0, 0);
+	WaitForSingleObject(first, INFINITE);
+	CloseHandle(first);
+
+	/* Wine gives a freed id out again once enough others are free: threads are made and ended until
+	 * one is given the first thread's id, and that one runs the second window, else a new thread does */
+	InterlockedExchange(&g_ready, 0);
+	HANDLE second = NULL;
+	for (g_churned = 0; g_churned < 4000 && !second; ++g_churned) {
+		DWORD tid = 0;
+		HANDLE h = CreateThread(NULL, 0, churn_thread, &g_second, 0, &tid);
+		if (!h) break;
+		if (tid == g_first_tid) {
+			second = h;
+			g_reused = 1;
+			g_second_tid = tid;
+		} else {
+			WaitForSingleObject(h, INFINITE);
+			CloseHandle(h);
+		}
+	}
+	if (!second) {
+		second = CreateThread(NULL, 0, host_thread, &g_second, 0, &g_second_tid);
+	}
+	while (!InterlockedCompareExchange(&g_ready, 0, 0)) Sleep(10);
+	write_state();
+	WaitForSingleObject(second, INFINITE);
+	return 0;
+}
+"""
+)
 
 
 @pytest.fixture(scope="module")
@@ -242,6 +361,18 @@ def probeExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 	)
 
 
+@pytest.fixture(scope="module")
+def threadReuseExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
+	outDir = tmp_path_factory.mktemp("wine-bridge-thread-reuse")
+	return _compileFixture(
+		THREAD_REUSE_C,
+		outDir / "thread_reuse64.exe",
+		"x64",
+		cpp=False,
+		extraLibs=["-luser32", "-lgdi32", "-lole32", "-loleaut32", "-luuid", "-luiautomationcore"],
+	)
+
+
 def _winPath(path: Path) -> str:
 	return "Z:" + str(path).replace("/", "\\")
 
@@ -254,6 +385,16 @@ def _readState(path: Path, timeout: float = 20.0) -> dict[str, Any]:
 		except (FileNotFoundError, json.JSONDecodeError):
 			time.sleep(0.05)
 	raise AssertionError(f"{path} was not written")
+
+
+def _waitState(path: Path, key: str, timeout: float = 60.0) -> dict[str, Any]:
+	deadline = time.monotonic() + timeout
+	while time.monotonic() < deadline:
+		state = _readState(path)
+		if state.get(key):
+			return state
+		time.sleep(0.1)
+	raise AssertionError(f"{path} never gave {key}: {_readState(path)}")
 
 
 def _settledState(path: Path) -> dict[str, Any]:
@@ -312,5 +453,31 @@ def test_win32ControlsReadWithoutCorruptingTheApplication(
 			assert _settledFaults(statePath) == faults
 
 			assert app.poll() is None, "the probe application ended"
+		finally:
+			bridge.close()
+
+
+def test_threadGivenAHookedThreadsIdIsHookedAgain(
+	tmp_path: Path,
+	wineBrowsePrefix: Path,  # noqa: F811
+	wineBrowseBuild: Path,  # noqa: F811
+	threadReuseExe: Path,
+) -> None:
+	statePath = tmp_path / "reuse-state.json"
+	with _browseSession(tmp_path / "desktop"):
+		bridge = _DirectWineBridge(tmp_path, wineBrowsePrefix, wineBrowseBuild)
+		try:
+			sess = bridge.waitSession()
+			bridge.spawn(threadReuseExe, _winPath(statePath))
+			state = _waitState(statePath, "first")
+			# The bridge hooks the thread to reach the window's provider.
+			assert _objectProps(sess, state["first"])["name"] == "Reused Thread Provider"
+
+			# That thread ends, and another, perhaps given its id, runs a second such window, which
+			# the bridge must hook in its turn.
+			statePath.with_name(statePath.name + ".next").write_text("", encoding="utf-8")
+			state = _waitState(statePath, "second")
+			second = _objectProps(sess, state["second"])
+			assert second["name"] == "Reused Thread Provider", state
 		finally:
 			bridge.close()

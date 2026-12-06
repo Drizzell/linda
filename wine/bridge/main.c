@@ -31,19 +31,32 @@ static HANDLE g_sys_exit_event = NULL;
 #define MAX_HOOK_TIDS 256u
 #define MAX_UIA_SLOTS 32u
 
+/* Processes and hooked threads are recorded with a SYNCHRONIZE handle to them. While it is open Wine gives
+ * no other process or thread the same id, and once it is signaled the record describes something that has
+ * ended and is dropped, rather than taken for whatever is given the id next. */
+typedef struct {
+	bridge_proc_info_t info;
+	HANDLE proc;
+} proc_cache_entry_t;
+
 /* Read and filled from the STA thread and the vbuf thread, which builds snapshots of its own */
-static bridge_proc_info_t g_proc_cache[MAX_PROC_CACHE];
+static proc_cache_entry_t g_proc_cache[MAX_PROC_CACHE];
 static size_t g_proc_cache_len = 0;
 static SRWLOCK g_proc_cache_lock = SRWLOCK_INIT;
 
 typedef struct {
 	DWORD tid;
 	HHOOK hhook;
+	HANDLE thread;
 } hook64_slot_t;
 
+typedef struct {
+	DWORD tid;
+	HANDLE thread;
+} hook32_slot_t;
+
 static hook64_slot_t g_hook64_slots[MAX_HOOK_TIDS];
-static DWORD g_hook32_tids[MAX_HOOK_TIDS];
-static size_t g_hook32_len = 0;
+static hook32_slot_t g_hook32_slots[MAX_HOOK_TIDS];
 
 typedef struct {
 	uint32_t seq;
@@ -224,19 +237,35 @@ static uint64_t read_self_linux_pid(void) {
 
 typedef BOOL(WINAPI *pfn_QueryFullProcessImageNameW)(HANDLE, DWORD, LPWSTR, PDWORD);
 
+static bool handle_signaled(HANDLE h) {
+	return h && WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+}
+
+static void proc_cache_remove_locked(size_t i) {
+	if (g_proc_cache[i].proc) {
+		CloseHandle(g_proc_cache[i].proc);
+	}
+	memmove(&g_proc_cache[i], &g_proc_cache[i + 1], (g_proc_cache_len - i - 1) * sizeof(g_proc_cache[0]));
+	g_proc_cache_len--;
+}
+
 bool bridge_get_proc_info(uint32_t win_pid, bridge_proc_info_t *out_info) {
 	if (!win_pid || !out_info) {
 		return false;
 	}
-	AcquireSRWLockShared(&g_proc_cache_lock);
+	AcquireSRWLockExclusive(&g_proc_cache_lock);
 	for (size_t i = 0; i < g_proc_cache_len; ++i) {
-		if (g_proc_cache[i].win_pid == win_pid) {
-			*out_info = g_proc_cache[i];
-			ReleaseSRWLockShared(&g_proc_cache_lock);
-			return true;
+		if (g_proc_cache[i].info.win_pid == win_pid) {
+			if (!handle_signaled(g_proc_cache[i].proc)) {
+				*out_info = g_proc_cache[i].info;
+				ReleaseSRWLockExclusive(&g_proc_cache_lock);
+				return true;
+			}
+			proc_cache_remove_locked(i);
+			break;
 		}
 	}
-	ReleaseSRWLockShared(&g_proc_cache_lock);
+	ReleaseSRWLockExclusive(&g_proc_cache_lock);
 	bridge_proc_info_t info;
 	memset(&info, 0, sizeof(info));
 	info.win_pid = win_pid;
@@ -244,9 +273,9 @@ bool bridge_get_proc_info(uint32_t win_pid, bridge_proc_info_t *out_info) {
 	snprintf(info.arch, sizeof(info.arch), "%s", "x64");
 	snprintf(info.exe_name, sizeof(info.exe_name), "%s", "wine.exe");
 
-	HANDLE hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, win_pid);
+	HANDLE hproc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, win_pid);
 	if (!hproc) {
-		hproc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, win_pid);
+		hproc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, win_pid);
 	}
 	if (hproc) {
 		BOOL wow64 = FALSE;
@@ -271,25 +300,32 @@ bool bridge_get_proc_info(uint32_t win_pid, bridge_proc_info_t *out_info) {
 			}
 			free(utf);
 		}
-		CloseHandle(hproc);
+	}
+	if (!hproc) {
+		/* Not cached: without a handle nothing would tell when the pid is given to another process */
+		*out_info = info;
+		return true;
 	}
 	AcquireSRWLockExclusive(&g_proc_cache_lock);
-	bool cached = false;
 	for (size_t i = 0; i < g_proc_cache_len; ++i) {
-		if (g_proc_cache[i].win_pid == win_pid) {
-			g_proc_cache[i] = info;
-			cached = true;
+		if (g_proc_cache[i].info.win_pid == win_pid) {
+			proc_cache_remove_locked(i);
 			break;
 		}
 	}
-	if (!cached) {
-		if (g_proc_cache_len < MAX_PROC_CACHE) {
-			g_proc_cache[g_proc_cache_len++] = info;
-		} else {
-			memmove(&g_proc_cache[0], &g_proc_cache[1], (MAX_PROC_CACHE - 1) * sizeof(bridge_proc_info_t));
-			g_proc_cache[MAX_PROC_CACHE - 1] = info;
+	if (g_proc_cache_len == MAX_PROC_CACHE) {
+		size_t victim = 0;
+		for (size_t i = 0; i < g_proc_cache_len; ++i) {
+			if (handle_signaled(g_proc_cache[i].proc)) {
+				victim = i;
+				break;
+			}
 		}
+		proc_cache_remove_locked(victim);
 	}
+	g_proc_cache[g_proc_cache_len].info = info;
+	g_proc_cache[g_proc_cache_len].proc = hproc;
+	g_proc_cache_len++;
 	ReleaseSRWLockExclusive(&g_proc_cache_lock);
 	*out_info = info;
 	return true;
@@ -587,6 +623,56 @@ static BOOL CALLBACK poke_thread_wnd_cb(HWND hwnd, LPARAM lParam) {
 	return FALSE;
 }
 
+/* A hook on a thread that has ended went with it, so its slot is only cleared */
+static void clear_hook64_slot(size_t i, bool unhook) {
+	if (unhook && g_hook64_slots[i].hhook) {
+		UnhookWindowsHookEx(g_hook64_slots[i].hhook);
+	}
+	if (g_hook64_slots[i].thread) {
+		CloseHandle(g_hook64_slots[i].thread);
+	}
+	memset(&g_hook64_slots[i], 0, sizeof(g_hook64_slots[i]));
+}
+
+static void clear_hook32_slot(size_t i) {
+	if (g_hook32_slots[i].thread) {
+		CloseHandle(g_hook32_slots[i].thread);
+	}
+	memset(&g_hook32_slots[i], 0, sizeof(g_hook32_slots[i]));
+}
+
+static size_t free_hook64_slot(void) {
+	for (size_t i = 0; i < MAX_HOOK_TIDS; ++i) {
+		if (g_hook64_slots[i].tid == 0) {
+			return i;
+		}
+	}
+	for (size_t i = 0; i < MAX_HOOK_TIDS; ++i) {
+		if (handle_signaled(g_hook64_slots[i].thread)) {
+			clear_hook64_slot(i, false);
+			return i;
+		}
+	}
+	clear_hook64_slot(0, true);
+	return 0;
+}
+
+static size_t free_hook32_slot(void) {
+	for (size_t i = 0; i < MAX_HOOK_TIDS; ++i) {
+		if (g_hook32_slots[i].tid == 0) {
+			return i;
+		}
+	}
+	for (size_t i = 0; i < MAX_HOOK_TIDS; ++i) {
+		if (handle_signaled(g_hook32_slots[i].thread)) {
+			clear_hook32_slot(i);
+			return i;
+		}
+	}
+	clear_hook32_slot(0);
+	return 0;
+}
+
 bool bridge_ensure_thread_hooked(DWORD tid, uint32_t win_pid) {
 	if (!tid || !win_pid || win_pid == g_self_win_pid ||
 		(g_helper32_win_pid && win_pid == g_helper32_win_pid)) {
@@ -595,12 +681,17 @@ bool bridge_ensure_thread_hooked(DWORD tid, uint32_t win_pid) {
 	bridge_proc_info_t pinfo;
 	bool wow64 = bridge_get_proc_info(win_pid, &pinfo) && pinfo.is_wow64;
 	if (wow64) {
-		for (size_t i = 0; i < g_hook32_len; ++i) {
-			if (g_hook32_tids[i] == tid) {
-				return true;
+		for (size_t i = 0; i < MAX_HOOK_TIDS; ++i) {
+			if (g_hook32_slots[i].tid == tid) {
+				if (!handle_signaled(g_hook32_slots[i].thread)) {
+					return true;
+				}
+				clear_hook32_slot(i);
+				return false;
 			}
 		}
 		if (g_helper32_hwnd && IsWindow(g_helper32_hwnd)) {
+			HANDLE thread = OpenThread(SYNCHRONIZE, FALSE, tid);
 			DWORD_PTR hres = 0;
 			if (SendMessageTimeoutW(
 					g_helper32_hwnd,
@@ -612,11 +703,14 @@ bool bridge_ensure_thread_hooked(DWORD tid, uint32_t win_pid) {
 					&hres
 				) &&
 				hres != 0) {
-				if (g_hook32_len < MAX_HOOK_TIDS) {
-					g_hook32_tids[g_hook32_len++] = tid;
-				}
+				size_t slot = free_hook32_slot();
+				g_hook32_slots[slot].tid = tid;
+				g_hook32_slots[slot].thread = thread;
 				EnumThreadWindows(tid, poke_thread_wnd_cb, 0);
 				return true;
+			}
+			if (thread) {
+				CloseHandle(thread);
 			}
 		}
 		return false;
@@ -626,24 +720,25 @@ bool bridge_ensure_thread_hooked(DWORD tid, uint32_t win_pid) {
 	}
 	for (size_t i = 0; i < MAX_HOOK_TIDS; ++i) {
 		if (g_hook64_slots[i].tid == tid && g_hook64_slots[i].hhook != NULL) {
-			return true;
-		}
-	}
-	HHOOK hk = SetWindowsHookExW(WH_CALLWNDPROC, g_hook64_proc, g_hook64_mod, tid);
-	if (hk) {
-		for (size_t i = 0; i < MAX_HOOK_TIDS; ++i) {
-			if (g_hook64_slots[i].tid == 0) {
-				g_hook64_slots[i].tid = tid;
-				g_hook64_slots[i].hhook = hk;
-				EnumThreadWindows(tid, poke_thread_wnd_cb, 0);
+			if (!handle_signaled(g_hook64_slots[i].thread)) {
 				return true;
 			}
+			clear_hook64_slot(i, false);
+			return false;
 		}
-		UnhookWindowsHookEx(g_hook64_slots[0].hhook);
-		g_hook64_slots[0].tid = tid;
-		g_hook64_slots[0].hhook = hk;
+	}
+	HANDLE thread = OpenThread(SYNCHRONIZE, FALSE, tid);
+	HHOOK hk = SetWindowsHookExW(WH_CALLWNDPROC, g_hook64_proc, g_hook64_mod, tid);
+	if (hk) {
+		size_t slot = free_hook64_slot();
+		g_hook64_slots[slot].tid = tid;
+		g_hook64_slots[slot].hhook = hk;
+		g_hook64_slots[slot].thread = thread;
 		EnumThreadWindows(tid, poke_thread_wnd_cb, 0);
 		return true;
+	}
+	if (thread) {
+		CloseHandle(thread);
 	}
 	return false;
 }
@@ -2915,6 +3010,7 @@ static int bridge_run(HINSTANCE hInstance) {
 	g_self_linux_pid = read_self_linux_pid();
 	g_msg_get_uia = RegisterWindowMessageW(LINDA_GET_UIA_MESSAGE_NAME);
 	memset(g_hook64_slots, 0, sizeof(g_hook64_slots));
+	memset(g_hook32_slots, 0, sizeof(g_hook32_slots));
 	memset(g_uia_replies, 0, sizeof(g_uia_replies));
 
 	obj_cache_init();
@@ -3106,9 +3202,8 @@ static int bridge_run(HINSTANCE hInstance) {
 		g_vbuf_ready_event = NULL;
 	}
 	for (size_t i = 0; i < MAX_HOOK_TIDS; ++i) {
-		if (g_hook64_slots[i].hhook) {
-			UnhookWindowsHookEx(g_hook64_slots[i].hhook);
-		}
+		clear_hook64_slot(i, true);
+		clear_hook32_slot(i);
 	}
 	if (g_helper32_hwnd && IsWindow(g_helper32_hwnd)) {
 		PostMessageW(g_helper32_hwnd, WM_CLOSE, 0, 0);

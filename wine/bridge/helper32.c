@@ -7,9 +7,12 @@
 
 #define MAX_HOOKED_THREADS 256u
 
+/* A hooked thread is recorded with a SYNCHRONIZE handle to it: while that is open Wine gives no other thread
+ * its id, and once it is signaled the thread has ended, taking the hook with it. */
 typedef struct {
 	DWORD tid;
 	HHOOK hhook;
+	HANDLE thread;
 } thread_hook_t;
 
 static HMODULE g_hook32_mod = NULL;
@@ -18,45 +21,71 @@ static HWND g_bridge_sink = NULL;
 static HANDLE g_parent_proc = NULL;
 static thread_hook_t g_hooks[MAX_HOOKED_THREADS];
 
-static bool is_tid_hooked(DWORD tid) {
+static bool thread_ended(HANDLE thread) {
+	return thread && WaitForSingleObject(thread, 0) == WAIT_OBJECT_0;
+}
+
+static void clear_hook(size_t i, bool unhook) {
+	if (unhook && g_hooks[i].hhook) {
+		UnhookWindowsHookEx(g_hooks[i].hhook);
+	}
+	if (g_hooks[i].thread) {
+		CloseHandle(g_hooks[i].thread);
+	}
+	memset(&g_hooks[i], 0, sizeof(g_hooks[i]));
+}
+
+static void record_hook(DWORD tid, HHOOK hk, HANDLE thread) {
+	size_t slot = MAX_HOOKED_THREADS;
+	for (size_t i = 0; i < MAX_HOOKED_THREADS && slot == MAX_HOOKED_THREADS; ++i) {
+		if (g_hooks[i].tid == 0) {
+			slot = i;
+		}
+	}
+	for (size_t i = 0; i < MAX_HOOKED_THREADS && slot == MAX_HOOKED_THREADS; ++i) {
+		if (thread_ended(g_hooks[i].thread)) {
+			clear_hook(i, false);
+			slot = i;
+		}
+	}
+	if (slot == MAX_HOOKED_THREADS) {
+		/* Evict slot 0 if full */
+		clear_hook(0, true);
+		slot = 0;
+	}
+	g_hooks[slot].tid = tid;
+	g_hooks[slot].hhook = hk;
+	g_hooks[slot].thread = thread;
+}
+
+static bool hook_thread(DWORD tid) {
+	if (!tid || !g_hook32_mod || !g_hook32_proc) {
+		return false;
+	}
 	for (size_t i = 0; i < MAX_HOOKED_THREADS; ++i) {
 		if (g_hooks[i].tid == tid && g_hooks[i].hhook != NULL) {
-			return true;
+			if (!thread_ended(g_hooks[i].thread)) {
+				return true;
+			}
+			clear_hook(i, false);
+			return false;
 		}
 	}
-	return false;
-}
-
-static void record_hook(DWORD tid, HHOOK hk) {
-	for (size_t i = 0; i < MAX_HOOKED_THREADS; ++i) {
-		if (g_hooks[i].tid == 0) {
-			g_hooks[i].tid = tid;
-			g_hooks[i].hhook = hk;
-			return;
-		}
-	}
-	/* Evict slot 0 if full */
-	if (g_hooks[0].hhook) {
-		UnhookWindowsHookEx(g_hooks[0].hhook);
-	}
-	g_hooks[0].tid = tid;
-	g_hooks[0].hhook = hk;
-}
-
-static void hook_thread(DWORD tid) {
-	if (!tid || !g_hook32_mod || !g_hook32_proc || is_tid_hooked(tid)) {
-		return;
-	}
+	HANDLE thread = OpenThread(SYNCHRONIZE, FALSE, tid);
 	HHOOK hk = SetWindowsHookExW(WH_CALLWNDPROC, g_hook32_proc, g_hook32_mod, tid);
-	if (hk) {
-		record_hook(tid, hk);
+	if (!hk) {
+		if (thread) {
+			CloseHandle(thread);
+		}
+		return false;
 	}
+	record_hook(tid, hk, thread);
+	return true;
 }
 
 static LRESULT CALLBACK helper_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 	if (msg == WM_LINDA_HOOK_THREAD) {
-		hook_thread((DWORD)wParam);
-		return 1;
+		return hook_thread((DWORD)wParam) ? 1 : 0;
 	}
 	if (msg == WM_CLOSE) {
 		PostQuitMessage(0);
@@ -175,9 +204,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 
 	DestroyWindow(hwnd);
 	for (size_t i = 0; i < MAX_HOOKED_THREADS; ++i) {
-		if (g_hooks[i].hhook) {
-			UnhookWindowsHookEx(g_hooks[i].hhook);
-		}
+		clear_hook(i, true);
 	}
 	if (g_hook32_mod) {
 		FreeLibrary(g_hook32_mod);
