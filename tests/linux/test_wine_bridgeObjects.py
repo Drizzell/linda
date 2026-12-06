@@ -9,6 +9,7 @@ Run:
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 from pathlib import Path
@@ -342,6 +343,49 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
 )
 
 
+# A window with nothing in it that Linda's hook or IA2 walker could render, so that the bridge renders
+# it through Wine's own UIA client; it reports a name change every 300 ms.
+PLAIN_DOC_C = r"""
+#ifndef UNICODE
+#define UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+static LRESULT CALLBACK doc_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+	if (msg == WM_TIMER) {
+		NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, hwnd, OBJID_CLIENT, CHILDID_SELF);
+		return 0;
+	}
+	if (msg == WM_DESTROY) {
+		PostQuitMessage(0);
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
+	(void)prev; (void)cmd; (void)show;
+	WNDCLASSW wc = {0};
+	wc.lpfnWndProc = doc_proc;
+	wc.hInstance = inst;
+	wc.lpszClassName = L"LindaPlainDoc";
+	RegisterClassW(&wc);
+	HWND hwnd = CreateWindowExW(
+		0, L"LindaPlainDoc", L"Plain Document", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+		120, 120, 320, 200, NULL, NULL, inst, NULL
+	);
+	SetTimer(hwnd, 1, 300, NULL);
+	MSG msg;
+	while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+		TranslateMessage(&msg);
+		DispatchMessageW(&msg);
+	}
+	return 0;
+}
+"""
+
+
 @pytest.fixture(scope="module")
 def probeExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 	outDir = tmp_path_factory.mktemp("wine-bridge-probe")
@@ -372,6 +416,12 @@ def threadReuseExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 		cpp=False,
 		extraLibs=["-luser32", "-lgdi32", "-lole32", "-loleaut32", "-luuid", "-luiautomationcore"],
 	)
+
+
+@pytest.fixture(scope="module")
+def plainDocExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
+	outDir = tmp_path_factory.mktemp("wine-bridge-plain-doc")
+	return _compileFixture(PLAIN_DOC_C, outDir / "plain_doc64.exe", "x64", cpp=False, extraLibs=["-luser32"])
 
 
 @pytest.fixture(scope="module")
@@ -586,5 +636,34 @@ def test_ia2DocumentValueTooLongForARequestIsRefused(
 			setValue = {"docHandle": dh, "nodeId": inputId}
 			assert sess.call("vbuf.setValue", {**setValue, "value": "short"}, timeout=5.0)["ok"] is True
 			assert sess.call("vbuf.setValue", {**setValue, "value": "x" * 1100}, timeout=5.0)["ok"] is False
+		finally:
+			bridge.close()
+
+
+def test_outOfProcessUiaDocumentUpdatesReplaceTheirSubtree(
+	tmp_path: Path,
+	wineBrowsePrefix: Path,  # noqa: F811
+	wineBrowseBuild: Path,  # noqa: F811
+	plainDocExe: Path,
+) -> None:
+	with _browseSession(tmp_path / "desktop"):
+		bridge = _DirectWineBridge(tmp_path, wineBrowsePrefix, wineBrowseBuild)
+		try:
+			sess = bridge.waitSession()
+			bridge.spawn(plainDocExe)
+			hwnd = _windowOfClass(bridge, "LindaPlainDoc")
+			res = sess.call("vbuf.render", {"hwnd": hwnd}, timeout=15.0)
+			assert res["ok"] is True
+			assert res["backend"] == "uia"
+			dh = int(res["docHandle"])
+
+			# Each update is a replacement of a node's subtree, which Linda applies only when the stream
+			# says which node it replaces.
+			update = bridge.pumpUntil(
+				lambda: next((u for u in bridge.vbufUpdates if int(u.get("docHandle") or 0) == dh), None),
+				timeout=15.0,
+			)
+			units = base64.b64decode(update.get("streamB64") or "")
+			assert units[:2] == "S".encode("utf-16-le"), units[:40]
 		finally:
 			bridge.close()
