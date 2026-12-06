@@ -269,6 +269,46 @@ class WineOffsetsTextInfo(OffsetsTextInfo):
 		super().activate()
 
 
+class _UIABookmark(textInfos.Bookmark):
+	"""A bookmark of a remote UIA range, equal to another at the same place in the same object. Each holds
+	a range of its own, whose ids never match, so equal ids alone would never find the caret unmoved."""
+
+	def __init__(self, obj: Any, rangeId: int | None) -> None:
+		super().__init__(WineUIATextInfo, rangeId)
+		self._place = (obj.sessionId, obj.objectId)
+
+	def __eq__(self, other: object) -> bool:
+		if not isinstance(other, _UIABookmark) or self._place != other._place:
+			return False
+		if self.data == other.data:
+			return True
+		if not self.data or not other.data:
+			return False
+		sessionId, objectId = self._place
+		try:
+			for endpoint in ("start", "end"):
+				res = manager.textInfoOp(
+					sessionId,
+					objectId,
+					"compareEndpoints",
+					rangeId=self.data,
+					otherRangeId=other.data,
+					endpoint=endpoint,
+					otherEndpoint=endpoint,
+				)
+				if not isinstance(res, dict) or int(res.get("cmp", 1)) != 0:
+					return False
+		except Exception:  # noqa: BLE001
+			log.debugWarning("Comparing UIA bookmarks failed", exc_info=True)
+			return False
+		return True
+
+	def __ne__(self, other: object) -> bool:
+		return not self.__eq__(other)
+
+	__hash__ = textInfos.Bookmark.__hash__
+
+
 class WineUIATextInfo(textInfos.TextInfo):
 	"""TextInfo backed by remote UIA ITextRangeProvider handles."""
 
@@ -462,18 +502,18 @@ class WineUIATextInfo(textInfos.TextInfo):
 					rid = res.get("rangeId") if isinstance(res, dict) else None
 					if rid is not None:
 						ridInt = int(rid)
-						bm = textInfos.Bookmark(WineUIATextInfo, ridInt)
+						bm = _UIABookmark(self.obj, ridInt)
 						weakref.finalize(bm, _releaseUiaRange, self.obj.sessionId, self.obj.objectId, ridInt)
 						return bm
 				except Exception:  # noqa: BLE001, S110
 					pass
-			return textInfos.Bookmark(WineUIATextInfo, None)
+			return _UIABookmark(self.obj, None)
 		rangeId = clone._rangeId
 		if clone._finalize is not None:
 			clone._finalize.detach()
 			clone._finalize = None
 		clone._rangeId = None
-		bm = textInfos.Bookmark(WineUIATextInfo, rangeId)
+		bm = _UIABookmark(self.obj, rangeId)
 		if rangeId:
 			weakref.finalize(bm, _releaseUiaRange, self.obj.sessionId, self.obj.objectId, rangeId)
 		return bm

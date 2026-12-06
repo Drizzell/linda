@@ -2655,6 +2655,31 @@ def test_wine_buffer_reloaded_keeps_its_updates(
 		buf.terminate()
 
 
+def test_wine_uia_bookmarks_are_equal_at_one_place(monkeypatch: pytest.MonkeyPatch) -> None:
+	"""Two bookmarks of UIA ranges at one place are equal, though each holds a range id of its own, so
+	that a caret that has not moved is found unmoved; one elsewhere, or in another object, is not."""
+	_ensureSourceOnPath()
+	from types import SimpleNamespace
+
+	from NVDAObjects.Wine import textInfo as wineTextInfo
+
+	places = {1: (3, 3), 2: (3, 3), 3: (4, 4)}
+
+	def textInfoOp(_sessionId: int, _objectId: str, op: str, **kwargs: Any) -> dict[str, Any]:
+		assert op == "compareEndpoints", op
+		ends = {"start": 0, "end": 1}
+		mine = places[kwargs["rangeId"]][ends[kwargs["endpoint"]]]
+		theirs = places[kwargs["otherRangeId"]][ends[kwargs["otherEndpoint"]]]
+		return {"cmp": (mine > theirs) - (mine < theirs)}
+
+	monkeypatch.setattr(wineTextInfo.manager, "textInfoOp", textInfoOp)
+	field = SimpleNamespace(sessionId=1, objectId="u:1")
+	other = SimpleNamespace(sessionId=1, objectId="u:2")
+	assert wineTextInfo._UIABookmark(field, 1) == wineTextInfo._UIABookmark(field, 2)
+	assert wineTextInfo._UIABookmark(field, 1) != wineTextInfo._UIABookmark(field, 3)
+	assert wineTextInfo._UIABookmark(field, 1) != wineTextInfo._UIABookmark(other, 2)
+
+
 def test_wine_buffer_sayall_anchor_at_text_length(
 	monkeypatch: pytest.MonkeyPatch,
 ) -> None:
