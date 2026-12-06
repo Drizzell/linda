@@ -357,6 +357,8 @@ bool msaa_hit_test(HWND hwnd, int32_t x, int32_t y, bridge_snapshot_t *out_snap)
 bool msaa_snapshot_from_lres(HWND hwnd, int64_t provider_lres, int32_t child_id, bridge_snapshot_t *out_snap);
 void msaa_discard_lres(int64_t provider_lres);
 bool msaa_cached_unique_id_key(const bridge_cached_obj_t *cached, char *out_key, size_t cap);
+bool msaa_is_identity_id(const char *id);
+bool msaa_query_cached_snapshot(const bridge_cached_obj_t *cached, bridge_snapshot_t *out_snap);
 
 /* uia.cpp (F9) */
 void uia_init(void);

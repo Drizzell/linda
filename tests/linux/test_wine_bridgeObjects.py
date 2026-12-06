@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from test_wine_browse import (  # noqa: F401
+	BROWSE_IA2_DEMO_C,
 	_browseSession,
 	_compileFixture,
 	_DirectWineBridge,
@@ -373,6 +374,12 @@ def threadReuseExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 	)
 
 
+@pytest.fixture(scope="module")
+def ia2DemoExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
+	outDir = tmp_path_factory.mktemp("wine-bridge-ia2-demo")
+	return _compileFixture(BROWSE_IA2_DEMO_C, outDir / "browse_ia2_demo64.exe", "x64", cpp=False)
+
+
 def _winPath(path: Path) -> str:
 	return "Z:" + str(path).replace("/", "\\")
 
@@ -479,5 +486,57 @@ def test_threadGivenAHookedThreadsIdIsHookedAgain(
 			state = _waitState(statePath, "second")
 			second = _objectProps(sess, state["second"])
 			assert second["name"] == "Reused Thread Provider", state
+		finally:
+			bridge.close()
+
+
+def test_ia2ObjectsOfOneWindowAreToldApart(
+	tmp_path: Path,
+	wineBrowsePrefix: Path,  # noqa: F811
+	wineBrowseBuild: Path,  # noqa: F811
+	ia2DemoExe: Path,
+) -> None:
+	with _browseSession(tmp_path / "desktop"):
+		bridge = _DirectWineBridge(tmp_path, wineBrowsePrefix, wineBrowseBuild)
+		try:
+			sess = bridge.waitSession()
+			bridge.spawn(ia2DemoExe)
+			fg = bridge.pumpUntil(
+				lambda: next(
+					(
+						e
+						for e in reversed(bridge.a11yEvents)
+						if (e.get("snapshot") or {}).get("windowClassName") == "LindaBrowseIa2Demo"
+					),
+					None,
+				),
+			)
+			hwnd = int(fg.get("hwnd") or fg["snapshot"]["hwnd"])
+
+			# The document's children are objects of their own, as in a browser, all in its one window,
+			# reached by child id as a WinEvent names them.
+			def child(childId: int) -> dict[str, Any]:
+				return sess.call("a11y.getObjectProps", {"id": f"w:{hwnd:x}:-4:{childId}"}, timeout=10.0)[
+					"snapshot"
+				]
+
+			link = child(3)
+			button = child(4)
+			check = child(6)
+			assert (link["name"], button["name"], check["name"]) == ("IA2 Link", "IA2 Button", "IA2 Agree")
+			assert len({link["id"], button["id"], check["id"]}) == 3, (link["id"], button["id"], check["id"])
+
+			# Each id goes on naming its own object, for reading and for acting on.
+			def byId(objectId: str) -> dict[str, Any]:
+				return sess.call("a11y.getObjectProps", {"id": objectId}, timeout=10.0)["snapshot"]
+
+			assert byId(link["id"])["name"] == "IA2 Link"
+			assert "CHECKED" not in byId(check["id"])["states"]
+			assert sess.call("a11y.doAction", {"id": check["id"]}, timeout=10.0)["ok"] is True
+			assert "CHECKED" in byId(check["id"])["states"]
+			assert byId(button["id"])["name"] == "IA2 Button"
+
+			parent = sess.call("a11y.navigate", {"id": check["id"], "direction": "parent"}, timeout=10.0)
+			assert parent["snapshot"]["name"] == "Wine Browse IA2 Demo"
 		finally:
 			bridge.close()

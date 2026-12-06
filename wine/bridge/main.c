@@ -988,6 +988,10 @@ bool bridge_resolve_id_snapshot(const char *id, bridge_snapshot_t *out_snap) {
 		if (cached->htree_item != 0) {
 			return win32_enrich_snapshot(cached->hwnd, cached->obj_id, cached->child_id, cached->htree_item, out_snap);
 		}
+		/* An object cached by its identity is not the one its window and child id would find again */
+		if (cached->kind == OBJ_KIND_MSAA && msaa_is_identity_id(cached->id)) {
+			return msaa_query_cached_snapshot(cached, out_snap);
+		}
 		return bridge_resolve_hwnd_snapshot(cached->hwnd, cached->obj_id, cached->child_id, out_snap);
 	}
 	/* Parse synthetic "w:<hwnd>:<obj>:<child>" or "tv:<hwnd>:<htree>" */

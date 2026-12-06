@@ -335,6 +335,8 @@ static bool fill_snapshot_from_cached(
 		return false;
 	}
 	bridge_snapshot_init(snap, hwnd, cached->id);
+	/* Read now: the calls below pump messages, whose handlers may free the entry */
+	bool by_identity = msaa_is_identity_id(cached->id);
 	snprintf(snap->api, sizeof(snap->api), "%s", pia2 ? "ia2" : "msaa");
 
 	VARIANT vchild;
@@ -477,10 +479,15 @@ static bool fill_snapshot_from_cached(
 	}
 
 	HWND parent_hwnd = hwnd ? GetAncestor(hwnd, GA_PARENT) : NULL;
-	if (child_id == 0 && (!parent_hwnd || parent_hwnd == GetDesktopWindow())) {
+	if (by_identity && hwnd) {
+		/* One of the objects inside hwnd rather than hwnd's own: its parent is found by navigation */
+		char hhex[20];
+		bridge_fmt_hex64(hhex, sizeof(hhex), (uint64_t)(uintptr_t)hwnd);
+		snprintf(snap->parent_id, sizeof(snap->parent_id), "w:%s:-4:0", hhex);
+	} else if (child_id == 0 && (!parent_hwnd || parent_hwnd == GetDesktopWindow())) {
 		snap->is_top_level = true;
 		snap->parent_id[0] = '\0';
-	} else if (child_id > 0 && hwnd) {
+	} else if (child_id != 0 && hwnd) {
 		char hhex[20];
 		bridge_fmt_hex64(hhex, sizeof(hhex), (uint64_t)(uintptr_t)hwnd);
 		snprintf(snap->parent_id, sizeof(snap->parent_id), "w:%s:-4:0", hhex);
@@ -516,6 +523,48 @@ static bool fill_snapshot_from_iacc(
 	return fill_snapshot_from_cached(hwnd, child_id, pacc, pia2, pia2_text, cached, snap);
 }
 
+/* Every object in a browser-like window is a full IAccessible of its own in one HWND, so such objects are
+ * cached by their identity (with the child id, for a simple element of one) under an "a2:" id, and not by
+ * the window's "w:" id, which belongs to its root. */
+bool msaa_is_identity_id(const char *id) {
+	return id && strncmp(id, "a2:", 3) == 0;
+}
+
+static bool snapshot_by_identity(HWND hwnd, LONG child_id, IAccessible *pacc, bridge_snapshot_t *snap) {
+	void *pia2 = NULL;
+	void *pia2_text = NULL;
+	void *pia2_edit = NULL;
+	if (child_id == CHILDID_SELF) {
+		query_ia2_services(pacc, &pia2, &pia2_text, &pia2_edit);
+	}
+	bridge_cached_obj_t *cached = obj_cache_upsert_msaa_lres(hwnd, child_id, pacc, pia2, pia2_text, pia2_edit);
+	bool ok = cached && fill_snapshot_from_cached(hwnd, child_id, pacc, pia2, pia2_text, cached, snap);
+	if (pia2) ((IUnknown *)pia2)->lpVtbl->Release((IUnknown *)pia2);
+	if (pia2_text) ((IUnknown *)pia2_text)->lpVtbl->Release((IUnknown *)pia2_text);
+	if (pia2_edit) ((IUnknown *)pia2_edit)->lpVtbl->Release((IUnknown *)pia2_edit);
+	return ok;
+}
+
+bool msaa_query_cached_snapshot(const bridge_cached_obj_t *cached, bridge_snapshot_t *out_snap) {
+	if (!cached || !cached->pacc || !out_snap) {
+		return false;
+	}
+	bridge_cached_obj_t held;
+	obj_cache_hold(&held, cached);
+	VARIANT vc;
+	VARIANT vrole;
+	VariantInit(&vc);
+	VariantInit(&vrole);
+	vc.vt = VT_I4;
+	vc.lVal = held.child_id;
+	/* An object that has gone answers nothing, and is not described with defaults */
+	bool ok = SUCCEEDED(held.pacc->lpVtbl->get_accRole(held.pacc, vc, &vrole)) &&
+		fill_snapshot_from_cached(held.hwnd, held.child_id, held.pacc, held.pia2, held.pia2_text, &held, out_snap);
+	VariantClear(&vrole);
+	obj_cache_drop(&held);
+	return ok;
+}
+
 bool msaa_query_snapshot(
 	HWND hwnd,
 	LONG obj_id,
@@ -532,6 +581,8 @@ bool msaa_query_snapshot(
 		return false;
 	}
 	LONG resolved_cid = (vchild.vt == VT_I4) ? vchild.lVal : child_id;
+	/* AccessibleObjectFromEvent gave the child as an object of its own rather than its window's root */
+	bool full_child = (child_id != CHILDID_SELF && resolved_cid == CHILDID_SELF);
 	VariantClear(&vchild);
 
 	void *pia2 = NULL;
@@ -561,6 +612,11 @@ bool msaa_query_snapshot(
 	bool ok = false;
 	if (use_win32) {
 		ok = win32_enrich_snapshot(hwnd, obj_id, resolved_cid, 0, out_snap);
+	} else if (full_child) {
+		ok = snapshot_by_identity(hwnd, CHILDID_SELF, pacc, out_snap);
+		if (out_cached) {
+			*out_cached = NULL;
+		}
 	} else {
 		bridge_cached_obj_t *cached = NULL;
 		ok = fill_snapshot_from_iacc(
@@ -593,10 +649,16 @@ bool msaa_navigate(const bridge_cached_obj_t *obj, const char *direction, bridge
 	vstart.vt = VT_I4;
 	vstart.lVal = obj_copy.child_id;
 
+	/* A simple element's siblings and parent belong to the object it is an element of, which is the
+	 * window's root only for an object cached by the window's own id */
+	bool by_identity = msaa_is_identity_id(obj_copy.id);
 	if (strcmp(direction, "parent") == 0 || strcmp(direction, "simpleParent") == 0) {
-		if (obj_copy.child_id > 0) {
+		if (obj_copy.child_id != CHILDID_SELF) {
+			bool ok = by_identity
+				? snapshot_by_identity(obj_copy.hwnd, CHILDID_SELF, pacc, out_snap)
+				: msaa_query_snapshot(obj_copy.hwnd, obj_copy.obj_id, 0, out_snap, NULL);
 			pacc->lpVtbl->Release(pacc);
-			return msaa_query_snapshot(obj_copy.hwnd, obj_copy.obj_id, 0, out_snap, NULL);
+			return ok;
 		}
 		IDispatch *pdisp = NULL;
 		if (pacc->lpVtbl->get_accParent(pacc, &pdisp) == S_OK && pdisp) {
@@ -608,14 +670,7 @@ bool msaa_navigate(const bridge_cached_obj_t *obj, const char *direction, bridge
 					par_hwnd = obj_copy.hwnd;
 				}
 				if (par_hwnd && par_hwnd != GetDesktopWindow()) {
-					void *pia2 = NULL, *pia2_text = NULL, *pia2_edit = NULL;
-					query_ia2_services(par_acc, &pia2, &pia2_text, &pia2_edit);
-					bool ok = fill_snapshot_from_iacc(
-						par_hwnd, OBJID_CLIENT, 0, par_acc, pia2, pia2_text, pia2_edit, out_snap, NULL
-					);
-					if (pia2) ((IUnknown *)pia2)->lpVtbl->Release((IUnknown *)pia2);
-					if (pia2_text) ((IUnknown *)pia2_text)->lpVtbl->Release((IUnknown *)pia2_text);
-					if (pia2_edit) ((IUnknown *)pia2_edit)->lpVtbl->Release((IUnknown *)pia2_edit);
+					bool ok = snapshot_by_identity(par_hwnd, CHILDID_SELF, par_acc, out_snap);
 					par_acc->lpVtbl->Release(par_acc);
 					pdisp->lpVtbl->Release(pdisp);
 					pacc->lpVtbl->Release(pacc);
@@ -649,8 +704,11 @@ bool msaa_navigate(const bridge_cached_obj_t *obj, const char *direction, bridge
 		if (vres.vt == VT_I4 && vres.lVal > 0 && obj_copy.hwnd) {
 			LONG cid = vres.lVal;
 			VariantClear(&vres);
+			bool ok = by_identity
+				? snapshot_by_identity(obj_copy.hwnd, cid, pacc, out_snap)
+				: msaa_query_snapshot(obj_copy.hwnd, obj_copy.obj_id, cid, out_snap, NULL);
 			pacc->lpVtbl->Release(pacc);
-			return msaa_query_snapshot(obj_copy.hwnd, obj_copy.obj_id, cid, out_snap, NULL);
+			return ok;
 		}
 		if ((vres.vt == VT_DISPATCH || vres.vt == VT_UNKNOWN) && vres.punkVal) {
 			IAccessible *target_acc = NULL;
@@ -661,14 +719,7 @@ bool msaa_navigate(const bridge_cached_obj_t *obj, const char *direction, bridge
 				if (!thwnd) {
 					thwnd = obj_copy.hwnd;
 				}
-				void *pia2 = NULL, *pia2_text = NULL, *pia2_edit = NULL;
-				query_ia2_services(target_acc, &pia2, &pia2_text, &pia2_edit);
-				bool ok = fill_snapshot_from_iacc(
-					thwnd, OBJID_CLIENT, 0, target_acc, pia2, pia2_text, pia2_edit, out_snap, NULL
-				);
-				if (pia2) ((IUnknown *)pia2)->lpVtbl->Release((IUnknown *)pia2);
-				if (pia2_text) ((IUnknown *)pia2_text)->lpVtbl->Release((IUnknown *)pia2_text);
-				if (pia2_edit) ((IUnknown *)pia2_edit)->lpVtbl->Release((IUnknown *)pia2_edit);
+				bool ok = snapshot_by_identity(thwnd, CHILDID_SELF, target_acc, out_snap);
 				target_acc->lpVtbl->Release(target_acc);
 				VariantClear(&vres);
 				pacc->lpVtbl->Release(pacc);
@@ -777,12 +828,7 @@ bool msaa_hit_test(HWND hwnd, int32_t x, int32_t y, bridge_snapshot_t *out_snap)
 				if (!hhwnd) {
 					hhwnd = hwnd;
 				}
-				void *pia2 = NULL, *pia2_text = NULL, *pia2_edit = NULL;
-				query_ia2_services(hit_acc, &pia2, &pia2_text, &pia2_edit);
-				ok = fill_snapshot_from_iacc(hhwnd, OBJID_CLIENT, 0, hit_acc, pia2, pia2_text, pia2_edit, out_snap, NULL);
-				if (pia2) ((IUnknown *)pia2)->lpVtbl->Release((IUnknown *)pia2);
-				if (pia2_text) ((IUnknown *)pia2_text)->lpVtbl->Release((IUnknown *)pia2_text);
-				if (pia2_edit) ((IUnknown *)pia2_edit)->lpVtbl->Release((IUnknown *)pia2_edit);
+				ok = snapshot_by_identity(hhwnd, CHILDID_SELF, hit_acc, out_snap);
 				hit_acc->lpVtbl->Release(hit_acc);
 			}
 		}
