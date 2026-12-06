@@ -647,3 +647,49 @@ def test_withoutRandrOrWithoutXTheCurtainRefusesAndSaysWhy(tmp_path: Path):
 		"there is no X display, and the screen is made black through X",
 		False,
 	]
+
+
+#: A curtain given up on that is still waiting for the X server, then a late end of a curtain whose
+#: record another curtain has written since.
+ABANDONED_CHILD = """
+import json
+import os
+import tempfile
+import threading
+
+from linuxPlatform import gammaCurtain
+
+release = threading.Event()
+waiting = threading.Thread(target=release.wait, args=(10,), daemon=True)
+waiting.start()
+gammaCurtain._abandoned.append(waiting)
+result = {}
+try:
+	gammaCurtain.enable()
+	result["raised"] = "enabled"
+except gammaCurtain.CurtainUnavailable as e:
+	result["raised"] = str(e)
+release.set()
+waiting.join()
+
+path = os.path.join(tempfile.mkdtemp(dir="/tmp"), "curtain.json")
+with open(path, "w") as f:
+	json.dump({"token": "newer"}, f)
+gammaCurtain.ramps.removeRecord(path, "older")
+result["newerKept"] = os.path.exists(path)
+gammaCurtain.ramps.removeRecord(path, "newer")
+result["ownRemoved"] = not os.path.exists(path)
+"""
+
+
+def test_noCurtainIsRaisedBesideOneGivenUpOn(tmp_path: Path):
+	"""While a curtain given up on still waits for the X server, which would put ramps back once it
+	answers, no curtain is raised beside it; and a curtain's record is removed only by the curtain it is
+	the record of."""
+	done = harness.runChild(tmp_path, ABANDONED_CHILD)
+	done.assertClean()
+	assert done.value == {
+		"raised": "the X server has not answered for the Screen Curtain asked for before",
+		"newerKept": True,
+		"ownRemoved": True,
+	}, done.value

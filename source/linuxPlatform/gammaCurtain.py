@@ -429,6 +429,9 @@ class _Curtain(threading.Thread):
 			self._startGuard()
 		except CurtainUnavailable as e:
 			raise _Lost(str(e)) from e
+		# The guard that ended removed the record as it lifted the curtain; the new one needs it again, for a
+		# copy of NVDA ending with this curtain raised and its guard with it.
+		self._writeRecord()
 
 	def _putBack(self) -> bool:
 		"""Put back the ramps found, through this thread's connection; whether that worked."""
@@ -442,12 +445,9 @@ class _Curtain(threading.Thread):
 		if self._guard is not None:
 			self._stopGuard("release" if lifted else "lift")
 		if lifted:
-			try:
-				os.remove(self._recordPath)
-			except FileNotFoundError:
-				pass
-			except OSError:
-				log.debugWarning("Could not remove the Screen Curtain's record", exc_info=True)
+			# Only if it is still this curtain's: one given up on that ends late must not remove the record
+			# of a curtain raised after it, which a copy of NVDA killed with its guard would then not lift.
+			ramps.removeRecord(self._recordPath, self._token)
 		if self._connection is not None:
 			try:
 				self._connection.close()
@@ -480,6 +480,10 @@ def _announceLifted() -> None:
 
 _lock = threading.Lock()
 _curtain: _Curtain | None = None
+#: Threads waited for in vain, as a curtain enable or disable gave up on or a stale curtain's lift: each
+#: puts ramps back once the X server answers, so no curtain is raised while one still runs, or the
+#: screen would show again under it.
+_abandoned: list[threading.Thread] = []
 
 
 def enable() -> None:
@@ -491,6 +495,9 @@ def enable() -> None:
 	with _lock:
 		if _curtain is not None and _curtain.active:
 			return
+		_abandoned[:] = [thread for thread in _abandoned if thread.is_alive()]
+		if _abandoned:
+			raise CurtainUnavailable("the X server has not answered for the Screen Curtain asked for before")
 		if os.environ.get("XDG_SESSION_TYPE") == "wayland" or os.environ.get("WAYLAND_DISPLAY"):
 			# The X server of a Wayland session is not what drives the monitors: its ramps could read
 			# back black while the screen still shows.
@@ -516,6 +523,7 @@ def enable() -> None:
 			# The thread lifts what it raised once the X server answers; the guard, if one started, once
 			# NVDA ends.
 			curtain.stop()
+			_abandoned.append(curtain)
 			raise CurtainUnavailable(f"the X server did not answer within {ANSWER_TIMEOUT:g} s")
 		if curtain.failure is not None:
 			raise CurtainUnavailable(curtain.failure)
@@ -532,6 +540,7 @@ def disable() -> None:
 		curtain.stop()
 		curtain.join(ANSWER_TIMEOUT)
 		if curtain.is_alive():
+			_abandoned.append(curtain)
 			log.warning(
 				f"The X server did not answer within {ANSWER_TIMEOUT:g} s of lifting the Screen Curtain; "
 				"it is lifted once it answers, or by its guard once NVDA ends",
@@ -588,6 +597,9 @@ def liftStale() -> str | None:
 	thread = threading.Thread(target=lift, name="Screen Curtain left over", daemon=True)
 	thread.start()
 	thread.join(STALE_TIMEOUT)
+	if thread.is_alive():
+		with _lock:
+			_abandoned.append(thread)
 	if not outcome:
 		return (
 			f"A Screen Curtain left by a copy of NVDA that ended was not lifted: {displayName} did not answer"
