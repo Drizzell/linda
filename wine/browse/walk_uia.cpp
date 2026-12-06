@@ -1038,8 +1038,10 @@ bool walk_uia_render(
 		ctx.is_update = is_update;
 		ctx.reusable_children = is_update ? &reusable_children : nullptr;
 
-		/* Check if root_raw is a DOCUMENT or DIALOG; force root role to DOCUMENT on full render if needed */
-		walk_provider_node(ctx, root_raw, parent_id, is_update ? subtree_root_id : 1, is_update ? 1u : 0u);
+		/* The document's root is walked at depth 0 when updated too, or an APPLICATION root would be taken
+		 * for an application embedded in the document and left unwalked */
+		uint32_t root_depth = (is_update && subtree_root_id != 1) ? 1u : 0u;
+		walk_provider_node(ctx, root_raw, parent_id, is_update ? subtree_root_id : 1, root_depth);
 		if (is_update) {
 			out_stream.end_update();
 			if (out_stream.unit_count() == after_header) {
