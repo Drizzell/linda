@@ -1985,14 +1985,17 @@ class X11KeySource:
 			while (ticket := self._tickets.popleft()) is not held:
 				ticket.answered = True
 				ticket.settled.set()
-			held.answered = True
 			verdict = held.verdict
 			if verdict is None:
 				verdict = held.kind != NVDA_GRAB
 				# Which key it was is the user's typing, which stays out of the log.
 				log.debug(f"A key was answered without NVDA: {'replayed' if verdict else 'kept'}")
+			# Whether it is replayed is set before it is answered, as the decider reads them in that order:
+			# one that saw it answered but not yet replayed would take it for kept, and NVDA would act on a
+			# key the application has too.
+			held.replayed = verdict
+			held.answered = True
 			if verdict:
-				held.replayed = True
 				self._grabChord(held)
 				self._xiAllow(held.device, xinput.ReplayDevice)
 				self._replayed(held)
