@@ -164,6 +164,11 @@ LINDA_BROWSE_EXPORT int WINAPI LindaBrowseDispatch(
 	std::memset(out_res, 0, sizeof(*out_res));
 	ensure_cs();
 
+	/* The request comes by WM_COPYDATA, which any process may send: its text is ended here */
+	linda_vbuf_copydata_req_t terminated = *req;
+	terminated.text_arg[sizeof(terminated.text_arg) / sizeof(terminated.text_arg[0]) - 1] = L'\0';
+	req = &terminated;
+
 	if (req->reply_hwnd) {
 		HWND rhw = reinterpret_cast<HWND>(static_cast<uintptr_t>(req->reply_hwnd));
 		wchar_t cls[64] = {};
