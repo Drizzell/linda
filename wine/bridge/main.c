@@ -1826,7 +1826,8 @@ static bool vbuf_send_copydata_req(
 		? 12000u
 		: 2500u;
 	DWORD_PTR smto_res = 0;
-	SendMessageTimeoutW(
+	SetLastError(0);
+	LRESULT smto_ok = SendMessageTimeoutW(
 		target_hwnd,
 		WM_COPYDATA,
 		(WPARAM)reply_hwnd,
@@ -1835,6 +1836,7 @@ static bool vbuf_send_copydata_req(
 		timeout_ms,
 		&smto_res
 	);
+	bool smto_timed_out = !smto_ok && GetLastError() == ERROR_TIMEOUT;
 
 	EnterCriticalSection(&g_vbuf_reply_cs);
 	bool recvd = g_vbuf_replies[slot].received;
@@ -1864,6 +1866,9 @@ static bool vbuf_send_copydata_req(
 	}
 	memset(&g_vbuf_replies[slot], 0, sizeof(g_vbuf_replies[slot]));
 	LeaveCriticalSection(&g_vbuf_reply_cs);
+	if (!ok && smto_timed_out) {
+		out_res->unanswered = 1;
+	}
 	return ok;
 }
 

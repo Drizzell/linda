@@ -138,6 +138,7 @@ typedef struct {
 	uint16_t *units; /* Heap-allocated UTF-16LE buffer, freed by caller via LindaBrowseFree */
 	uint8_t has_snap;
 	linda_vbuf_wire_snap_t snap;
+	uint8_t unanswered; /* Set by send_copydata_req when the application did not answer in time */
 } linda_vbuf_result_t;
 
 #ifdef LINDA_BROWSE_BUILD_DLL

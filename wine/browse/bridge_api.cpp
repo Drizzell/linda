@@ -102,6 +102,7 @@ bool browse_bridge_render(
 		out_res->doc_handle = dh;
 		return true;
 	}
+	bool unanswered = out_res->unanswered != 0;
 	if (out_res->units) {
 		std::free(out_res->units);
 		out_res->units = nullptr;
@@ -110,8 +111,9 @@ bool browse_bridge_render(
 
 	/* 2. Out-of-proc fallback inside bridge64. Its calls into the application wait for it with
 	 * g_bridge_cs held, which every other document operation needs, so a window that has stopped
-	 * answering, as the request to it may just have found, is not walked. */
-	if (IsHungAppWindow(hwnd)) {
+	 * answering is not walked: one that left the request to it unanswered, or that Wine counts as
+	 * hung, which it does not always do for a thread that has stopped taking messages. */
+	if (unanswered || IsHungAppWindow(hwnd)) {
 		EnterCriticalSection(&g_bridge_cs);
 		reg.remove_doc(dh);
 		LeaveCriticalSection(&g_bridge_cs);

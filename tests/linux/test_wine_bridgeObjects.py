@@ -388,7 +388,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
 """
 
 
-# A window whose thread stops answering for 25 s once the file named on its command line exists
+# A window whose thread stops answering for 60 s once the file named on its command line exists
 HANG_DOC_C = r"""
 #ifndef UNICODE
 #define UNICODE
@@ -402,7 +402,7 @@ static int g_hung = 0;
 static LRESULT CALLBACK doc_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 	if (msg == WM_TIMER && !g_hung && GetFileAttributesW(g_signal_path) != INVALID_FILE_ATTRIBUTES) {
 		g_hung = 1;
-		Sleep(25000);
+		Sleep(60000);
 		return 0;
 	}
 	if (msg == WM_DESTROY) {
@@ -875,15 +875,15 @@ def test_renderOfAHungWindowReturnsPromptly(
 			bridge.spawn(hangDocExe, _winPath(signalPath))
 			hwnd = _windowOfClass(bridge, "LindaHangDoc")
 			signalPath.write_text("", encoding="utf-8")
-			# Wine counts a window hung once its thread has taken no message for 5 s.
-			time.sleep(7.0)
+			time.sleep(1.0)
 
-			# The request to the application fails at once; the bridge must not then wait on the
-			# application itself, holding the lock every document operation needs.
+			# The request to the application goes unanswered, within its 12 s; the bridge must not
+			# then walk the window itself, waiting on the application for as long as it hangs with
+			# the lock every document operation needs held.
 			started = time.monotonic()
 			with contextlib.suppress(protocol.WineRpcError):
-				sess.call("vbuf.render", {"hwnd": hwnd}, timeout=40.0)
-			assert time.monotonic() - started < 8.0
+				sess.call("vbuf.render", {"hwnd": hwnd}, timeout=90.0)
+			assert time.monotonic() - started < 30.0
 		finally:
 			bridge.close()
 
