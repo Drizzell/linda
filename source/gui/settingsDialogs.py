@@ -33,7 +33,7 @@ import core
 import globalVars
 import keyboardHandler
 import languageHandler
-from linuxPlatform import controllerSettings, keyRouteChoice, nvdaAddonStore
+from linuxPlatform import controllerSettings, displayDrivers, keyRouteChoice, nvdaAddonStore
 from linuxPlatform.files import startfile
 from linuxPlatform.resourceMonitor import gui as resourceMonitorGui
 from linuxPlatform.soundThemes import gui as soundThemesGui
@@ -4473,11 +4473,6 @@ class BrailleSettingsPanel(SettingsPanel):
 		self.brailleSubPanel.onSave()
 
 
-#: The braille display drivers that reach their displays other than through ports of their own: BRLTTY
-#: through its daemon, and no braille display at all.
-_PORTLESS_DISPLAY_DRIVERS = ("brltty", "noBraille")
-
-
 class BrailleDisplaySelectionDialog(SettingsDialog):
 	# Translators: This is the label for the braille display selection dialog.
 	title = _("Select Braille Display")
@@ -4530,7 +4525,7 @@ class BrailleDisplaySelectionDialog(SettingsDialog):
 	def updateBrailleDisplayLists(self):
 		driverList = [(braille.constants.AUTO_DISPLAY_NAME, self.getCurrentAutoDisplayDescription())]
 		driverList.extend(
-			driver for driver in braille.display.getDisplayList() if driver[0] in _PORTLESS_DISPLAY_DRIVERS
+			driver for driver in braille.display.getDisplayList() if displayDrivers.isOffered(driver[0])
 		)
 		self.displayNames = [driver[0] for driver in driverList]
 		displayChoices = [driver[1] for driver in driverList]
