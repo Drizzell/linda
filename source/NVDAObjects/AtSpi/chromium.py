@@ -146,7 +146,9 @@ class EditorText:
 		index = 0
 		for offset, character in enumerate(text):
 			if self.length >= MAX_CHARACTERS:
-				break
+				# Nothing more is read, rather than the rest of this text as it is, its embedded object
+				# characters and all, and each parent's after it.
+				return
 			if character != EMBEDDED_OBJECT:
 				continue
 			self._append(text[runStart:offset], node, runStart)

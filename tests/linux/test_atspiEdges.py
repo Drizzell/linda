@@ -59,3 +59,53 @@ def test_aShortcutOfSpacesIsNoShortcut(tmp_path: Path):
 	done.assertClean()
 	assert done.value["spaces"] is None, done.value
 	assert done.value["one"], done.value
+
+
+#: A Chromium editor's text with a child whose text reaches the limit of what is read, and more after it.
+EDITOR_LIMIT_CHILD = """
+# First, which settles the import cycle that api's own imports enter.
+import eventHandler  # noqa: F401
+from linuxPlatform.atspi.client import Node, NodeGone
+from NVDAObjects.AtSpi import chromium
+
+root, first, second = (Node(":1.5", path, None) for path in ("/editor", "/editor/1", "/editor/2"))
+texts = {root: "abc\\ufffcdef\\ufffcghi", first: "0123456789xyz", second: "second"}
+
+
+class StandIn:
+	def text(self, node):
+		return texts[node]
+
+	def children(self, node):
+		return [first, second] if node == root else []
+
+	def interfaces(self, node):
+		return frozenset({"Text"})
+
+	def attributes(self, node):
+		return {"display": "inline"}
+
+	def role(self, node):
+		return "paragraph"
+
+	def childCount(self, node):
+		return 0
+
+
+def refused(*args):
+	raise NodeGone("no hypertext")
+
+
+chromium.handler.client = StandIn
+chromium.call = refused
+chromium.MAX_CHARACTERS = 10
+result = chromium.EditorText(root).text
+"""
+
+
+def test_anEditorIsReadUpToTheLimitAndNoFurther(tmp_path: Path):
+	"""Past the characters an editor is read to, nothing more is added, rather than the rest of each
+	text as it is, with the embedded object characters that stand for paragraphs."""
+	done = harness.runChild(tmp_path, EDITOR_LIMIT_CHILD, prepare="config", timeout=60)
+	done.assertClean()
+	assert done.value == "abc0123456789xyz", done.value
