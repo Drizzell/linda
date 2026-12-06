@@ -124,6 +124,35 @@ def _openRemoteUrl(url: str) -> None:
 	wx.CallAfter(controlSocket.queueRemoteUrl, url)
 
 
+def _takeArguments(appArgs, unknownArgs: list[str], cwd: str) -> tuple[list[str], list[str], list[str]]:
+	"""Make appArgs' paths absolute, from the directory linda was started in, and take the add-ons and
+	Remote Access links given out of the arguments: (add-on paths, links, the unknown arguments left).
+
+	The add-ons are taken out of appArgs too, so that a restart, which gives the new copy the arguments
+	appArgs holds, does not install them again, nor hand it a list it cannot read as a path.
+	"""
+	# Absolute, so that a later change of directory cannot move them, and from where linda was started,
+	# which it has already left for its own directory by now.
+	for name in ("configPath", "logFileName", "portablePath"):
+		value = getattr(appArgs, name)
+		if isinstance(value, str):
+			setattr(appArgs, name, os.path.abspath(os.path.join(cwd, value)))
+	installAddons = [_normalizeAddonPath(arg, cwd) for arg in appArgs.installAddons or ()]
+	appArgs.installAddons = None
+	remoteUrls: list[str] = []
+	remaining = []
+	for arg in unknownArgs:
+		if arg.lower().startswith(REMOTE_URL_PREFIX):
+			remoteUrls.append(arg)
+		else:
+			normalized = _normalizeAddonPath(arg, cwd)
+			if normalized.lower().endswith(".nvda-addon"):
+				installAddons.append(normalized)
+			else:
+				remaining.append(arg)
+	return installAddons, remoteUrls, remaining
+
+
 def main() -> NoReturn:
 	# Before NVDA's parser, which takes any argument it does not know and starts the screen reader anyway.
 	if sys.argv[1:2] == [SAY_COMMAND]:
@@ -195,29 +224,10 @@ def main() -> NoReturn:
 	# bootstrap.install() has already refused every platform but Linux.
 
 	(globalVars.appArgs, globalVars.unknownAppArgs) = getParser().parse_known_args()
-	# Absolute, so that a later change of directory cannot move them.
-	for name in ("configPath", "logFileName", "portablePath"):
-		value = getattr(globalVars.appArgs, name)
-		if isinstance(value, str):
-			setattr(globalVars.appArgs, name, os.path.abspath(value))
 	appArgs = globalVars.appArgs
-
-	installAddons: list[str] = []
-	remoteUrls: list[str] = []
-	if appArgs.installAddons:
-		for arg in appArgs.installAddons:
-			installAddons.append(_normalizeAddonPath(arg, originalCwd))
-	remainingUnknownArgs = []
-	for arg in globalVars.unknownAppArgs:
-		if arg.lower().startswith(REMOTE_URL_PREFIX):
-			remoteUrls.append(arg)
-		else:
-			normalized = _normalizeAddonPath(arg, originalCwd)
-			if normalized.lower().endswith(".nvda-addon"):
-				installAddons.append(normalized)
-			else:
-				remainingUnknownArgs.append(arg)
-	globalVars.unknownAppArgs = remainingUnknownArgs
+	installAddons, remoteUrls, globalVars.unknownAppArgs = _takeArguments(
+		appArgs, globalVars.unknownAppArgs, originalCwd
+	)
 	if installAddons and (appArgs.quit or appArgs.check_running):
 		option = "--quit" if appArgs.quit else "--check-running"
 		_fail(f"{option} cannot be combined with add-on installation")
