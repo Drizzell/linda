@@ -108,7 +108,15 @@ bool browse_bridge_render(
 	}
 	std::memset(out_res, 0, sizeof(*out_res));
 
-	/* 2. Out-of-proc fallback inside bridge64 */
+	/* 2. Out-of-proc fallback inside bridge64. Its calls into the application wait for it with
+	 * g_bridge_cs held, which every other document operation needs, so a window that has stopped
+	 * answering, as the request to it may just have found, is not walked. */
+	if (IsHungAppWindow(hwnd)) {
+		EnterCriticalSection(&g_bridge_cs);
+		reg.remove_doc(dh);
+		LeaveCriticalSection(&g_bridge_cs);
+		return false;
+	}
 	EnterCriticalSection(&g_bridge_cs);
 	reg.remove_doc(dh);
 

@@ -771,15 +771,18 @@ bool walk_ia2_render(
 		root_pacc->AddRef();
 		root_cid = existing->child_id;
 	} else {
-		if (AccessibleObjectFromWindow(
-				hwnd, static_cast<DWORD>(obj_id), IID_IAccessible, reinterpret_cast<void **>(&root_pacc)
-			) != S_OK ||
-			!root_pacc) {
-			DWORD_PTR lres = 0;
-			if (SendMessageTimeoutW(hwnd, WM_GETOBJECT, 0, static_cast<LPARAM>(obj_id), SMTO_ABORTIFHUNG, 300, &lres) &&
-				lres) {
-				ObjectFromLresult(lres, IID_IAccessible, 0, reinterpret_cast<void **>(&root_pacc));
-			}
+		/* What AccessibleObjectFromWindow does, but with a bound on the wait for WM_GETOBJECT, which it
+		 * sends with none: out of process, a hung window would hold the bridge's document lock for good. */
+		DWORD_PTR lres = 0;
+		if (!SendMessageTimeoutW(
+				hwnd, WM_GETOBJECT, 0, static_cast<LPARAM>(obj_id), SMTO_ABORTIFHUNG, 2000, &lres
+			)) {
+			return false;
+		}
+		if (lres) {
+			ObjectFromLresult(lres, IID_IAccessible, 0, reinterpret_cast<void **>(&root_pacc));
+		} else {
+			CreateStdAccessibleObject(hwnd, obj_id, IID_IAccessible, reinterpret_cast<void **>(&root_pacc));
 		}
 		if (!root_pacc) return false;
 

@@ -10,6 +10,7 @@ Run:
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import time
 from pathlib import Path
@@ -21,6 +22,7 @@ from test_wine_browse import (  # noqa: F401
 	_browseSession,
 	_compileFixture,
 	_DirectWineBridge,
+	_ensureSourceOnPath,
 	wineBrowseBuild,
 	wineBrowsePrefix,
 )
@@ -386,6 +388,53 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
 """
 
 
+# A window whose thread stops answering for 25 s once the file named on its command line exists
+HANG_DOC_C = r"""
+#ifndef UNICODE
+#define UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+static wchar_t g_signal_path[MAX_PATH];
+static int g_hung = 0;
+
+static LRESULT CALLBACK doc_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+	if (msg == WM_TIMER && !g_hung && GetFileAttributesW(g_signal_path) != INVALID_FILE_ATTRIBUTES) {
+		g_hung = 1;
+		Sleep(25000);
+		return 0;
+	}
+	if (msg == WM_DESTROY) {
+		PostQuitMessage(0);
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
+	(void)prev; (void)show;
+	lstrcpynW(g_signal_path, cmd, MAX_PATH);
+	WNDCLASSW wc = {0};
+	wc.lpfnWndProc = doc_proc;
+	wc.hInstance = inst;
+	wc.lpszClassName = L"LindaHangDoc";
+	RegisterClassW(&wc);
+	HWND hwnd = CreateWindowExW(
+		0, L"LindaHangDoc", L"Hanging Document", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+		140, 140, 320, 200, NULL, NULL, inst, NULL
+	);
+	SetTimer(hwnd, 1, 100, NULL);
+	MSG msg;
+	while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+		TranslateMessage(&msg);
+		DispatchMessageW(&msg);
+	}
+	return 0;
+}
+"""
+
+
 @pytest.fixture(scope="module")
 def probeExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 	outDir = tmp_path_factory.mktemp("wine-bridge-probe")
@@ -422,6 +471,12 @@ def threadReuseExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def plainDocExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 	outDir = tmp_path_factory.mktemp("wine-bridge-plain-doc")
 	return _compileFixture(PLAIN_DOC_C, outDir / "plain_doc64.exe", "x64", cpp=False, extraLibs=["-luser32"])
+
+
+@pytest.fixture(scope="module")
+def hangDocExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
+	outDir = tmp_path_factory.mktemp("wine-bridge-hang-doc")
+	return _compileFixture(HANG_DOC_C, outDir / "hang_doc64.exe", "x64", cpp=False, extraLibs=["-luser32"])
 
 
 @pytest.fixture(scope="module")
@@ -665,5 +720,35 @@ def test_outOfProcessUiaDocumentUpdatesReplaceTheirSubtree(
 			)
 			units = base64.b64decode(update.get("streamB64") or "")
 			assert units[:2] == "S".encode("utf-16-le"), units[:40]
+		finally:
+			bridge.close()
+
+
+def test_renderOfAHungWindowReturnsPromptly(
+	tmp_path: Path,
+	wineBrowsePrefix: Path,  # noqa: F811
+	wineBrowseBuild: Path,  # noqa: F811
+	hangDocExe: Path,
+) -> None:
+	_ensureSourceOnPath()
+	from linuxPlatform.wine import protocol
+
+	signalPath = tmp_path / "hang-now"
+	with _browseSession(tmp_path / "desktop"):
+		bridge = _DirectWineBridge(tmp_path, wineBrowsePrefix, wineBrowseBuild)
+		try:
+			sess = bridge.waitSession()
+			bridge.spawn(hangDocExe, _winPath(signalPath))
+			hwnd = _windowOfClass(bridge, "LindaHangDoc")
+			signalPath.write_text("", encoding="utf-8")
+			# Wine counts a window hung once its thread has taken no message for 5 s.
+			time.sleep(7.0)
+
+			# The request to the application fails at once; the bridge must not then wait on the
+			# application itself, holding the lock every document operation needs.
+			started = time.monotonic()
+			with contextlib.suppress(protocol.WineRpcError):
+				sess.call("vbuf.render", {"hwnd": hwnd}, timeout=40.0)
+			assert time.monotonic() - started < 8.0
 		finally:
 			bridge.close()
