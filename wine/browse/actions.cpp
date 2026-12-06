@@ -621,8 +621,9 @@ int32_t actions_get_focus_node(BrowseDoc &doc) {
 					}
 				}
 			} else if (vf.vt == VT_I4 && vf.lVal > 0) {
+				/* A child id is the root's own simple element: other objects' elements have the same ids */
 				for (const auto &kv : doc.nodes) {
-					if (kv.second && kv.second->child_id == vf.lVal) {
+					if (kv.second && kv.second->child_id == vf.lVal && kv.second->com_ptr == root->com_ptr) {
 						found_id = kv.first;
 						break;
 					}
