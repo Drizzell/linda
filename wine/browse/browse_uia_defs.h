@@ -120,7 +120,7 @@ static const GUID LINDA_BROWSE_IID_IAccessibleAction = {
 	0xB70D9F59, 0x3B5A, 0x4DBA, {0xAB, 0x9E, 0x22, 0x01, 0x2F, 0x60, 0x7D, 0xF5}
 };
 static const GUID LINDA_BROWSE_IID_IAccessibleHypertext = {
-	0x6B4F8BB9, 0xF1F2, 0x418A, {0x97, 0xED, 0x52, 0x74, 0xC1, 0x35, 0xA7, 0x02}
+	0x6B4F8BBF, 0xF1F2, 0x418A, {0xB3, 0x5E, 0xA1, 0x95, 0xBC, 0x41, 0x03, 0xB9}
 };
 
 struct LindaBrowseIA2Locale {
@@ -196,6 +196,12 @@ struct LindaIA2Text : public IUnknown {
 	) = 0;
 	virtual HRESULT STDMETHODCALLTYPE get_newText(LindaBrowseIA2TextSegment *newText) = 0;
 	virtual HRESULT STDMETHODCALLTYPE get_oldText(LindaBrowseIA2TextSegment *oldText) = 0;
+};
+
+struct LindaIA2Hypertext : public LindaIA2Text {
+	virtual HRESULT STDMETHODCALLTYPE get_nHyperlinks(long *hyperlinkCount) = 0;
+	virtual HRESULT STDMETHODCALLTYPE get_hyperlink(long index, IUnknown **hyperlink) = 0;
+	virtual HRESULT STDMETHODCALLTYPE get_hyperlinkIndex(long charIndex, long *hyperlinkIndex) = 0;
 };
 
 struct LindaIA2Table2 : public IUnknown {

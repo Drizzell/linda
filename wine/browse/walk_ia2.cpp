@@ -167,6 +167,17 @@ uint64_t map_msaa_state_bits(long st) {
 	return out;
 }
 
+IAccessible *embedded_object_at(LindaIA2Hypertext *hypertext, long offset) {
+	long index = -1;
+	if (FAILED(hypertext->get_hyperlinkIndex(offset, &index)) || index < 0) return nullptr;
+	IUnknown *link = nullptr;
+	if (FAILED(hypertext->get_hyperlink(index, &link)) || !link) return nullptr;
+	IAccessible *acc = nullptr;
+	if (FAILED(link->QueryInterface(IID_IAccessible, reinterpret_cast<void **>(&acc)))) acc = nullptr;
+	link->Release();
+	return acc;
+}
+
 struct Ia2Child {
 	IAccessible *pacc = nullptr;
 	LONG child_id = CHILDID_SELF;
@@ -654,8 +665,37 @@ void walk_ia2_node(
 	int32_t prev_table_id = ctx.active_table_id;
 	ctx.active_table_id = next_table_id;
 
-	if (!ia2_text_str.empty() && ia2_text_str.find(kEmbeddedObjChar) != std::wstring::npos) {
-		/* Interleave text spans and embedded child subtrees at 0xFFFC */
+	LindaIA2Hypertext *hypertext = nullptr;
+	if (ia2_text && !ia2_text_str.empty() && ia2_text_str.find(kEmbeddedObjChar) != std::wstring::npos &&
+		FAILED(ia2_text->QueryInterface(LINDA_BROWSE_IID_IAccessibleHypertext, reinterpret_cast<void **>(&hypertext)))) {
+		hypertext = nullptr;
+	}
+
+	if (hypertext) {
+		/* Each 0xFFFC stands for the object its hyperlink names. The MSAA children also count the text
+		 * runs between embedded objects, as browsers expose them, so they are not paired with them. */
+		std::wstring chunk;
+		for (size_t offset = 0; offset < ia2_text_str.size(); ++offset) {
+			if (ia2_text_str[offset] != kEmbeddedObjChar) {
+				chunk.push_back(ia2_text_str[offset]);
+				continue;
+			}
+			if (!chunk.empty()) {
+				ctx.stream->add_text(chunk);
+				chunk.clear();
+			}
+			IAccessible *embedded = embedded_object_at(hypertext, static_cast<long>(offset));
+			if (embedded) {
+				walk_ia2_node(ctx, embedded, CHILDID_SELF, node_id, 0, depth + 1);
+				embedded->Release();
+			}
+		}
+		if (!chunk.empty()) {
+			ctx.stream->add_text(chunk);
+		}
+		hypertext->Release();
+	} else if (!ia2_text_str.empty() && ia2_text_str.find(kEmbeddedObjChar) != std::wstring::npos) {
+		/* Without hypertext, interleave text spans and embedded child subtrees at 0xFFFC */
 		size_t child_idx = 0;
 		std::wstring chunk;
 		for (wchar_t c : ia2_text_str) {

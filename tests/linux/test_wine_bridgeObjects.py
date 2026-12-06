@@ -435,6 +435,134 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
 """
 
 
+def _hypertextDemoSource() -> str:
+	"""The IA2 demo with a document of one paragraph, "Hello <link> world", whose text and hypertext name
+	the link by U+FFFC and whose MSAA children are the text runs and the link, as a browser gives them."""
+	src = BROWSE_IA2_DEMO_C
+	replacements = (
+		(
+			"static HWND g_hwnd = NULL;",
+			"""static const GUID MY_IID_IAccessibleText =
+	{0x24FD2FFB, 0x3AAD, 0x4a08, {0x83, 0x35, 0xA3, 0xAD, 0x89, 0xC0, 0xFB, 0x4B}};
+static const GUID MY_IID_IAccessibleHypertext =
+	{0x6B4F8BBF, 0xF1F2, 0x418a, {0xB3, 0x5E, 0xA1, 0x95, 0xBC, 0x41, 0x03, 0xB9}};
+
+static HWND g_hwnd = NULL;""",
+		),
+		(
+			"\tint child_count;\n};",
+			"\tint child_count;\n\tvoid *const *textVtbl;\n\tconst wchar_t *text;\n\tDemoAcc *link;\n};",
+		),
+		(
+			"""	if (IsEqualIID(riid, &IID_IServiceProvider)) {
+		*ppv = &d->spVtbl;
+		d->lpVtbl->AddRef(d);
+		return S_OK;
+	}
+	return E_NOINTERFACE;""",
+			"""	if (IsEqualIID(riid, &IID_IServiceProvider)) {
+		*ppv = &d->spVtbl;
+		d->lpVtbl->AddRef(d);
+		return S_OK;
+	}
+	if (d->textVtbl && (IsEqualIID(riid, &MY_IID_IAccessibleText) || IsEqualIID(riid, &MY_IID_IAccessibleHypertext))) {
+		*ppv = &d->textVtbl;
+		d->lpVtbl->AddRef(d);
+		return S_OK;
+	}
+	return E_NOINTERFACE;""",
+		),
+		(
+			"static DemoAcc *mk(",
+			"""static DemoAcc *acc_from_text(void *t) {
+	return (DemoAcc *)((char *)t - offsetof(DemoAcc, textVtbl));
+}
+static HRESULT STDMETHODCALLTYPE text_qi(void *This, REFIID riid, void **ppv) {
+	DemoAcc *d = acc_from_text(This);
+	return d->lpVtbl->QueryInterface(d, riid, ppv);
+}
+static ULONG STDMETHODCALLTYPE text_addref(void *This) {
+	DemoAcc *d = acc_from_text(This);
+	return d->lpVtbl->AddRef(d);
+}
+static ULONG STDMETHODCALLTYPE text_release(void *This) {
+	DemoAcc *d = acc_from_text(This);
+	return d->lpVtbl->Release(d);
+}
+/* The rest of IAccessibleText; the fixture is 64-bit only, where the caller clears the arguments */
+static HRESULT STDMETHODCALLTYPE text_notimpl(void) {
+	return E_NOTIMPL;
+}
+static HRESULT STDMETHODCALLTYPE text_get_text(void *This, long start, long end, BSTR *out) {
+	DemoAcc *d = acc_from_text(This);
+	long len = (long)wcslen(d->text);
+	if (end == -1) end = len;
+	if (start < 0 || start > end || end > len) return E_INVALIDARG;
+	*out = SysAllocStringLen(d->text + start, (UINT)(end - start));
+	return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE text_n_characters(void *This, long *n) {
+	*n = (long)wcslen(acc_from_text(This)->text);
+	return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE hypertext_n_links(void *This, long *n) {
+	*n = acc_from_text(This)->link ? 1 : 0;
+	return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE hypertext_link(void *This, long index, IUnknown **out) {
+	DemoAcc *d = acc_from_text(This);
+	*out = NULL;
+	if (index != 0 || !d->link) return E_INVALIDARG;
+	*out = (IUnknown *)d->link;
+	d->link->lpVtbl->AddRef(d->link);
+	return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE hypertext_link_index(void *This, long offset, long *index) {
+	DemoAcc *d = acc_from_text(This);
+	*index = (offset >= 0 && offset < (long)wcslen(d->text) && d->text[offset] == 0xFFFC) ? 0 : -1;
+	return S_OK;
+}
+static void *const g_text_vtbl[25] = {
+	(void *)text_qi, (void *)text_addref, (void *)text_release,
+	(void *)text_notimpl, (void *)text_notimpl, (void *)text_notimpl, (void *)text_notimpl,
+	(void *)text_notimpl, (void *)text_notimpl, (void *)text_notimpl, (void *)text_get_text,
+	(void *)text_notimpl, (void *)text_notimpl, (void *)text_notimpl, (void *)text_notimpl,
+	(void *)text_notimpl, (void *)text_notimpl, (void *)text_n_characters, (void *)text_notimpl,
+	(void *)text_notimpl, (void *)text_notimpl, (void *)text_notimpl,
+	(void *)hypertext_n_links, (void *)hypertext_link, (void *)hypertext_link_index
+};
+
+static DemoAcc *mk(""",
+		),
+	)
+	for old, new in replacements:
+		assert src.count(old) == 1, old
+		src = src.replace(old, new)
+	start = src.index("static DemoAcc *build_ia2_tree(void) {")
+	end = src.index("static LRESULT CALLBACK wnd_proc")
+	tree = r"""static DemoAcc *build_ia2_tree(void) {
+	DemoAcc *doc = mk(
+		ROLE_SYSTEM_DOCUMENT, ROLE_SYSTEM_DOCUMENT, STATE_SYSTEM_FOCUSABLE | STATE_SYSTEM_FOCUSED,
+		L"Wine Hypertext Demo", NULL, NULL, 0
+	);
+	DemoAcc *para = mk(ROLE_SYSTEM_GROUPING, 0x41B, 0, NULL, NULL, NULL, 0);
+	DemoAcc *lnk = mk(
+		ROLE_SYSTEM_LINK, ROLE_SYSTEM_LINK, STATE_SYSTEM_LINKED | STATE_SYSTEM_FOCUSABLE, L"link", NULL, L"jump", 1
+	);
+	add_child(para, mk(ROLE_SYSTEM_STATICTEXT, ROLE_SYSTEM_STATICTEXT, 0, L"Hello ", NULL, NULL, 0));
+	add_child(para, lnk);
+	add_child(para, mk(ROLE_SYSTEM_STATICTEXT, ROLE_SYSTEM_STATICTEXT, 0, L" world", NULL, NULL, 0));
+	para->textVtbl = g_text_vtbl;
+	para->text = L"Hello \xFFFC world";
+	para->link = lnk;
+	add_child(doc, para);
+	return doc;
+}
+
+"""
+	return src[:start] + tree + src[end:]
+
+
 @pytest.fixture(scope="module")
 def probeExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 	outDir = tmp_path_factory.mktemp("wine-bridge-probe")
@@ -477,6 +605,12 @@ def plainDocExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def hangDocExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 	outDir = tmp_path_factory.mktemp("wine-bridge-hang-doc")
 	return _compileFixture(HANG_DOC_C, outDir / "hang_doc64.exe", "x64", cpp=False, extraLibs=["-luser32"])
+
+
+@pytest.fixture(scope="module")
+def hypertextDemoExe(tmp_path_factory: pytest.TempPathFactory) -> Path:
+	outDir = tmp_path_factory.mktemp("wine-bridge-hypertext-demo")
+	return _compileFixture(_hypertextDemoSource(), outDir / "hypertext_demo64.exe", "x64", cpp=False)
 
 
 @pytest.fixture(scope="module")
@@ -750,5 +884,36 @@ def test_renderOfAHungWindowReturnsPromptly(
 			with contextlib.suppress(protocol.WineRpcError):
 				sess.call("vbuf.render", {"hwnd": hwnd}, timeout=40.0)
 			assert time.monotonic() - started < 8.0
+		finally:
+			bridge.close()
+
+
+def test_ia2EmbeddedObjectsAreTheHypertextsOwn(
+	tmp_path: Path,
+	wineBrowsePrefix: Path,  # noqa: F811
+	wineBrowseBuild: Path,  # noqa: F811
+	hypertextDemoExe: Path,
+) -> None:
+	_ensureSourceOnPath()
+	from linuxPlatform import vbufLib
+	from linuxPlatform.wine.vbuf import decodeStreamPayload
+
+	with _browseSession(tmp_path / "desktop"):
+		bridge = _DirectWineBridge(tmp_path, wineBrowsePrefix, wineBrowseBuild)
+		try:
+			sess = bridge.waitSession()
+			bridge.spawn(hypertextDemoExe)
+			hwnd = _windowOfClass(bridge, "LindaBrowseIa2Demo")
+			res = sess.call("vbuf.render", {"hwnd": hwnd, "api": "ia2"}, timeout=10.0)
+			assert res["ok"] is True
+			handle = vbufLib.create()
+			try:
+				vbufLib.build(handle, decodeStreamPayload(res))
+				lib = vbufLib.lib()
+				text = vbufLib.VBuf_getTextInRange(handle, 0, lib.VBuf_getTextLength(handle), False) or ""
+			finally:
+				vbufLib.destroy(handle)
+			# The paragraph reads once, its link where the paragraph's text puts it.
+			assert "Hello link world" in " ".join(text.split()), repr(text)
 		finally:
 			bridge.close()
