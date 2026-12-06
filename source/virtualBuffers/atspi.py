@@ -643,7 +643,9 @@ class AtSpiBuffer(VirtualBuffer):
 		if not handle:
 			# A buffer left without content held the document in focus mode with nothing behind it, so
 			# NVDA+space and the review cursor met an empty buffer. Without one, focus and review read
-			# the document's own objects.
+			# the document's own objects. The engine, which rendered it if the buffer could not be built
+			# from what it gave, watches it no more: terminate, with no buffer, would not tell it.
+			self._unwatch()
 			self._loadBufferDone(success=False)
 			_unrenderable.add((self.busName, self.docPath))
 			treeInterceptorHandler.killTreeInterceptor(self)
@@ -884,6 +886,11 @@ class AtSpiBuffer(VirtualBuffer):
 		if self._loadHold is not None:
 			self._loadHold.Stop()
 			self._loadHold = None
+			# Held, it had not been told the load was done, and would say "Loading document..." for a page
+			# already gone.
+			progress = getattr(self, "_loadProgressCallLater", None)
+			if progress is not None:
+				progress.Stop()
 		super().terminate()
 
 	def _primeActions(self) -> None:
