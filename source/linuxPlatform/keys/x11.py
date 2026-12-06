@@ -2434,23 +2434,31 @@ class X11KeySource:
 		self._grabKeys(window)
 		self._ungrabKeys(old, oldGrabbed, oldBound)
 
-	def _captureSet(self, mode: CaptureMode) -> dict[int, set[int]]:
-		"""Key code: the modifier masks, without the locks, it is captured with in mode."""
+	def _captureSet(self, mode: CaptureMode, keep: bool = True) -> dict[int, set[int]]:
+		"""Key code: the modifier masks, without the locks, it is captured with in mode.
+
+		:param keep: Whether what is worked out is kept for the next ask, as the X thread, which owns the
+			cache, keeps it; the decider works it out from copies and keeps nothing, or it could put in a
+			set the X thread had just made stale.
+		"""
 		if mode == "off" or self._translator is None:
 			return {}
-		if mode in self._modeSets:
-			return self._modeSets[mode]
+		kept = self._modeSets.get(mode)
+		if kept is not None:
+			return kept
 		wanted = captureSet(self._translator, mode, self._gestureKeys.get(mode, frozenset()))
-		for keycode in self._grabbed:
+		# Copied in one step each, as the X thread changes them as the focus moves.
+		for keycode in tuple(self._grabbed):
 			# The NVDA keys' own grabs, on the same window, would be taken over.
 			wanted.pop(keycode, None)
-		for keycode, bases in self._boundSet.items():
+		for keycode, bases in dict(self._boundSet).items():
 			# And so would the bound keys', which take them in a document too.
 			if keycode in wanted:
 				wanted[keycode] -= bases
 				if not wanted[keycode]:
 					del wanted[keycode]
-		self._modeSets[mode] = wanted
+		if keep:
+			self._modeSets[mode] = wanted
 		return wanted
 
 	def _grabSet(self) -> dict[int, set[int]]:
@@ -2488,7 +2496,8 @@ class X11KeySource:
 			mode = self._askMode()
 		if mode is None:
 			return True
-		masks = self._captureSet(mode).get(keycode)
+		# On the decider's thread, whose answer is not kept for the X thread's.
+		masks = self._captureSet(mode, keep=False).get(keycode)
 		return masks is not None and modifiers & 0xFF & ~(X.LockMask | NUM_LOCK_MASK) in masks
 
 	def _setGestures(self, browse: frozenset[GestureKey], focus: frozenset[GestureKey]) -> None:
