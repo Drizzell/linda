@@ -2812,12 +2812,28 @@ def test_droppedPreRegisterBatchTriggersResyncAndHeldBatchesApplyInOrder(tmp_pat
 		vbufUpdates.unregister(buf2)
 		vbufLib.destroy(buf2.VBufHandle.value)
 
+		case2Resync = list(resyncCalls)
+
+		# Case 3: the held "complete" came first and an incremental batch after it was dropped: the
+		# replacement is older than what was lost, so register() still asks for a resync.
+		resyncCalls.clear()
+		buf3 = FakeBuffer("/org/a11y/atspi/accessible/663")
+		vbufUpdates._apply(vbufEngine.Batch(FakeStream({heldFull!r}), buf3.busName, buf3.docPath, ("complete",), {{}}))
+		vbufUpdates._apply(vbufEngine.Batch(FakeStream({newerInc!r}), buf3.busName, buf3.docPath, (), {{}}))
+		vbufUpdates.register(buf3)
+		case3Resync = list(resyncCalls)
+		vbufUpdates.unregister(buf3)
+		while not queueHandler.eventQueue.empty():
+			fn, args, kwargs = queueHandler.eventQueue.get_nowait()
+		vbufLib.destroy(buf3.VBufHandle.value)
+
 		result = {{
 			"preFreed": preStream.freed,
 			"case1Resync": case1Resync,
-			"case2Resync": resyncCalls,
+			"case2Resync": case2Resync,
 			"case2Events": buf2.events,
 			"case2Text": finalText,
+			"case3Resync": case3Resync,
 		}}
 		""",
 		env={"LINDA_VBUF_LIB": str(library)},
@@ -2829,6 +2845,7 @@ def test_droppedPreRegisterBatchTriggersResyncAndHeldBatchesApplyInOrder(tmp_pat
 		"case2Resync": [],
 		"case2Events": [["complete"], []],
 		"case2Text": "Second.",
+		"case3Resync": [[":1.66", "/org/a11y/atspi/accessible/663"]],
 	}
 
 

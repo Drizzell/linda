@@ -81,8 +81,11 @@ def register(buffer: "AtSpiBuffer") -> None:
 		_ready.extend(batch for _came, batch in held)
 		droppedAt = _dropped.pop(key, None)
 		if droppedAt is not None and now - droppedAt <= HOLD_SECONDS:
+			# Only a replacement that came after the last update dropped has it: one before it, as the
+			# rest of a large page followed by the changes made while it was walked, is older.
 			hasFullReplacement = any(
-				any(event in batch.events for event in _FULL_REPLACE_EVENTS) for _came, batch in held
+				came > droppedAt and any(event in batch.events for event in _FULL_REPLACE_EVENTS)
+				for came, batch in held
 			)
 			needResync = not hasFullReplacement
 	_start()
