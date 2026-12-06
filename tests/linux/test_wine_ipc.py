@@ -846,6 +846,33 @@ def test_anOversizedHelloIsRefusedUnread(
 		srv.stop()
 
 
+def test_shmFilesNotTakenGoAndNoneAreMadeWhileStopping(
+	wineModules: tuple[Any, Any],
+	tmp_path: Path,
+	monkeypatch: pytest.MonkeyPatch,
+) -> None:
+	"""A shared-memory file the bridge asked for and never sent the update of goes once SHM_MAX_AGE has
+	passed, rather than lasting the session in the runtime directory; and none is made once the server
+	is stopping, after its files were removed."""
+	_protocol, serverMod = wineModules
+	xdgRun = tmp_path / "xdg-shm-age"
+	xdgRun.mkdir(mode=0o700)
+	monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdgRun))
+	srv = serverMod.WineBridgeServer(infoPath=str(tmp_path / "age.json"))
+	srv.start()
+	try:
+		old = srv.createShmFile(4096, tag="old")
+		srv._shmPaths[old] -= serverMod.SHM_MAX_AGE + 1
+		new = srv.createShmFile(4096, tag="new")
+		assert not os.path.exists(old) and not srv.hasShmFile(old)
+		assert os.path.exists(new) and srv.hasShmFile(new)
+	finally:
+		srv.stop()
+	assert not os.path.exists(new)
+	srv._stopping = True
+	assert srv.createShmFile(4096, tag="late") == ""
+
+
 def test_trickleFeedHelloExceedsAuthTimeout(
 	wineModules: tuple[Any, Any],
 	tmp_path: Path,
