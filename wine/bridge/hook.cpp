@@ -20,6 +20,11 @@ static HMODULE g_last_uia_mod = NULL;
 static volatile LONG g_self_pinned = 0;
 static volatile UINT g_msg_get_uia = 0;
 
+typedef LONG(NTAPI *pfn_LdrLockLoaderLock)(ULONG flags, ULONG *disposition, ULONG_PTR *cookie);
+typedef LONG(NTAPI *pfn_LdrUnlockLoaderLock)(ULONG flags, ULONG_PTR cookie);
+static pfn_LdrLockLoaderLock g_ldr_lock = NULL;
+static pfn_LdrUnlockLoaderLock g_ldr_unlock = NULL;
+
 typedef int(WINAPI *pfn_LindaBrowseDispatch)(const linda_vbuf_copydata_req_t *, linda_vbuf_result_t *);
 typedef void(WINAPI *pfn_LindaBrowseNotifyUiaEvent)(HWND, void *, int32_t, int32_t);
 typedef void(WINAPI *pfn_LindaBrowseReleaseAll)(void);
@@ -787,9 +792,17 @@ static void ensure_uia_patched(HMODULE extra_mod) {
 	if (!g_patch_cs_init) {
 		return;
 	}
+	/* Patching takes the loader lock, to find and pin modules, while holding g_patch_cs. A thread that
+	 * already holds the loader lock, as in a DllMain, comes here from a hooked LoadLibrary and would wait
+	 * on g_patch_cs while the patching thread waits on it, so the loader lock is taken first. */
+	ULONG_PTR ldr_cookie = 0;
+	bool ldr_locked = g_ldr_lock && g_ldr_unlock && g_ldr_lock(0, NULL, &ldr_cookie) >= 0;
 	EnterCriticalSection(&g_patch_cs);
 	if (g_patch_depth > 0) {
 		LeaveCriticalSection(&g_patch_cs);
+		if (ldr_locked) {
+			g_ldr_unlock(0, ldr_cookie);
+		}
 		return;
 	}
 	g_patch_depth++;
@@ -911,6 +924,9 @@ static void ensure_uia_patched(HMODULE extra_mod) {
 	}
 	g_patch_depth--;
 	LeaveCriticalSection(&g_patch_cs);
+	if (ldr_locked) {
+		g_ldr_unlock(0, ldr_cookie);
+	}
 
 	for (size_t i = 0; i < release_count; ++i) {
 		FreeLibrary(to_release[i]);
@@ -1435,6 +1451,13 @@ extern "C" LRESULT CALLBACK LindaGetMsgProc(int code, WPARAM wParam, LPARAM lPar
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
 	if (fdwReason == DLL_PROCESS_ATTACH) {
 		g_self_mod = (HMODULE)hinstDLL;
+		HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+		if (ntdll) {
+			FARPROC lock = GetProcAddress(ntdll, "LdrLockLoaderLock");
+			FARPROC unlock = GetProcAddress(ntdll, "LdrUnlockLoaderLock");
+			memcpy(&g_ldr_lock, &lock, sizeof(g_ldr_lock));
+			memcpy(&g_ldr_unlock, &unlock, sizeof(g_ldr_unlock));
+		}
 		InitializeCriticalSection(&g_patch_cs);
 		InterlockedExchange(&g_patch_cs_init, 1);
 		g_tls_idx = TlsAlloc();
