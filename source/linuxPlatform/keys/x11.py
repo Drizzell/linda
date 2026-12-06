@@ -776,6 +776,9 @@ class X11KeySource:
 		self._lock = threading.Lock()
 		self._commands: deque[Callable[[], None]] = deque()
 		self._wakeRead, self._wakeWrite = os.pipe()
+		#: Held to write to the wake pipe and to close it, so that no write goes to a number closed.
+		self._wakeLock = threading.Lock()
+		self._wakeOpen = True
 		self._stopping = False
 		self._thread: threading.Thread | None = None
 		self._decider: threading.Thread | None = None
@@ -943,15 +946,19 @@ class X11KeySource:
 		self._stopping = True
 		self._wake()
 		self._decisions.put(None)
-		if self._thread is not None:
-			self._thread.join(2)
-			self._thread = None
-		if self._decider is not None:
-			self._decider.join(2)
-			self._decider = None
+		threads = [thread for thread in (self._thread, self._decider) if thread is not None]
+		for thread in threads:
+			thread.join(2)
+		self._thread = self._decider = None
 		self._stopGuard()
-		os.close(self._wakeRead)
-		os.close(self._wakeWrite)
+		if any(thread.is_alive() for thread in threads):
+			# The X thread still waits on the pipe: closed, its numbers could be given to another file the
+			# thread would then read. It is left to the process's end.
+			return
+		with self._wakeLock:
+			self._wakeOpen = False
+			os.close(self._wakeRead)
+			os.close(self._wakeWrite)
 
 	def setConsumed(self, nvdaModifierKeys: int, numpadReview: bool) -> None:
 		self._post(lambda: self._applyGrabs(nvdaModifierKeys, numpadReview))
@@ -1032,10 +1039,13 @@ class X11KeySource:
 		self._wake()
 
 	def _wake(self) -> None:
-		try:
-			os.write(self._wakeWrite, b"\0")
-		except OSError:
-			pass
+		with self._wakeLock:
+			if not self._wakeOpen:
+				return
+			try:
+				os.write(self._wakeWrite, b"\0")
+			except OSError:
+				pass
 
 	def _connect(self) -> None:
 		self._display = display.Display()

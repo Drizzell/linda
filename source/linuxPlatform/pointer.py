@@ -341,6 +341,10 @@ class Watcher:
 			pass
 		if self._thread.is_alive():
 			self._thread.join(2)
+		if self._thread.is_alive():
+			# It still waits on the pipe: closed, its numbers could be given to another file it would then
+			# read. It is left to the process's end.
+			return
 		os.close(self._wakeRead)
 		os.close(self._wakeWrite)
 
