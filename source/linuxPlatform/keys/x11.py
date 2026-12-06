@@ -1880,13 +1880,18 @@ class X11KeySource:
 					downAs = self._downAs[keycode] = vk
 					if vk in LOCK_MASKS:
 						self._locksHeld[vk] = bool(lockedBefore & LOCK_MASKS[vk])
-				for code in (downAs, GENERIC_FOR.get(downAs)):
-					if code is None:
-						continue
-					if isUp:
-						self._down.discard(code)
-					else:
-						self._down.add(code)
+				generic = GENERIC_FOR.get(downAs)
+				if isUp:
+					self._down.discard(downAs)
+					# Shift, Control or Alt as a whole is down while either side still is.
+					if generic is not None and not any(
+						GENERIC_FOR.get(code) == generic for code in self._down
+					):
+						self._down.discard(generic)
+				else:
+					self._down.add(downAs)
+					if generic is not None:
+						self._down.add(generic)
 		decided = self._isDecided(keycode, isUp, repeat, sourceid, when, arrival)
 		if not repeat and not decided:
 			self._noteElsewhere(keycode, isUp, sourceid)

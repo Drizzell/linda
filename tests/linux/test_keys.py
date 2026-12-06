@@ -1106,6 +1106,35 @@ def test_keySentBackKeepsItsModifiers(tmp_path: Path):
 	assert done.value == {"Shift_L first": [True], "Tab first": [True]}
 
 
+#: Both Shift keys down, then the left let go while the right is held, then the right let go.
+BOTH_SHIFTS_CHILD = r"""
+shift = x11.keyMap.VK["SHIFT"]
+makeWindow()
+states = {}
+kb.down("Shift_L")
+kb.down("Shift_R")
+time.sleep(0.2)
+states["both"] = bool(source.keyState(shift) & 0x8000)
+kb.up("Shift_L")
+time.sleep(0.2)
+states["right"] = bool(source.keyState(shift) & 0x8000)
+kb.up("Shift_R")
+time.sleep(0.2)
+states["none"] = bool(source.keyState(shift) & 0x8000)
+result = states
+source.stop()
+"""
+
+
+def test_shiftIsDownWhileEitherShiftIs(tmp_path: Path):
+	"""Shift as a whole is down while either Shift key is, as Windows has it: letting go of one while the
+	other is held leaves it down, for KeyboardInputGesture.send and whatever asks for the key's state."""
+	with DesktopSession(tmp_path / "desktop", windowManager=False):
+		done = harness.runChild(tmp_path, SOURCE_CHILD + BOTH_SHIFTS_CHILD, timeout=60)
+	assert done.error is None, done.error
+	assert done.value == {"both": True, "right": True, "none": False}, done.value
+
+
 #: List mode, as on an item of a list NVDA searches by first letter: whether each key reaches the window
 #: while NVDA keeps every captured key, and whether NVDA had it as captured. Then NVDA's focus leaves
 #: the list, and a letter goes to the window at once, though its grab is still there.
