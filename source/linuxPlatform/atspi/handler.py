@@ -1305,6 +1305,7 @@ def terminate() -> None:
 	_activationWhileHung.clear()
 	_switcherEventsWhileHung.clear()
 	_switcherHandedBack.clear()
+	_focusHandedBack.clear()
 	_javaSubmenus.clear()
 	_javaSelectedMenus.clear()
 	_rescansExtended = False
@@ -1689,7 +1690,7 @@ def _processFocus(event, mayRetry: bool = True) -> bool:
 			if len(_retryCounts) > MAX_QUEUED:
 				_retryCounts.clear()
 			_retryCounts[retryKey] = attempt + 1
-			_retries.append((time.monotonic() + RETRY_DELAYS_SECONDS[attempt], event))
+			_retryAt(time.monotonic() + RETRY_DELAYS_SECONDS[attempt], event)
 		else:
 			_retryCounts.pop(retryKey, None)
 		log.debug(f"AT-SPI focus: {event[0]} on {source} could not be read")
@@ -1732,7 +1733,7 @@ def _processFocus(event, mayRetry: bool = True) -> bool:
 		if mayRetry and prevAttempt < len(RETRY_DELAYS_SECONDS) and _foreground is not None:
 			again = ("window:activate", _foreground, 0, 0, None)
 			_retryCounts[(again[0], again[1].key)] = len(RETRY_DELAYS_SECONDS)
-			_retries.append((time.monotonic() + INVALID_RETRY_SECONDS, again))
+			_retryAt(time.monotonic() + INVALID_RETRY_SECONDS, again)
 		return False
 	_focusWhileHung.clear()
 	_activationWhileHung.clear()
@@ -1744,9 +1745,21 @@ def _processFocus(event, mayRetry: bool = True) -> bool:
 	return True
 
 
+def _retryAt(at: float, event) -> None:
+	"""Try event again at at, with a pump asked for, which looks again until it is due: one queued as
+	the last event of a batch would otherwise wait for the next key or event of any kind."""
+	import core
+
+	_retries.append((at, event))
+	core.requestPump()
+
+
 #: The newest focus event from each application that stopped answering while it was handled, with when,
 #: handled again once the application answers.
 _focusWhileHung: dict[str, tuple[tuple, float]] = {}
+#: Since when each application whose waiting focus event is tried again in this pump had been waited
+#: for: one that answers the probe but not the next call waits from then, or it would never be given up.
+_focusHandedBack: dict[str, float] = {}
 #: In a Wayland session, a window:activate from such an application that came while the focus event of
 #: an object waited, handled after it: Plasma's lock screen, slow to answer as it started, activated
 #: its frame after its password field took the focus, and the frame cannot say the field is in it.
@@ -1774,7 +1787,8 @@ def _deferWhileHung(event) -> None:
 		_activationWhileHung[busName] = event
 	else:
 		_activationWhileHung.pop(busName, None)
-		_focusWhileHung[busName] = (event, waiting[1] if waiting else time.monotonic())
+		since = waiting[1] if waiting else _focusHandedBack.get(busName, time.monotonic())
+		_focusWhileHung[busName] = (event, since)
 	core.requestPump()
 
 
@@ -2541,12 +2555,14 @@ def pumpAll() -> None:
 				_javaSelectedMenus.discard(source.key)
 	found = _probeShown(events, now) if _probesShown else []
 	resumed = []
+	_focusHandedBack.clear()
 	for busName, (event, since) in list(_focusWhileHung.items()):
 		if now - since > HUNG_FOCUS_SECONDS:
 			del _focusWhileHung[busName]
 			_activationWhileHung.pop(busName, None)
 		elif not client().isHung(busName):
 			del _focusWhileHung[busName]
+			_focusHandedBack[busName] = since
 			log.debug(f"AT-SPI focus: trying {event[0]} on {event[1]} again")
 			resumed.append((event, since))
 	if _retries or _rescans or _focusWhileHung or _switcherEventsWhileHung:

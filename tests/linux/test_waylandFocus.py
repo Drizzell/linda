@@ -879,6 +879,71 @@ def test_hungProgramsRenamingWaitsOnlyForTheShell(tmp_path: Path) -> None:
 	assert done.value == {"shell": "AppHung", "editor": ["nameChange"]}, done.value
 
 
+#: A program's focus event while the program answers each probe and times out on the next call, pumped
+#: every half second of the stand-in clock; then a focus event whose object cannot be read yet, which is
+#: tried again shortly.
+HUNG_FOCUS = (
+	SHELL_COMMON
+	+ """
+	editor = app(":1.20", "pluma")
+	field = node(":1.20", "/field", editor, "focused")
+	fresh = node(":1.20", "/fresh", editor, "focused")
+
+
+	class Client:
+		def applications(self):
+			return [editor]
+
+		def name(self, n):
+			return names.get(n.key, "")
+
+		def isHung(self, busName):
+			return False
+
+
+	atspiClient._client = Client()
+
+
+	def hung(source):
+		raise AppHung(source.busName)
+
+
+	handler._ownsActiveWindow = hung
+	handler._deferWhileHung(("object:state-changed:focused", field, 1, 0, None))
+	waiting = []
+	for _step in range(30):
+		handler.pumpAll()
+		waiting.append(len(handler._focusWhileHung))
+		clock[0] += 0.5
+	result = {"atFirst": waiting[0], "after9s": waiting[17], "after12s": waiting[24]}
+
+
+	def gone(source):
+		raise atspiClient.NodeGone(source.path)
+
+
+	pumps = []
+	core.requestPump = lambda *args, **kwargs: pumps.append(clock[0])
+	handler._ownsActiveWindow = gone
+	handler._firstSeen[fresh.key] = clock[0]
+	handler._processFocus(("object:state-changed:focused", fresh, 1, 0, None), mayRetry=True)
+	result["retries"] = len(handler._retries)
+	result["pumpsAsked"] = len(pumps)
+"""
+)
+
+
+def test_aHungProgramsFocusIsGivenUpAndARetryIsPumped(tmp_path: Path) -> None:
+	"""A focus event of a program that answers each probe and not the call after it is given up after
+	handler.HUNG_FOCUS_SECONDS from when it first came, rather than waited for again from each try; and a
+	focus event tried again later has a pump asked for, which nothing else in its batch may ask for."""
+	done = harness.runChild(tmp_path, HUNG_FOCUS, prepare="config", timeout=120)
+	done.assertClean()
+	assert done.value == {"atFirst": 1, "after9s": 1, "after12s": 0, "retries": 1, "pumpsAsked": 1}, (
+		done.value
+	)
+
+
 #: The names of GNOME Shell's and another program's applications, first asked for while the shell is
 #: hung, then once it answers; and that of a bus no application is listed on.
 APPLICATION_NAMES = (
