@@ -9,6 +9,7 @@ test types little:
 	ai      runs terminalAssistant.py, an imitation of a coding assistant, with its arguments
 	secret  asks for a password that is not shown, then says how long it was
 	lines N prints N numbered lines
+	spin    turns a spinner in the window title, as Claude Code does while it works, then says done
 """
 
 import os
@@ -25,6 +26,10 @@ FUNCTIONS = {
 	"ai": f"'{sys.executable}' '{HERE / 'terminalAssistant.py'}' \"$@\"",
 	"secret": "read -r -s -p 'Password: ' p; echo; echo \"${#p} characters\"",
 	"lines": "seq -f 'line %g' \"$1\"",
+	# Octal UTF-8 for the half circles Claude Code alternates while working, then its idle star.
+	"spin": "for i in 1 2 3; do printf '\\033]0;\\342\\227\\220 Working\\007'; sleep 0.3; "
+	"printf '\\033]0;\\342\\227\\221 Working\\007'; sleep 0.3; done; "
+	"printf '\\033]0;\\342\\234\\263 Working\\007'; echo done",
 }
 
 
