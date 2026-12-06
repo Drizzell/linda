@@ -437,8 +437,24 @@ class WineBuffer(VirtualBuffer):
 		with self._getHandleLock():
 			if self._terminated or self._bridgeDestroyed:
 				return
+			if self._unloaded:
+				self._renewDocHandle()
 			self._unloaded = False
 		super().loadBuffer()
+
+	def _renewDocHandle(self) -> None:
+		"""Take a handle of its own for a buffer loaded again after it was unloaded, as NVDA+F5 does, and
+		register it for the bridge's updates under it: unloading unregistered the old one, whose updates
+		would otherwise be dropped from then on, and asked the bridge to destroy it, which can still be
+		doing so as the new render begins."""
+		self._docHandle = identifiers.allocate()
+		self._lastGeneration = 0
+		self._appliedGeneration = 0
+		snap = getattr(self.rootNVDAObject, "_snapshot", None)
+		if isinstance(snap, dict):
+			snap["vbufDocHandle"] = self._docHandle
+			snap["vbufId"] = 1
+		_registerBuffer(self._sessionId, self._docHandle, self)
 
 	def _loadBuffer(self) -> None:
 		handle = 0

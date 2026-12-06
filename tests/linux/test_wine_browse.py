@@ -2615,6 +2615,46 @@ def test_wine_buffer_load_unload_terminate_concurrency_race(
 	assert len(destroyedHandles) == 1
 
 
+def test_wine_buffer_reloaded_keeps_its_updates(
+	monkeypatch: pytest.MonkeyPatch,
+) -> None:
+	"""A buffer loaded again after it was unloaded, as NVDA+F5 does, takes a handle of its own and is
+	registered under it, so that the bridge's updates still reach it; the old one is destroyed."""
+	_ensureSourceOnPath()
+	from types import SimpleNamespace
+
+	import wx
+	from linuxPlatform.wine import manager as wineManager
+	from linuxPlatform.wine import vbuf as wineVbuf
+	from NVDAObjects.Wine import WineObject
+
+	monkeypatch.setattr(wx, "CallLater", lambda *_a, **_kw: SimpleNamespace(Stop=lambda: None))
+	monkeypatch.setattr(wineManager, "hasSnapshotOrRoot", lambda s, _oid: s == 9904)
+	monkeypatch.setattr(wineManager, "isSessionClosed", lambda _s: False)
+	sent: list[tuple[str, int]] = []
+	monkeypatch.setattr(
+		wineManager, "sendEvent", lambda _sid, name, params: sent.append((name, params["docHandle"]))
+	)
+	monkeypatch.setattr(wineManager, "callSessionVBuf", lambda *_a, **_kw: {"ok": False})
+	rootObj = WineObject(
+		sessionId=9904,
+		objectId="w:00006666:-4:0",
+		snapshot={"id": "w:00006666:-4:0", "hwnd": 0x6666, "winPid": 9904, "role": "DOCUMENT"},
+	)
+	buf = wineVbuf.WineBuffer(rootObj)
+	first = buf._docHandle
+	try:
+		buf.unloadBuffer()
+		buf.loadBuffer()
+		assert buf._docHandle != first
+		assert wineVbuf._buffersByKey.get((9904, buf._docHandle)) is buf
+		assert (9904, first) not in wineVbuf._buffersByKey
+		assert sent == [("vbuf.destroy", first)]
+		assert rootObj._snapshot["vbufDocHandle"] == buf._docHandle
+	finally:
+		buf.terminate()
+
+
 def test_wine_buffer_sayall_anchor_at_text_length(
 	monkeypatch: pytest.MonkeyPatch,
 ) -> None:
