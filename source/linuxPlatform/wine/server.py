@@ -36,6 +36,12 @@ SOCKET_ENV_VARIABLE = "LINDA_WINE_BRIDGE_SOCKET"
 AUTH_TIMEOUT = 5.0
 STOP_TIMEOUT = 2.0
 MAX_CLIENTS = 64
+#: Connections not yet past their hello taken at once: any local process can connect, and one holding
+#: every slot without saying hello would keep each bridge out until the handshake's time ran out.
+MAX_PENDING_CLIENTS = 8
+#: The largest hello frame taken, well above a real one's few hundred bytes: a connection not yet
+#: known to be a bridge is not given MAX_FRAME_SIZE to fill.
+MAX_HELLO_SIZE = 64 * 1024
 MAX_EVENT_QUEUE = 5000
 MAX_WRITE_QUEUE = 1024
 
@@ -309,7 +315,7 @@ class WineSession:
 			return False
 		deadline = time.monotonic() + self.server._authTimeout
 		try:
-			msg = protocol.readFrame(self._sock, deadline=deadline)
+			msg = protocol.readFrame(self._sock, deadline=deadline, maxSize=MAX_HELLO_SIZE)
 		except (OSError, protocol.ProtocolError) as e:
 			log.debugWarning(f"Wine bridge handshake read failed (session {self.sessionId}): {_safeStr(e)}")
 			return False
@@ -832,7 +838,11 @@ class WineBridgeServer:
 			except OSError:
 				pass
 			with self._sessionsLock:
-				if self._stopping or (len(self._sessions) + len(self._pendingSessions)) >= self._maxClients:
+				if (
+					self._stopping
+					or len(self._pendingSessions) >= MAX_PENDING_CLIENTS
+					or (len(self._sessions) + len(self._pendingSessions)) >= self._maxClients
+				):
 					clientSock.close()
 					continue
 				sessionId = self._nextSessionId

@@ -81,13 +81,18 @@ def readExact(sock: socket.socket, size: int, deadline: float | None = None) -> 
 	return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
-def readFrame(sock: socket.socket, deadline: float | None = None) -> dict[str, Any] | None:
-	"""Read and decode the next frame from sock, or return None on clean EOF."""
+def readFrame(
+	sock: socket.socket, deadline: float | None = None, maxSize: int = MAX_FRAME_SIZE
+) -> dict[str, Any] | None:
+	"""Read and decode the next frame from sock, or return None on clean EOF.
+
+	:param maxSize: The largest payload taken; a larger one is refused before any of it is read.
+	"""
 	header = readExact(sock, HEADER_STRUCT.size, deadline=deadline)
 	if not header:
 		return None
 	(size,) = HEADER_STRUCT.unpack(header)
-	if size == 0 or size > MAX_FRAME_SIZE:
+	if size == 0 or size > maxSize:
 		raise ProtocolError(f"Invalid frame size {size}")
 	payload = readExact(sock, size, deadline=deadline)
 	if len(payload) != size:
