@@ -66,7 +66,55 @@ void send_event_to_vbuf_sink(HWND doc_hwnd, int32_t doc_handle, int32_t node_id)
 	);
 }
 
+bool render_with_offered(
+	const linda_vbuf_copydata_req_t *req,
+	IRawElementProviderSimple *offered,
+	linda_vbuf_result_t *out_res
+);
+
+/* An lres is a marshalled object behind a global atom, freed only by unmarshalling it */
+void discard_lres(uint32_t kind, int64_t lres) {
+	if (!lres) return;
+	if (kind == 2) {
+		IAccessible *pacc = nullptr;
+		if (SUCCEEDED(ObjectFromLresult(static_cast<LRESULT>(lres), IID_IAccessible, 0, reinterpret_cast<void **>(&pacc))) &&
+			pacc) {
+			pacc->Release();
+		}
+		return;
+	}
+	IRawElementProviderSimple *raw = nullptr;
+	if (SUCCEEDED(ObjectFromLresult(
+			static_cast<LRESULT>(lres), IID_IRawElementProviderSimple, 0, reinterpret_cast<void **>(&raw)
+		)) &&
+		raw) {
+		raw->Release();
+	}
+}
+
 bool render_inproc_doc(const linda_vbuf_copydata_req_t *req, linda_vbuf_result_t *out_res) {
+	/* The UIA provider the request offers is taken now, so that it is released whichever walker renders */
+	IRawElementProviderSimple *offered = nullptr;
+	if (req->extra_lres != 0 &&
+		(FAILED(ObjectFromLresult(
+			 static_cast<LRESULT>(req->extra_lres),
+			 IID_IRawElementProviderSimple,
+			 0,
+			 reinterpret_cast<void **>(&offered)
+		 )) ||
+		 !offered)) {
+		offered = nullptr;
+	}
+	bool ok = render_with_offered(req, offered, out_res);
+	if (offered) offered->Release();
+	return ok;
+}
+
+bool render_with_offered(
+	const linda_vbuf_copydata_req_t *req,
+	IRawElementProviderSimple *offered,
+	linda_vbuf_result_t *out_res
+) {
 	HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(req->hwnd));
 	if (!hwnd || !IsWindow(hwnd)) return false;
 
@@ -92,15 +140,10 @@ bool render_inproc_doc(const linda_vbuf_copydata_req_t *req, linda_vbuf_result_t
 	}
 
 	/* 2. Try UIA in-proc provider if extra_lres or WM_GETOBJECT returned one */
-	if (req->extra_lres != 0) {
-		IRawElementProviderSimple *raw = nullptr;
-		if (SUCCEEDED(ObjectFromLresult(
-				static_cast<LRESULT>(req->extra_lres),
-				IID_IRawElementProviderSimple,
-				0,
-				reinterpret_cast<void **>(&raw)
-			)) &&
-			raw) {
+	if (offered) {
+		IRawElementProviderSimple *raw = offered;
+		raw->AddRef();
+		{
 			BrowseDoc *doc = reg.create_doc(req->doc_handle, hwnd, "uia", false);
 			doc->doc_com_ptr = raw; /* Takes ownership of ref */
 			StreamBuffer stream;
@@ -272,6 +315,9 @@ LINDA_BROWSE_EXPORT int WINAPI LindaBrowseDispatch(
 	}
 	case LINDA_VBUF_OP_GET_NODE_ID: {
 		BrowseDoc *doc = reg.find_doc(req->doc_handle);
+		if (!doc) {
+			discard_lres(static_cast<uint32_t>(req->obj_id), req->extra_lres);
+		}
 		if (doc) {
 			char key_hint[1024];
 			key_hint[0] = '\0';
