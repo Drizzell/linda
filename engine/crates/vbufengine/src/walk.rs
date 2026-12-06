@@ -861,7 +861,14 @@ impl Walk {
         let (Some(c), Some(p)) = (objs.get(child), objs.get(parent)) else {
             return false;
         };
-        p.rendered && p.child_reuse && c.rendered && c.parent.as_deref() == Some(parent)
+        // A child whose changes are filed under its parent, as a selected item of a list that shows
+        // only that one or a table's row group, is never itself among the changed: kept, it would keep
+        // states and children that changed.
+        p.rendered
+            && p.child_reuse
+            && c.rendered
+            && !c.escalate
+            && c.parent.as_deref() == Some(parent)
     }
 
     fn parent_of(&self, path: &str) -> Option<String> {
@@ -1445,6 +1452,39 @@ mod tests {
             }
             _ => err_unknown(call),
         }
+    }
+
+    #[test]
+    fn a_child_whose_changes_go_to_its_parent_is_walked_again_with_it() {
+        let harness = start_p2p(Duration::from_secs(1), |m| Action::Reply(err_unknown(m)));
+        let mut objs = HashMap::new();
+        objs.insert(
+            "/list".to_owned(),
+            Obj {
+                rendered: true,
+                child_reuse: true,
+                ..Obj::default()
+            },
+        );
+        for (path, escalate) in [("/plain", false), ("/selected", true)] {
+            objs.insert(
+                path.to_owned(),
+                Obj {
+                    rendered: true,
+                    escalate,
+                    parent: Some("/list".to_owned()),
+                    ..Obj::default()
+                },
+            );
+        }
+        let outer = Outer {
+            objs: Rc::new(RefCell::new(objs)),
+            dirty: ["/list".to_owned()].into_iter().collect(),
+            reuse: true,
+        };
+        let walk = Walk::new(harness.client.clone(), Some(outer), 100, Duration::from_secs(1));
+        assert!(walk.reusable("/plain", "/list"));
+        assert!(!walk.reusable("/selected", "/list"));
     }
 
     #[test]
