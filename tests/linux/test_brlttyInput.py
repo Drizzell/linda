@@ -195,6 +195,10 @@ class FakeClient:
 		calls.append(("insert", pos, text))
 		return True
 
+	def textLength(self, node, text):
+		# A GTK field's, which counts characters.
+		return len(text)
+
 	def setCaretOffset(self, node, pos):
 		global caretPos
 		calls.append(("caret", pos))
