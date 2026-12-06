@@ -327,7 +327,7 @@ def test_screenBrightness(tmp_path: Path):
 		PRELUDE
 		+ OBJECTS
 		+ """
-import screenBitmap
+from linuxPlatform import screenBitmap
 from linuxPlatform.screenBitmap import ScreenBitmap
 from Xlib import display
 
