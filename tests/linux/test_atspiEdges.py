@@ -34,3 +34,28 @@ def test_aCellWithoutTableCellNamesItsTable(tmp_path: Path):
 	done = harness.runChild(tmp_path, CELL_TABLE_CHILD, prepare="config", timeout=60)
 	done.assertClean()
 	assert done.value is True
+
+
+#: The keyboard shortcut of objects whose aria-keyshortcuts is given, or is nothing but spaces.
+SHORTCUT_CHILD = """
+# First, which settles the import cycle that api's own imports enter.
+import eventHandler  # noqa: F401
+from NVDAObjects.AtSpi import AtSpi
+
+result = {}
+for name, given in (("one", "Alt+N Control+N"), ("spaces", "  ")):
+	# Made without NVDAObject's construction, which would ask the bus about it.
+	obj = object.__new__(AtSpi)
+	obj.atspiAttributes = {"keyshortcuts": given}
+	obj.atspiInterfaces = frozenset()
+	result[name] = obj._get_keyboardShortcut()
+"""
+
+
+def test_aShortcutOfSpacesIsNoShortcut(tmp_path: Path):
+	"""aria-keyshortcuts of nothing but spaces gives no shortcut, rather than raising IndexError each time
+	the object is spoken; the first of several is still given."""
+	done = harness.runChild(tmp_path, SHORTCUT_CHILD, prepare="config", timeout=60)
+	done.assertClean()
+	assert done.value["spaces"] is None, done.value
+	assert done.value["one"], done.value

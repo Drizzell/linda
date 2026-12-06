@@ -989,10 +989,11 @@ class AtSpi(NVDAObject):
 		return states
 
 	def _get_keyboardShortcut(self) -> str | None:
-		shortcuts = self.atspiAttributes.get("keyshortcuts")
+		shortcuts = (self.atspiAttributes.get("keyshortcuts") or "").split()
 		if shortcuts:
-			# GTK 4 and Gecko give the shortcut as ARIA does, "Alt+n", and several apart by spaces.
-			return _formatKeySequence(shortcuts.split()[0])
+			# GTK 4 and Gecko give the shortcut as ARIA does, "Alt+n", and several apart by spaces; a page
+			# can give nothing but spaces, which is no shortcut.
+			return _formatKeySequence(shortcuts[0])
 		if "Action" not in self.atspiInterfaces:
 			return None
 		try:
