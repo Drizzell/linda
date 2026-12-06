@@ -627,6 +627,45 @@ def _selectMounts(entries: Sequence[MountEntry]) -> list[MountEntry]:
 	return selected
 
 
+#: Seconds a network filesystem is given to say how full it is, on NVDA's main thread, before it is
+#: reported unavailable: a hard NFS mount away from its server, or a dead sshfs, never answers.
+NETWORK_STAT_TIMEOUT = 1.0
+#: Network mount points whose statvfs has not returned yet, which are not asked again until it has, so
+#: that each report does not leave one more thread stuck in the kernel.
+_networkStatsPending: set[str] = set()
+_networkStatsLock = threading.Lock()
+
+
+def _statNetworkMount(mountPoint: str, statvfsFn: Callable[[str], os.statvfs_result]) -> os.statvfs_result:
+	"""statvfsFn(mountPoint) from a thread of its own, waited for at most NETWORK_STAT_TIMEOUT.
+
+	:raise TimeoutError: If it has not returned by then, or a call before it has not returned yet.
+	"""
+	with _networkStatsLock:
+		if mountPoint in _networkStatsPending:
+			raise TimeoutError(f"{mountPoint} has not answered yet")
+		_networkStatsPending.add(mountPoint)
+	done = threading.Event()
+	outcome: dict = {}
+
+	def run() -> None:
+		try:
+			outcome["result"] = statvfsFn(mountPoint)
+		except BaseException as error:  # noqa: BLE001
+			outcome["error"] = error
+		finally:
+			with _networkStatsLock:
+				_networkStatsPending.discard(mountPoint)
+			done.set()
+
+	threading.Thread(target=run, name=f"{__name__}.statNetworkMount", daemon=True).start()
+	if not done.wait(NETWORK_STAT_TIMEOUT):
+		raise TimeoutError(f"{mountPoint} did not answer within {NETWORK_STAT_TIMEOUT} s")
+	if "error" in outcome:
+		raise outcome["error"]
+	return outcome["result"]
+
+
 def readStorageUsage(
 	mountInfoPath: str = "/proc/self/mountinfo",
 	sysBlockRoot: str = "/sys/class/block",
@@ -639,7 +678,11 @@ def readStorageUsage(
 	for entry in selected:
 		isNetwork = entry.fstype in NETWORK_FSTYPES
 		try:
-			st = statvfsFn(entry.mountPoint)
+			if isNetwork:
+				st = _statNetworkMount(entry.mountPoint, statvfsFn)
+			else:
+				st = statvfsFn(entry.mountPoint)
+		# TimeoutError among them, as from a network filesystem that does not answer.
 		except OSError:
 			if isNetwork:
 				results.append(

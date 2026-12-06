@@ -444,6 +444,58 @@ def test_linuxProcAndSysReadersWithSyntheticFiles(tmp_path: Path):
 	assert v["ssidUtf8"] == "Café"
 
 
+#: Storage with a network mount whose statvfs never returns, as a hard NFS mount away from its server,
+#: read twice, then once more after it answers.
+HUNG_MOUNT_CHILD = """
+import threading
+import time
+from types import SimpleNamespace
+
+from linuxPlatform.resourceMonitor import system
+
+system.NETWORK_STAT_TIMEOUT = 0.2
+release = threading.Event()
+calls = []
+
+
+def statvfsFn(mountPoint):
+	calls.append(mountPoint)
+	if mountPoint == "/mnt/nas":
+		release.wait(10)
+	return SimpleNamespace(f_frsize=4096, f_bsize=4096, f_blocks=100, f_bfree=50, f_bavail=50)
+
+
+def report():
+	started = time.monotonic()
+	usage = system.readStorageUsage(mountInfoPath=MOUNTINFO, sysBlockRoot="/nonexistent", statvfsFn=statvfsFn)
+	return round(time.monotonic() - started, 1), {u.mountPoint: u.available for u in usage}
+
+
+result = {"first": report(), "second": report()}
+release.set()
+time.sleep(0.2)
+result["after"] = report()
+result["nasCalls"] = calls.count("/mnt/nas")
+"""
+
+
+def test_aNetworkMountThatDoesNotAnswerHoldsNothingUp(tmp_path: Path):
+	"""A network filesystem that never answers is reported unavailable within NETWORK_STAT_TIMEOUT, and
+	not asked again while its first call is still stuck, rather than freezing NVDA's main thread."""
+	mountinfo = tmp_path / "mountinfo"
+	mountinfo.write_text(
+		"23 1 8:2 / / rw - ext4 /dev/sda2 rw\n28 24 0:42 / /mnt/nas rw - nfs4 10.0.0.5:/share rw\n"
+	)
+	code = f"MOUNTINFO = {str(mountinfo)!r}\n" + HUNG_MOUNT_CHILD
+	done = harness.runChild(tmp_path, code, prepare="config", timeout=60)
+	done.assertClean()
+	value = done.value
+	assert value["first"] == [0.2, {"/": True, "/mnt/nas": False}], value
+	assert value["second"] == [0.0, {"/": True, "/mnt/nas": False}], value
+	assert value["after"][1] == {"/": True, "/mnt/nas": True}, value
+	assert value["nasCalls"] == 2, value
+
+
 def test_resourceMonitorLayerCommandsClipboardAndWifiNotifications(
 	desktop: DesktopSession,
 	networkManager: NetworkManagerStandIn,
