@@ -30,11 +30,18 @@ pub fn embedded_children<'a>(
     objs: &HashMap<String, Obj>,
     embedded: usize,
 ) -> Vec<&'a String> {
-    if o.children.len() <= embedded {
-        return o.children.iter().collect();
-    }
-    o.children
+    // A child the application said was gone as it was walked, as one removed between the parent's
+    // children and its text were read, stands for no character of the text.
+    let alive: Vec<&String> = o
+        .children
         .iter()
+        .filter(|c| !objs.get(*c).is_some_and(|k| k.gone))
+        .collect();
+    if alive.len() <= embedded {
+        return alive;
+    }
+    alive
+        .into_iter()
         .filter(|c| !objs.get(*c).is_some_and(is_text_leaf))
         .collect()
 }
@@ -109,6 +116,26 @@ mod tests {
         assert_eq!(embedded_children(&item, &objs, 1), vec!["/a/3"]);
         // As Firefox gives it, with no text leaves.
         let paragraph = obj("paragraph", Some("p"), &["/a/3", "/a/6"]);
+        assert_eq!(
+            embedded_children(&paragraph, &objs, 2),
+            vec!["/a/3", "/a/6"]
+        );
+    }
+
+    #[test]
+    fn a_child_gone_as_it_was_walked_stands_for_no_character() {
+        let mut objs = HashMap::new();
+        objs.insert("/a/3".to_owned(), obj("link", Some("a"), &[]));
+        objs.insert(
+            "/a/8".to_owned(),
+            Obj {
+                gone: true,
+                ..Obj::default()
+            },
+        );
+        objs.insert("/a/6".to_owned(), obj("static", Some("img"), &[]));
+        // Firefox's paragraph, whose child /a/8 went between its children and its text being read.
+        let paragraph = obj("paragraph", Some("p"), &["/a/3", "/a/8", "/a/6"]);
         assert_eq!(
             embedded_children(&paragraph, &objs, 2),
             vec!["/a/3", "/a/6"]

@@ -597,6 +597,10 @@ impl<'a> Renderer<'a> {
         let Some((key, o)) = objs.get_key_value(path) else {
             return;
         };
+        if o.gone {
+            // The application said it was gone as it was walked: there is nothing of it to show.
+            return;
+        }
         if self.prefix_only && !o.complete() {
             self.stopped = true;
             return;
