@@ -499,6 +499,14 @@ def test_nothingReachingTheOutputExits4(home: Home):
 	run.assertClean()
 
 
+def test_speechThatReachesNothingWhileSoundsDoExits4(home: Home):
+	# Speech plays nothing, as in immediate mode, and the sounds after it are heard: the output works,
+	# but speech was not heard, which is said rather than a time for its first audio that never came.
+	run = say(home, "--sounds", "Silent.", env={"LINDA_TRANSCRIPT_MODE": "immediate"})
+	run.assertFailed(4, "speech reached nothing on the capture sink, though sounds did")
+	run.assertClean()
+
+
 def test_synthesizerThatDoesNotLoadExits3(home: Home):
 	run = say(home, "--synth", "nosuchsynth", "Hello.")
 	run.assertFailed(3, "the synthesizer nosuchsynth did not load")

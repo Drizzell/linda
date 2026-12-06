@@ -558,6 +558,8 @@ def _speak(run: _Run, arguments: list[str]) -> tuple[int, str | None]:
 	synthDriverHandler.synthDoneSpeaking.register(done.onDoneSpeaking)
 	import queueHandler
 
+	# What the sink had delivered already, as the silence the choice of sink probed PipeWire with.
+	before = 0 if isSilent else sink.deliveredFrames()
 	asked = time.monotonic()
 	speech.speakMessage(" ".join(options.text))
 	firstAudio = None
@@ -565,7 +567,7 @@ def _speak(run: _Run, arguments: list[str]) -> tuple[int, str | None]:
 	while True:
 		queueHandler.pumpAll()
 		now = time.monotonic()
-		if firstAudio is None and not isSilent and sink.deliveredFrames() > 0:
+		if firstAudio is None and not isSilent and sink.deliveredFrames() > before:
 			firstAudio = now - asked
 		if done.isDone and not speech.isSpeaking():
 			break
@@ -579,9 +581,14 @@ def _speak(run: _Run, arguments: list[str]) -> tuple[int, str | None]:
 	finished = time.monotonic() - asked
 	if options.sounds:
 		_playSounds(globalVars.appDir)
-	if not isSilent and sink.deliveredFrames() == 0:
+	if not isSilent and sink.deliveredFrames() <= before:
 		raise run.failure(
 			EXIT_NO_AUDIO, f"nothing reached {_outputName(sink.kind)}, which may not be running"
+		)
+	if not isSilent and firstAudio is None:
+		# The sounds were heard, as an output linked only as speech ended would hear them.
+		raise run.failure(
+			EXIT_NO_AUDIO, f"speech reached nothing on {_outputName(sink.kind)}, though sounds did"
 		)
 	spoke = f"spoke with {synth.name}, voice {synth.voice}, "
 	_terminate()
