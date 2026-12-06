@@ -10,7 +10,8 @@ static bridge_cached_obj_t g_cache[OBJ_CACHE_CAP];
 static bool g_cache_used[OBJ_CACHE_CAP];
 static uint64_t g_lru_seq = 1;
 static uint64_t g_uia_seq = 1;
-static uint64_t g_snap_gen = 1;
+/* Taken by the vbuf thread's snapshots as well as the STA thread's */
+static volatile LONG64 g_snap_gen = 1;
 
 static void free_slot(size_t idx) {
 	if (idx >= OBJ_CACHE_CAP || !g_cache_used[idx]) {
@@ -50,7 +51,7 @@ void obj_cache_init(void) {
 	memset(g_cache_used, 0, sizeof(g_cache_used));
 	g_lru_seq = 1;
 	g_uia_seq = 1;
-	g_snap_gen = 1;
+	InterlockedExchange64(&g_snap_gen, 1);
 }
 
 void obj_cache_shutdown(void) {
@@ -60,7 +61,7 @@ void obj_cache_shutdown(void) {
 }
 
 uint64_t obj_cache_next_gen(void) {
-	return g_snap_gen++;
+	return (uint64_t)InterlockedIncrement64(&g_snap_gen) - 1u;
 }
 
 static size_t alloc_slot(void) {

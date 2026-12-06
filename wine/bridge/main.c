@@ -31,8 +31,10 @@ static HANDLE g_sys_exit_event = NULL;
 #define MAX_HOOK_TIDS 256u
 #define MAX_UIA_SLOTS 32u
 
+/* Read and filled from the STA thread and the vbuf thread, which builds snapshots of its own */
 static bridge_proc_info_t g_proc_cache[MAX_PROC_CACHE];
 static size_t g_proc_cache_len = 0;
+static SRWLOCK g_proc_cache_lock = SRWLOCK_INIT;
 
 typedef struct {
 	DWORD tid;
@@ -226,12 +228,15 @@ bool bridge_get_proc_info(uint32_t win_pid, bridge_proc_info_t *out_info) {
 	if (!win_pid || !out_info) {
 		return false;
 	}
+	AcquireSRWLockShared(&g_proc_cache_lock);
 	for (size_t i = 0; i < g_proc_cache_len; ++i) {
 		if (g_proc_cache[i].win_pid == win_pid) {
 			*out_info = g_proc_cache[i];
+			ReleaseSRWLockShared(&g_proc_cache_lock);
 			return true;
 		}
 	}
+	ReleaseSRWLockShared(&g_proc_cache_lock);
 	bridge_proc_info_t info;
 	memset(&info, 0, sizeof(info));
 	info.win_pid = win_pid;
@@ -268,12 +273,24 @@ bool bridge_get_proc_info(uint32_t win_pid, bridge_proc_info_t *out_info) {
 		}
 		CloseHandle(hproc);
 	}
-	if (g_proc_cache_len < MAX_PROC_CACHE) {
-		g_proc_cache[g_proc_cache_len++] = info;
-	} else {
-		memmove(&g_proc_cache[0], &g_proc_cache[1], (MAX_PROC_CACHE - 1) * sizeof(bridge_proc_info_t));
-		g_proc_cache[MAX_PROC_CACHE - 1] = info;
+	AcquireSRWLockExclusive(&g_proc_cache_lock);
+	bool cached = false;
+	for (size_t i = 0; i < g_proc_cache_len; ++i) {
+		if (g_proc_cache[i].win_pid == win_pid) {
+			g_proc_cache[i] = info;
+			cached = true;
+			break;
+		}
 	}
+	if (!cached) {
+		if (g_proc_cache_len < MAX_PROC_CACHE) {
+			g_proc_cache[g_proc_cache_len++] = info;
+		} else {
+			memmove(&g_proc_cache[0], &g_proc_cache[1], (MAX_PROC_CACHE - 1) * sizeof(bridge_proc_info_t));
+			g_proc_cache[MAX_PROC_CACHE - 1] = info;
+		}
+	}
+	ReleaseSRWLockExclusive(&g_proc_cache_lock);
 	*out_info = info;
 	return true;
 }
