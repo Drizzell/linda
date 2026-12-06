@@ -204,3 +204,49 @@ def test_entryWordsAtTheCaret(desktop: DesktopSession):
 		moveByWord(desktop, forward, back)
 	desktop.close()
 	assert nvda.process.returncode == 0, nvda.describe()
+
+
+#: The caret script's helper of a field with EndOfWordMovement, over a stand-in for upstream's, which
+#: expands the caret's TextInfo to the unit it speaks, as editableText's does.
+BOOKMARK_CHILD = """
+# First, which settles the import cycle that api's own imports enter.
+import eventHandler  # noqa: F401
+import textInfos
+from NVDAObjects.AtSpi import words
+
+
+class Caret:
+	def __init__(self, at):
+		self.start = self.end = at
+
+	@property
+	def bookmark(self):
+		return (self.start, self.end)
+
+	def expand(self, unit):
+		self.end = self.start + 5
+
+
+class Upstream:
+	def _caretScriptPostMovedHelper(self, speakUnit, gesture, info=None):
+		if speakUnit:
+			info.expand(speakUnit)
+
+
+class Field(words.EndOfWordMovement, Upstream):
+	pass
+
+
+field = Field()
+field._caretScriptPostMovedHelper(textInfos.UNIT_WORD, None, Caret(11))
+result = list(field._lastWordMovementBookmark)
+"""
+
+
+def test_wordMovementRemembersTheCaretNotTheWordSpoken(tmp_path: Path):
+	"""What a word move compares the caret with next is where the caret was, not the word spoken at it:
+	otherwise Control+Right that cannot move at the end of the text said the last word once, then
+	"blank"."""
+	done = harness.runChild(tmp_path, BOOKMARK_CHILD, prepare="config", timeout=60)
+	done.assertClean()
+	assert done.value == [11, 11], done.value

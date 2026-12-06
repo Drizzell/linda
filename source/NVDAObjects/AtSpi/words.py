@@ -30,12 +30,16 @@ class EndOfWordMovement:
 		super().event_textChange()
 
 	def _caretScriptPostMovedHelper(self, speakUnit, gesture, info=None) -> None:
+		bookmark = None
+		if info is not None:
+			# The caret's, taken before the upstream helper expands info to the unit it speaks.
+			try:
+				bookmark = info.bookmark
+			except (RuntimeError, NotImplementedError):
+				bookmark = None
 		super()._caretScriptPostMovedHelper(speakUnit, gesture, info)
 		if info is not None:
-			try:
-				self._lastWordMovementBookmark = info.bookmark
-			except (RuntimeError, NotImplementedError):
-				self._lastWordMovementBookmark = None
+			self._lastWordMovementBookmark = bookmark
 
 	def _caretMovementScriptHelper(self, gesture, unit) -> None:
 		if unit != textInfos.UNIT_WORD:
