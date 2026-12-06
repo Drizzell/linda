@@ -195,6 +195,11 @@ _rescans: list[float] = []
 #: switcher or NVDA holds it; and when a pump is already asked for, to see whether Alt is still held.
 _keyboardWait = False
 _keyboardLookAt: float | None = None
+#: The window left as a window manager's switcher took the keyboard, and that window once it is active
+#: again: marco's switcher never takes the focus, as the Windows task switcher does, so a switch that
+#: ends in the window it started from would otherwise leave nothing to announce.
+_switchedFrom: Node | None = None
+_switchedBackTo: Node | None = None
 #: Whether those looks have been made longer once, in a Wayland session, for an application that is busy.
 _rescansExtended = False
 #: Roles of event sources, read once each, to know a password field before keeping what it sent.
@@ -1388,11 +1393,39 @@ def _trackWindow(event) -> None:
 	if eventType == "window:activate":
 		if not _isSwitcher(source):
 			wineArbitrator.onAtspiNativeWindowActivated(processIDOf(source))
+			_noteSwitchEnd(source)
 		_setForeground(source)
 		_rescans.clear()
 	elif source == _foreground:
+		_noteSwitchStart(source)
 		_setForeground(source, active=False)
 		wineArbitrator.onAtspiNativeWindowDeactivated(processIDOf(source))
+
+
+def _noteSwitchStart(window: Node) -> None:
+	"""window, the foreground, has said it is inactive: note it if a window manager's switcher took the
+	keyboard from it, Alt held, rather than NVDA itself, for input help."""
+	global _switchedFrom
+	from linuxPlatform import inputHook
+
+	_switchedFrom = window if _keyboardTaken() and not inputHook.holdsKeyboard() else None
+
+
+def _noteSwitchEnd(window: Node) -> None:
+	"""window, not a switcher's, has said it is active: note it if a switch started in it. GTK says so
+	twice."""
+	global _switchedFrom, _switchedBackTo
+	if window != _switchedBackTo:
+		_switchedBackTo = window if window == _switchedFrom else None
+	_switchedFrom = None
+
+
+def _leaveFocusForSwitch() -> None:
+	"""Move NVDA's focus to the desktop, saying nothing, as the Windows task switcher takes it: the focus
+	given back next is then announced with its window, as after a switch to another window."""
+	import api
+
+	api.setFocusObject(api.getDesktopObject())
 
 
 #: Whether a node is a list of Evolution's own e-table widget, by node key.
@@ -1661,6 +1694,7 @@ def _geckoMenuStart(menu: Node) -> Node | None:
 
 def _processFocus(event, mayRetry: bool = True) -> bool:
 	"""Queue gainFocus for a focus event if it still holds; True if it did, or was already the focus."""
+	global _switchedBackTo
 	import eventHandler
 
 	from linuxPlatform.wine import arbitrator as wineArbitrator
@@ -1708,8 +1742,15 @@ def _processFocus(event, mayRetry: bool = True) -> bool:
 		return True
 	# Toolkits announce one focus several times, and a bounce can announce it again; NVDA on Windows
 	# drops a repeat of the last queued focus in the same layer.
+	# The first focus heard in the window a switch came back to, the window's own or its control's.
+	try:
+		switchedBack = _switchedBackTo is not None and _switchedBackTo in (source, _topLevelOf(node))
+	except (AppHung, NodeGone):
+		switchedBack = False
+	if switchedBack:
+		_switchedBackTo = None
 	last = eventHandler.lastQueuedFocusObject
-	if getattr(last, "node", None) == node:
+	if getattr(last, "node", None) == node and not switchedBack:
 		_rememberWindowFocus(event, node)
 		return True
 	try:
@@ -1745,6 +1786,10 @@ def _processFocus(event, mayRetry: bool = True) -> bool:
 		wineArbitrator.onAtspiNativeFocus(processIDOf(source))
 	_noteSelectionFocus(node, obj)
 	_rememberWindowFocus(event, node)
+	if switchedBack and getattr(last, "node", None) == node:
+		import queueHandler
+
+		queueHandler.queueFunction(queueHandler.eventQueue, _leaveFocusForSwitch)
 	eventHandler.queueEvent("gainFocus", obj)
 	return True
 

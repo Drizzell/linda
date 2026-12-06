@@ -76,6 +76,42 @@ def test_noDesktopWhileTheSwitcherIsOpen(tmp_path: Path, switcher: str):
 		nvda.assertClean(logNames=("nvda.log",))
 
 
+@pytest.mark.parametrize("switcher", ["quiet", "active"])
+def test_switchBackToTheSameWindowIsAnnounced(tmp_path: Path, switcher: str):
+	# marco's switcher never takes the focus, so a switch that goes round and ends in the window it
+	# started from gave Linda the focus it already had, which it dropped as a repeat: nothing was said
+	# as Alt was let go. On Windows the task switcher has the focus in between, and NVDA announces the
+	# window again.
+	with DesktopSession(tmp_path / "desktop") as desktop:
+		gtk4 = desktop.startApp(desktop.fixture("gtk4"), title=GTK4)
+		assert gtk4.stdout.readline() == "ready\n"
+		gtk3 = desktop.startApp(desktop.fixture("gtkFixture"), title=GTK3)
+		assert gtk3.stdout.readline() == "ready\n"
+		desktopSession.activate(GTK3)
+		env = {"LINDA_QUIET_SWITCHER": "1"} if switcher == "quiet" else {}
+		nvda = desktop.startNVDA(SESSION_CONFIG, env=env)
+		desktop.expect(GTK3, since=0, timeout=STARTUP_BOUND)
+		time.sleep(SETTLE)
+		mark = desktop.mark()
+		subprocess.run(["xdotool", "keydown", "alt"], check=True)
+		try:
+			subprocess.run(["xdotool", "key", "Tab"], check=True)
+			desktop.expect(GTK4_SAID, since=mark)
+			subprocess.run(["xdotool", "key", "Tab"], check=True)
+			desktop.expect(GTK4_SAID, GTK3, since=mark)
+			time.sleep(0.3)
+			released = desktop.mark()
+		finally:
+			subprocess.run(["xdotool", "keyup", "alt"], check=True)
+		desktop.expect(GTK3, "Press me button Does nothing Alt plus P", since=released)
+		time.sleep(SETTLE)
+		spoken = desktop.spokenSince(released)
+		assert spoken == [GTK3, "Press me button Does nothing Alt plus P"], spoken
+		desktop.close()
+		assert nvda.process.returncode == 0, nvda.describe()
+		nvda.assertClean(logNames=("nvda.log",))
+
+
 #: What NVDA says as input help is turned on and off.
 INPUT_HELP_ON = "input help on\N{HORIZONTAL ELLIPSIS}"
 INPUT_HELP_OFF = "input help off"
