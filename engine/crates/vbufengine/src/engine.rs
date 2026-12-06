@@ -94,6 +94,10 @@ const SIGNAL_QUEUE: usize = 4096;
 /// Maximum per-app hints retained after idle `App` entries are evicted so reconnects avoid
 /// retrying broken P2P sockets or duplicating `"Browse mode reads ..."` transport logs.
 const MAX_APP_HINTS: usize = 256;
+/// How many changes a document's walk in progress keeps to look at once it ends: a busy page can
+/// send a thousand a second through a walk that takes two minutes, and past this many the whole
+/// document is walked again once it is done instead.
+const MAX_EARLY: usize = 4096;
 /// Upper bound on queued inbox requests drained during a single Wake::Request turn so back-to-back
 /// control sequences (such as Render followed immediately by Unwatch or a superseding Render)
 /// apply in strict FIFO order before newly-pushed tasks issue RPCs, without starving signals/tasks.
@@ -717,8 +721,12 @@ impl State {
             // The objects a walk in progress finds are not known until it ends, and a change to one
             // of them would be lost; it is looked at once the walk's objects are in.
             if p.walking || p.updating {
-                p.early
-                    .push((path.to_owned(), format!("{why} while walking")));
+                if p.early.len() < MAX_EARLY {
+                    p.early
+                        .push((path.to_owned(), format!("{why} while walking")));
+                } else {
+                    p.resync = true;
+                }
                 continue;
             }
             let objs = d.objs.borrow();
@@ -2900,6 +2908,37 @@ mod tests {
 
         d.p.borrow_mut().updating = true;
         assert!(st.due(now).0.is_empty());
+    }
+
+    #[test]
+    fn changes_while_walking_are_kept_up_to_a_limit_then_resync() {
+        let st = test_state(crate::SHARED.clone());
+        let d = Rc::new(Doc {
+            id: next_doc_id(),
+            bus: ":1.2".to_owned(),
+            root: "/doc".to_owned(),
+            handle: 1,
+            reuse: true,
+            frame: RefCell::new(None),
+            url: RefCell::new(String::new()),
+            objs: Rc::new(RefCell::new(HashMap::new())),
+            p: RefCell::new(Pending {
+                walking: true,
+                ..Pending::default()
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        st.docs
+            .borrow_mut()
+            .insert((":1.2".to_owned(), "/doc".to_owned()), d.clone());
+        for _ in 0..MAX_EARLY {
+            st.invalidate(":1.2", "/doc/ticker", "text-changed");
+        }
+        assert_eq!(d.p.borrow().early.len(), MAX_EARLY);
+        assert!(!d.p.borrow().resync);
+        st.invalidate(":1.2", "/doc/ticker", "text-changed");
+        assert_eq!(d.p.borrow().early.len(), MAX_EARLY);
+        assert!(d.p.borrow().resync);
     }
 
     #[test]
