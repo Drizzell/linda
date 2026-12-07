@@ -233,10 +233,13 @@ class KeysPage:
 		assert self._log is not None, "the keys page has no key log"
 		self._focusLog = _byId(documents[0], "focusLog")
 		assert self._focusLog is not None, "the keys page has no focus log"
+		self._upLog = _byId(documents[0], "upLog")
+		assert self._upLog is not None, "the keys page has no release log"
 		# Firefox fills the text part of its cache the first time a client asks for it.
 		self.log()
 		self.field()
 		self.focusLog()
+		self.upLog()
 		time.sleep(webSession.CACHE_FILL_SECONDS)
 
 	def log(self) -> list[str]:
@@ -249,6 +252,10 @@ class KeysPage:
 	def focusLog(self) -> list[str]:
 		"""Each time the page's window lost or gained the focus, or its document was hidden or shown."""
 		return self._Atspi.Text.get_text(self._focusLog, 0, -1).split()
+
+	def upLog(self) -> list[str]:
+		"""Each key release that reached the page without its press."""
+		return self._Atspi.Text.get_text(self._upLog, 0, -1).split()
 
 	def waitForLog(self, expected: list[str], timeout: float = 3) -> float:
 		"""Wait until the page has logged expected; returns when it had."""
@@ -524,6 +531,33 @@ def stepOn(keyboard: Keyboard, desktop: DesktopSession, chord: str, *expected: s
 	keyboard.press(chord)
 	expect(desktop, *expected, since=mark)
 	time.sleep(SETTLE)
+
+
+@pytest.mark.parametrize("key", ("Insert", "Caps_Lock"))
+def test_nvdaSpaceLetGoOfNVDAKeyFirst(desktop: DesktopSession, keyboard: Keyboard, tmp_path: Path, key: str):
+	"""NVDA+Space with the NVDA key let go of first: the release of Space, which a video player acts on,
+	stays NVDA's, as its press was."""
+	nvda, page = startPage(desktop, tmp_path)
+	stepOn(keyboard, desktop, "control+Home", "heading level 1 Keys page")
+	for spoken, mode in (("Focus mode", "focus"), ("Browse mode", "browse")):
+		mark = desktop.mark()
+		keyboard.down(key)
+		keyboard.down("space")
+		time.sleep(0.2)
+		keyboard.up(key)
+		time.sleep(0.05)
+		keyboard.up("space")
+		expect(desktop, spoken, since=mark)
+		waitForCapture(nvda, mode)
+		time.sleep(SETTLE)
+	assert page.upLog() == []
+	assert page.log() == []
+	assert not desktopSession.capsLockIsOn()
+	# The keys go on as before: a letter of browse mode is NVDA's, and NVDA+t too.
+	stepOn(keyboard, desktop, "h", "Field and link heading level 2")
+	stepOn(keyboard, desktop, f"{key}+t", "Keys page" + PREFIX_MARK)
+	assert page.log() == [] and page.upLog() == []
+	quitNVDA(desktop, nvda)
 
 
 @pytest.mark.parametrize("key", ("Insert", "Caps_Lock"))

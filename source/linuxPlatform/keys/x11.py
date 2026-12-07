@@ -863,6 +863,11 @@ class X11KeySource:
 		#: The NVDA key held through a key NVDA passed, for whose hold every key is grabbed on the window
 		#: the NVDA keys are; None while none is.
 		self._chordKey: int | None = None
+		#: The master keyboard this source holds by a grab of its own that took the place of an NVDA key's
+		#: passive grab as a press under it was kept for NVDA, and the key codes that hold is for: the NVDA
+		#: key's and those kept under it. None while there is no such hold.
+		self._keptHold: int | None = None
+		self._keptKeys: set[int] = set()
 		self._held = False
 		#: When to try again to hold the keyboard that another program held as it was asked for; None
 		#: while there is no need.
@@ -1152,6 +1157,8 @@ class X11KeySource:
 		self._serverGrab = None
 		self._otherGrab = None
 		self._chordKey = None
+		self._keptHold = None
+		self._keptKeys = set()
 		self._documentPending = None
 		self._held = False
 		self._holdRetry = None
@@ -1653,6 +1660,8 @@ class X11KeySource:
 				# without the release of its key, as when its window was unmapped or destroyed under it,
 				# and that release, should it come under another grab, holds the keyboard like any other.
 				self._serverGrab = self._otherGrab = None
+				self._keptHold = None
+				self._keptKeys = set()
 			elif event.type != X.DestroyNotify and event.mode == X.NotifyGrab and not self._held:
 				# A grab takes the focus to its window: one of this source's own to the window it already
 				# has, any other away from it, as an open menu's or a password prompt's does.
@@ -1799,11 +1808,69 @@ class X11KeySource:
 		it is answered, which it is at once, as a release has nothing for NVDA to decide."""
 		if self._held:
 			return
+		if self._keptHold == data.deviceid:
+			self._onKeptRelease(data)
+			return
 		if (data.deviceid, data.detail) == self._serverGrab:
 			self._serverGrab = None
 			return
 		self._xiAllow(data.deviceid, xinput.SyncDevice)
 		self._display.flush()
+
+	def _onKeptRelease(self, data) -> None:
+		"""A release under the hold kept for an NVDA key's chord: the hold lasts until every key it is for
+		is up, in whatever order they went up, and lets go of the keyboard as the last of them does."""
+		if (data.deviceid, data.detail) == self._serverGrab:
+			self._serverGrab = None
+		pressed = self._display.query_keymap()
+		self._keptKeys = {code for code in self._keptKeys if pressed[code // 8] & (1 << (code % 8))}
+		if self._keptKeys:
+			self._xiAllow(data.deviceid, xinput.SyncDevice)
+			self._display.flush()
+			return
+		self._keptHold = None
+		xinput.XIUngrabDevice(
+			display=self._display.display,
+			opcode=self._xiOpcode,
+			time=X.CurrentTime,
+			deviceid=data.deviceid,
+			onerror=error.CatchError(),
+		)
+		self._display.flush()
+
+	def _keepUntilReleased(self, held: _Ticket) -> None:
+		"""Before a press kept for NVDA under an NVDA key's grab is answered, make that grab one of this
+		source's own: the X server ends a passive grab as the key that made it active goes up, and the
+		release of a key kept under it, let go of after the NVDA key, would reach the application alone,
+		as a release of a press it never had, which a video player acts on as Space goes up. A grab of the
+		same client takes the passive one's place, held as it was, and goes on until _onKeptRelease lets
+		go of it."""
+		if self._keptHold is not None:
+			if held.device == self._keptHold:
+				self._keptKeys.add(held.keycode)
+			return
+		if held.kind != NVDA_GRAB or held.grab == held.keycode or held.grab not in NVDA_MODIFIER_KEYCODES:
+			return
+		window = self._keysWindow if self._keysWindow is not None else self._display.screen().root
+		try:
+			reply = xinput.XIGrabDevice(
+				display=self._display.display,
+				opcode=self._xiOpcode,
+				grab_window=window,
+				time=X.CurrentTime,
+				cursor=X.NONE,
+				deviceid=held.device,
+				grab_mode=xinput.GrabModeSync,
+				paired_device_mode=xinput.GrabModeAsync,
+				owner_events=False,
+				mask=xinput.KeyPressMask | xinput.KeyReleaseMask,
+			)
+		except error.XError:
+			return
+		if reply.status != X.GrabSuccess:
+			return
+		self._keptHold = held.device
+		self._keptKeys = {held.grab, held.keycode}
 
 	def _ticket(self, keycode: int, effective: int, arrival: float) -> _Ticket:
 		"""A ticket for a press the X server is to hold, under the grab it comes under or one it makes
@@ -2008,8 +2075,12 @@ class X11KeySource:
 			if verdict:
 				self._grabChord(held)
 				self._xiAllow(held.device, xinput.ReplayDevice)
+				# A replay ends the grab it is under, a hold kept for a chord as much as a passive grab.
+				self._keptHold = None
+				self._keptKeys = set()
 				self._replayed(held)
 			else:
+				self._keepUntilReleased(held)
 				# The grab goes on, and the server holds the keyboard again on the next key under it.
 				self._xiAllow(held.device, xinput.SyncDevice)
 			self._display.flush()
@@ -2907,6 +2978,8 @@ class X11KeySource:
 				self._holdRetry = None
 				# It takes the place of any grab of this source that was active.
 				self._grabKey = self._serverGrab = None
+				self._keptHold = None
+				self._keptKeys = set()
 		else:
 			# An NVDA key held as the hold ends went down under it, where no grab of its own became
 			# active: the keys after it in the same hold are made NVDA's as those after a key NVDA passed
@@ -2933,6 +3006,8 @@ class X11KeySource:
 			self._held = False
 			self._holdRetry = None
 			self._grabKey = self._serverGrab = None
+			self._keptHold = None
+			self._keptKeys = set()
 
 	def _retryHold(self, now: float) -> float | None:
 		""":return: When to try again to hold the keyboard, or None while there is no need."""

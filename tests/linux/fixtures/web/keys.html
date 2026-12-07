@@ -8,6 +8,7 @@
 <p><a href="#log">Go to the log</a></p>
 <div id="log" aria-label="Key log"></div>
 <div id="focusLog" aria-label="Focus log"></div>
+<div id="upLog" aria-label="Release log"></div>
 <script>
 // What a page that closes its menus and suggestion lists when the window loses focus would notice.
 const noteFocus = (name) => {
@@ -42,6 +43,17 @@ document.addEventListener("keydown", (event) => {
 	}
 	const log = document.getElementById("log");
 	log.textContent = log.textContent ? log.textContent + " " + name : name;
+}, true);
+// The release of a key whose press never reached the page, which a video player acts on as Space goes up.
+const pressed = new Set();
+document.addEventListener("keydown", (event) => pressed.add(event.code), true);
+document.addEventListener("keyup", (event) => {
+	if (modifiers.has(event.key) || pressed.delete(event.code)) {
+		return;
+	}
+	const upLog = document.getElementById("upLog");
+	const name = event.key === " " ? "Space" : event.key;
+	upLog.textContent = upLog.textContent ? upLog.textContent + " " + name : name;
 }, true);
 </script>
 </body></html>
